@@ -58,7 +58,7 @@ enum Cmd {
         #[arg(long, default_value_t = 0.0)]
         lambda: f64,
         /// 簡約候補ごとの局所最適化の反復回数
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 30)]
         local_iters: usize,
         /// tol を振ってレート歪み表を出す (SVG は最後の値で出力)
         #[arg(long, value_delimiter = ',')]
@@ -255,7 +255,7 @@ fn main() {
                     let ctx = refine::Ctx { w, h, target: &target, prec, tol: t };
                     let mut m = refine::Model::from_layers(&layers);
                     let t0 = std::time::Instant::now();
-                    refine::optimize(&ctx, &mut m, refine, lr, true, true);
+                    refine::optimize(&ctx, &mut m, refine, lr, true, true, None);
                     refine::snap_axis(&mut m);
                     layers = m.to_layers();
                     svg = row(&format!("refine ({:.1}s)", t0.elapsed().as_secs_f64()), &layers);
@@ -265,7 +265,7 @@ fn main() {
                         refine::snap_axis(&mut m);
                         layers = m.to_layers();
                         svg = row(
-                            &format!("reduce λ={lambda} (試行 {} / 統合 {} / 丸め {} / 削除 {}, {:.1}s)", rs.tried, rs.merged, rs.rounded, rs.removed, t0.elapsed().as_secs_f64()),
+                            &format!("reduce λ={lambda} (試行 {} / 統合 {} / 曲線化 {} / 丸め {} / 削除 {}, {:.1}s)", rs.tried, rs.merged, rs.curved, rs.rounded, rs.removed, t0.elapsed().as_secs_f64()),
                             &layers,
                         );
                     }
