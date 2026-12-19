@@ -1,0 +1,618 @@
+//! 微分可能レンダリングによる仕上げ (DiffVG の境界積分を手で書いたもの) と、
+//! Optimize & Reduce 風の「誤差 + λ·バイト数」による簡約。
+//!
+//! ## 勾配の考え方
+//! 塗りつぶし図形の画像は、境界をまたぐと色が不連続に変わる。そのため、画素値を
+//! 制御点で素朴に微分すると、ほとんどの場所で 0 になる。DiffVG (Li et al. 2020) は、
+//! 誤差の微分が「境界に沿った線積分」になることを使う:
+//!
+//!   dL/dθ = ∮ ( |c_in − T(x)|² − |c_out − T(x)|² ) · (∂x/∂θ · n) ds
+//!
+//! 境界を外向き法線 n の方向に δ 動かすと、幅 δ の帯が外側の色 c_out から
+//! 内側の色 c_in に塗り替わる。T(x) は目標画像。
+//! ∂x/∂θ はベジェの基底 (バーンスタイン多項式) の重みそのものなので、
+//! 自動微分なしで書ける。描画は resvg に任せる。
+//! 上のレイヤに隠れた境界は c_in と c_out が同じ色になり、勾配が自然に 0 になる。
+
+use crate::Layer;
+use crate::fit::{self, P, Seg, Shape, p};
+
+#[derive(Clone, Debug)]
+pub enum MSeg {
+    Line([usize; 2]),
+    Quad([usize; 3]),
+    Cubic([usize; 4]),
+}
+impl MSeg {
+    fn idx(&self) -> &[usize] {
+        match self {
+            MSeg::Line(a) => a,
+            MSeg::Quad(a) => a,
+            MSeg::Cubic(a) => a,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum MShape {
+    /// pts[0] が始点 (= 終点)。セグメントは pts のインデックスで制御点を指す
+    Path { pts: Vec<P>, segs: Vec<MSeg> },
+    /// [cx, cy, rx, ry, rot(rad)]
+    Ellipse { v: [f64; 5], sweep: bool },
+}
+
+#[derive(Clone)]
+pub struct Model {
+    pub colors: Vec<[u8; 3]>,
+    pub shapes: Vec<Vec<MShape>>,
+}
+
+// ------------------------------------------------------------ 変換
+
+fn to_mshape(s: &Shape) -> MShape {
+    match s {
+        Shape::Ellipse { c, rx, ry, rot, sweep } => MShape::Ellipse { v: [c.x, c.y, *rx, *ry, rot.to_radians()], sweep: *sweep },
+        Shape::Path { start, segs } => {
+            let mut pts = vec![*start];
+            let mut out = Vec::new();
+            let n = segs.len();
+            let mut a = 0; // 現在の区間の始点インデックス
+            for (i, sg) in segs.iter().enumerate() {
+                let mut push = |q: P| {
+                    pts.push(q);
+                    pts.len() - 1
+                };
+                let last = i == n - 1;
+                match sg {
+                    Seg::Line(e) => {
+                        let b = if last { 0 } else { push(*e) };
+                        out.push(MSeg::Line([a, b]));
+                        a = b;
+                    }
+                    Seg::Quad(c, e) => {
+                        let ci = push(*c);
+                        let b = if last { 0 } else { push(*e) };
+                        out.push(MSeg::Quad([a, ci, b]));
+                        a = b;
+                    }
+                    Seg::Cubic(c1, c2, e) => {
+                        let i1 = push(*c1);
+                        let i2 = push(*c2);
+                        let b = if last { 0 } else { push(*e) };
+                        out.push(MSeg::Cubic([a, i1, i2, b]));
+                        a = b;
+                    }
+                }
+            }
+            MShape::Path { pts, segs: out }
+        }
+    }
+}
+
+fn to_shape(m: &MShape) -> Shape {
+    match m {
+        MShape::Ellipse { v, sweep } => Shape::Ellipse { c: p(v[0], v[1]), rx: v[2], ry: v[3], rot: v[4].to_degrees(), sweep: *sweep },
+        MShape::Path { pts, segs } => Shape::Path {
+            start: pts[0],
+            segs: segs
+                .iter()
+                .map(|s| match s {
+                    MSeg::Line([_, b]) => Seg::Line(pts[*b]),
+                    MSeg::Quad([_, c, b]) => Seg::Quad(pts[*c], pts[*b]),
+                    MSeg::Cubic([_, c1, c2, b]) => Seg::Cubic(pts[*c1], pts[*c2], pts[*b]),
+                })
+                .collect(),
+        },
+    }
+}
+
+impl Model {
+    pub fn from_layers(layers: &[Layer]) -> Self {
+        Model {
+            colors: layers.iter().map(|l| l.color).collect(),
+            shapes: layers.iter().map(|l| l.shapes.iter().map(to_mshape).collect()).collect(),
+        }
+    }
+    pub fn to_layers(&self) -> Vec<Layer> {
+        self.colors
+            .iter()
+            .zip(&self.shapes)
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(c, s)| Layer { color: *c, shapes: s.iter().map(to_shape).collect() })
+            .collect()
+    }
+    /// 平坦化したパラメータと、パラメータごとの学習率の倍率
+    fn params(&self) -> (Vec<f64>, Vec<f64>) {
+        let (mut v, mut sc) = (Vec::new(), Vec::new());
+        for sh in self.shapes.iter().flatten() {
+            match sh {
+                MShape::Path { pts, .. } => {
+                    for q in pts {
+                        v.extend([q.x, q.y]);
+                        sc.extend([1.0, 1.0]);
+                    }
+                }
+                MShape::Ellipse { v: e, .. } => {
+                    v.extend(e);
+                    sc.extend([1.0, 1.0, 1.0, 1.0, 1.0 / e[2].max(1.0)]);
+                }
+            }
+        }
+        (v, sc)
+    }
+    fn set_params(&mut self, v: &[f64]) {
+        let mut o = 0;
+        for sh in self.shapes.iter_mut().flatten() {
+            match sh {
+                MShape::Path { pts, .. } => {
+                    for q in pts.iter_mut() {
+                        *q = p(v[o], v[o + 1]);
+                        o += 2;
+                    }
+                }
+                MShape::Ellipse { v: e, .. } => {
+                    e.copy_from_slice(&v[o..o + 5]);
+                    e[2] = e[2].max(0.5);
+                    e[3] = e[3].max(0.5);
+                    o += 5;
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ 描画と誤差
+
+pub struct Ctx<'a> {
+    pub w: usize,
+    pub h: usize,
+    pub target: &'a [[f32; 3]],
+    pub prec: u32,
+    pub tol: f64,
+}
+
+fn to_f32(px: &[[u8; 3]]) -> Vec<[f32; 3]> {
+    px.iter().map(|c| c.map(|v| v as f32 / 255.0)).collect()
+}
+
+impl Ctx<'_> {
+    pub fn svg(&self, m: &Model, prec: u32) -> String {
+        crate::to_svg(&m.to_layers(), self.w, self.h, prec, self.tol)
+    }
+    fn render(&self, m: &Model, prec: u32) -> Vec<[f32; 3]> {
+        to_f32(&crate::render(&self.svg(m, prec), self.w as u32, self.h as u32))
+    }
+    fn sse(&self, img: &[[f32; 3]]) -> f64 {
+        img.iter()
+            .zip(self.target)
+            .map(|(a, b)| (0..3).map(|c| ((a[c] - b[c]) as f64).powi(2)).sum::<f64>())
+            .sum()
+    }
+    pub fn psnr_of_sse(&self, sse: f64) -> f64 {
+        let mse = sse / (self.w * self.h * 3) as f64;
+        10.0 * (1.0 / mse.max(1e-12)).log10()
+    }
+    /// 最終出力 (指定の小数桁) での 誤差 + λ·バイト数
+    pub fn objective(&self, m: &Model, lambda: f64) -> (f64, f64, usize) {
+        let svg = self.svg(m, self.prec);
+        let img = to_f32(&crate::render(&svg, self.w as u32, self.h as u32));
+        let sse = self.sse(&img);
+        (sse + lambda * svg.len() as f64, sse, svg.len())
+    }
+}
+
+fn sample(img: &[[f32; 3]], w: usize, h: usize, q: P) -> [f32; 3] {
+    // 画素中心は (x+0.5, y+0.5)
+    let x = (q.x - 0.5).clamp(0.0, (w - 1) as f64);
+    let y = (q.y - 0.5).clamp(0.0, (h - 1) as f64);
+    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (fx, fy) = ((x - x0 as f64) as f32, (y - y0 as f64) as f32);
+    let g = |xx: usize, yy: usize| img[yy * w + xx];
+    let mut o = [0f32; 3];
+    for c in 0..3 {
+        o[c] = g(x0, y0)[c] * (1.0 - fx) * (1.0 - fy)
+            + g(x1, y0)[c] * fx * (1.0 - fy)
+            + g(x0, y1)[c] * (1.0 - fx) * fy
+            + g(x1, y1)[c] * fx * fy;
+    }
+    o
+}
+
+fn d2(a: [f32; 3], b: [f32; 3]) -> f64 {
+    (0..3).map(|c| ((a[c] - b[c]) as f64).powi(2)).sum()
+}
+
+/// バーンスタイン基底 (次数 = cp.len() - 1) で点と微分を計算
+fn bezier(cp: &[P], t: f64, w: &mut [f64; 4]) -> (P, P) {
+    let n = cp.len() - 1;
+    let mt = 1.0 - t;
+    match n {
+        1 => {
+            w[0] = mt;
+            w[1] = t;
+        }
+        2 => {
+            w[0] = mt * mt;
+            w[1] = 2.0 * mt * t;
+            w[2] = t * t;
+        }
+        _ => {
+            w[0] = mt * mt * mt;
+            w[1] = 3.0 * mt * mt * t;
+            w[2] = 3.0 * mt * t * t;
+            w[3] = t * t * t;
+        }
+    }
+    let x = (0..=n).fold(p(0.0, 0.0), |s, k| s + cp[k] * w[k]);
+    let d = match n {
+        1 => cp[1] - cp[0],
+        2 => (cp[1] - cp[0]) * (2.0 * mt) + (cp[2] - cp[1]) * (2.0 * t),
+        _ => (cp[1] - cp[0]) * (3.0 * mt * mt) + (cp[2] - cp[1]) * (6.0 * mt * t) + (cp[3] - cp[2]) * (3.0 * t * t),
+    };
+    (x, d)
+}
+
+const EPS: f64 = 1.5; // 境界の内外の色を読む距離 (px)
+const STEP: f64 = 0.5; // 境界のサンプル間隔 (px)
+
+/// 境界上の点 x での dL/d(外向き変位)。隠れている境界は None
+fn edge_term(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], x: P, n: P) -> Option<f64> {
+    let rin = sample(rend, ctx.w, ctx.h, x - n * EPS);
+    if d2(rin, col) > 0.02 {
+        return None; // 内側に自分の色が見えない = 上のレイヤに隠れている
+    }
+    let rout = sample(rend, ctx.w, ctx.h, x + n * EPS);
+    let t = sample(ctx.target, ctx.w, ctx.h, x);
+    Some(d2(col, t) - d2(rout, t))
+}
+
+fn gradient(ctx: &Ctx, m: &Model, rend: &[[f32; 3]]) -> Vec<f64> {
+    let mut g = Vec::new();
+    for (li, shapes) in m.shapes.iter().enumerate() {
+        let col = m.colors[li].map(|v| v as f32 / 255.0);
+        for sh in shapes {
+            match sh {
+                MShape::Path { pts, segs } => {
+                    let mut gp = vec![p(0.0, 0.0); pts.len()];
+                    let mut w = [0.0; 4];
+                    for s in segs {
+                        let idx = s.idx();
+                        let cp: Vec<P> = idx.iter().map(|&i| pts[i]).collect();
+                        let len: f64 = cp.windows(2).map(|a| (a[1] - a[0]).len()).sum();
+                        let ns = ((len / STEP).ceil() as usize).max(2);
+                        let dt = 1.0 / ns as f64;
+                        for k in 0..ns {
+                            let t = (k as f64 + 0.5) * dt;
+                            let (x, d) = bezier(&cp, t, &mut w);
+                            let sp = d.len();
+                            if sp < 1e-9 {
+                                continue;
+                            }
+                            let tau = d * (1.0 / sp);
+                            // 領域は進行方向の右側 (trace.rs の向き) → 外向き法線は左側
+                            let n = p(tau.y, -tau.x);
+                            if let Some(e) = edge_term(ctx, rend, col, x, n) {
+                                let ds = sp * dt;
+                                for (j, &pi) in idx.iter().enumerate() {
+                                    gp[pi] = gp[pi] + n * (e * w[j] * ds);
+                                }
+                            }
+                        }
+                    }
+                    for q in gp {
+                        g.extend([q.x, q.y]);
+                    }
+                }
+                MShape::Ellipse { v, sweep } => {
+                    let [cx, cy, rx, ry, th] = *v;
+                    let (cs, sn) = (th.cos(), th.sin());
+                    let rot = |q: P| p(q.x * cs - q.y * sn, q.x * sn + q.y * cs);
+                    let per = std::f64::consts::PI * (3.0 * (rx + ry) - ((3.0 * rx + ry) * (rx + 3.0 * ry)).sqrt());
+                    let ns = ((per / STEP).ceil() as usize).max(8);
+                    let dphi = std::f64::consts::TAU / ns as f64;
+                    let mut ge = [0.0; 5];
+                    for k in 0..ns {
+                        let phi = (k as f64 + 0.5) * dphi;
+                        let (c, s) = (phi.cos(), phi.sin());
+                        let x = p(cx, cy) + rot(p(rx * c, ry * s));
+                        let d = rot(p(-rx * s, ry * c));
+                        let sp = d.len();
+                        let tau = d * (if *sweep { 1.0 } else { -1.0 } / sp);
+                        let n = p(tau.y, -tau.x);
+                        if let Some(e) = edge_term(ctx, rend, col, x, n) {
+                            let f = e * sp * dphi;
+                            let drot = p(-(rx * c) * sn - (ry * s) * cs, (rx * c) * cs - (ry * s) * sn);
+                            ge[0] += f * n.x;
+                            ge[1] += f * n.y;
+                            ge[2] += f * n.dot(rot(p(c, 0.0)));
+                            ge[3] += f * n.dot(rot(p(0.0, s)));
+                            ge[4] += f * n.dot(drot);
+                        }
+                    }
+                    g.extend(ge);
+                }
+            }
+        }
+    }
+    g
+}
+
+// ------------------------------------------------------------ 色の閉形式更新
+
+/// 各レイヤが一番上に見えている内部画素の目標色の平均 (= 二乗誤差を最小にする色)
+fn update_colors(ctx: &Ctx, m: &mut Model) {
+    let layers = m.to_layers();
+    let mut svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}" shape-rendering="crispEdges">"#, ctx.w, ctx.h);
+    let live: Vec<usize> = (0..m.colors.len()).filter(|&i| !m.shapes[i].is_empty()).collect();
+    for (k, l) in layers.iter().enumerate() {
+        let mut pw = crate::svgout::PathWriter::new(3, 0.0);
+        for s in &l.shapes {
+            pw.shape(s);
+        }
+        svg += &format!(r#"<path fill="{}" d="{}"/>"#, format!("#{:06x}", k + 1), pw.d);
+    }
+    svg += "</svg>";
+    let ids: Vec<usize> = crate::render(&svg, ctx.w as u32, ctx.h as u32)
+        .iter()
+        .map(|c| ((c[0] as usize) << 16 | (c[1] as usize) << 8 | c[2] as usize).wrapping_sub(1))
+        .collect();
+    let mut sum = vec![[0f64; 4]; layers.len()];
+    for y in 1..ctx.h - 1 {
+        for x in 1..ctx.w - 1 {
+            let i = y * ctx.w + x;
+            let id = ids[i];
+            if id >= layers.len() || [i - 1, i + 1, i - ctx.w, i + ctx.w].iter().any(|&j| ids[j] != id) {
+                continue;
+            }
+            for c in 0..3 {
+                sum[id][c] += ctx.target[i][c] as f64;
+            }
+            sum[id][3] += 1.0;
+        }
+    }
+    for (k, &li) in live.iter().enumerate() {
+        if sum[k][3] > 0.0 {
+            m.colors[li] = [0, 1, 2].map(|c| (sum[k][c] / sum[k][3] * 255.0).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+}
+
+// ------------------------------------------------------------ 最適化
+
+/// Adam で境界を動かす。戻り値は最終 SSE (高精度で描画したもの)
+pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, log: bool) -> f64 {
+    let (mut v, sc) = m.params();
+    let (mut mo, mut ve) = (vec![0.0; v.len()], vec![0.0; v.len()]);
+    let (b1, b2) = (0.9f64, 0.999f64);
+    let mut sse = 0.0;
+    for it in 0..iters {
+        if colors && it % 25 == 0 {
+            update_colors(ctx, m);
+        }
+        let rend = ctx.render(m, 3);
+        sse = ctx.sse(&rend);
+        if log && (it % 50 == 0 || it + 1 == iters) {
+            println!("    iter {it:4}  PSNR {:.2} dB", ctx.psnr_of_sse(sse));
+        }
+        let g = gradient(ctx, m, &rend);
+        // コサイン減衰
+        let a = lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * it as f64 / iters as f64).cos()));
+        let t = (it + 1) as i32;
+        for i in 0..v.len() {
+            mo[i] = b1 * mo[i] + (1.0 - b1) * g[i];
+            ve[i] = b2 * ve[i] + (1.0 - b2) * g[i] * g[i];
+            let mh = mo[i] / (1.0 - b1.powi(t));
+            let vh = ve[i] / (1.0 - b2.powi(t));
+            v[i] -= a * sc[i] * mh / (vh.sqrt() + 1e-8);
+        }
+        m.set_params(&v);
+    }
+    sse
+}
+
+// ------------------------------------------------------------ 簡約 (Optimize & Reduce 風)
+
+fn seg_points(pts: &[P], s: &MSeg) -> Vec<P> {
+    let cp: Vec<P> = s.idx().iter().map(|&i| pts[i]).collect();
+    let len: f64 = cp.windows(2).map(|a| (a[1] - a[0]).len()).sum();
+    let ns = ((len / STEP).ceil() as usize).max(2);
+    let mut w = [0.0; 4];
+    (0..=ns).map(|k| bezier(&cp, k as f64 / ns as f64, &mut w).0).collect()
+}
+
+fn seg_tangent(pts: &[P], s: &MSeg, at_end: bool) -> P {
+    let cp: Vec<P> = s.idx().iter().map(|&i| pts[i]).collect();
+    let mut w = [0.0; 4];
+    let d = bezier(&cp, if at_end { 1.0 } else { 0.0 }, &mut w).1;
+    if d.len() > 1e-9 {
+        return d.norm();
+    }
+    // 退化 (制御点が端点に重なる) なら弦方向
+    (cp[cp.len() - 1] - cp[0]).norm()
+}
+
+/// セグメント j-1 と j を 1 本にまとめた Shape を作る (j=0 は最後と最初の結合)
+fn merge_at(sh: &MShape, j: usize) -> Option<(Shape, f64)> {
+    let MShape::Path { pts, segs } = sh else { return None };
+    let n = segs.len();
+    if n < 3 {
+        return None;
+    }
+    let (a, b) = (&segs[(j + n - 1) % n], &segs[j]);
+    let mut d = seg_points(pts, a);
+    d.extend(seg_points(pts, b).into_iter().skip(1));
+    let (p0, p3) = (pts[a.idx()[0]], pts[*b.idx().last().unwrap()]);
+    let merged = match (a, b) {
+        (MSeg::Line(_), MSeg::Line(_)) => {
+            let dev = d.iter().map(|&q| (q - p0).cross((p3 - p0).norm()).abs()).fold(0.0, f64::max);
+            (Seg::Line(p3), dev)
+        }
+        _ => {
+            let (c, err) = fit::fit_one_cubic(&d, p0, p3, seg_tangent(pts, a, false), seg_tangent(pts, b, true) * -1.0);
+            (Seg::Cubic(c[1], c[2], c[3]), err)
+        }
+    };
+    // Shape に戻して、結合した区間で置き換える (始点が変わる場合は回す)
+    let Shape::Path { segs: old, .. } = to_shape(sh) else { unreachable!() };
+    let mut new_segs = Vec::with_capacity(n - 1);
+    let start;
+    if j == 0 {
+        // 最後と最初を結合: 新しい始点は最後の区間の始点
+        start = pts[segs[n - 1].idx()[0]];
+        new_segs.push(merged.0);
+        new_segs.extend(old[1..n - 1].iter().cloned());
+    } else {
+        start = pts[0];
+        new_segs.extend(old[..j - 1].iter().cloned());
+        new_segs.push(merged.0);
+        new_segs.extend(old[j + 1..].iter().cloned());
+    }
+    Some((Shape::Path { start, segs: new_segs }, merged.1))
+}
+
+pub struct ReduceStats {
+    pub tried: usize,
+    pub merged: usize,
+    pub removed: usize,
+    pub rounded: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cand {
+    /// セグメント j-1 と j を 1 本に統合
+    Merge(usize),
+    /// 小さい図形を削除
+    Remove,
+    /// 図形の座標をすべて整数に丸める (精度もモデル選択の対象にする)
+    Round,
+}
+
+fn is_integral(sh: &MShape) -> bool {
+    let int = |v: f64| (v - v.round()).abs() < 1e-9;
+    match sh {
+        MShape::Path { pts, .. } => pts.iter().all(|q| int(q.x) && int(q.y)),
+        MShape::Ellipse { v, .. } => v[..4].iter().all(|&x| int(x)),
+    }
+}
+
+fn round_shape(sh: &mut MShape) {
+    match sh {
+        MShape::Path { pts, .. } => pts.iter_mut().for_each(|q| *q = p(q.x.round(), q.y.round())),
+        MShape::Ellipse { v, .. } => v[..4].iter_mut().for_each(|x| *x = x.round()),
+    }
+}
+
+/// 候補 (2 区間の結合、小さい図形の削除) を、目的関数 SSE + λ·bytes が下がる限り貪欲に採用する。
+/// 各候補は採否判定の前に数回だけ最適化して、境界を馴染ませる。
+pub fn reduce(ctx: &Ctx, m: &mut Model, lambda: f64, local_iters: usize, max_dev: f64, lr: f64) -> ReduceStats {
+    let mut st = ReduceStats { tried: 0, merged: 0, removed: 0, rounded: 0 };
+    let (mut j_cur, _, _) = ctx.objective(m, lambda);
+    for _round in 0..20 {
+        // 候補: (ズレの大きさ, レイヤ, 図形, 種類)
+        let mut cand: Vec<(f64, usize, usize, Cand)> = Vec::new();
+        for (li, shapes) in m.shapes.iter().enumerate() {
+            for (si, sh) in shapes.iter().enumerate() {
+                if let MShape::Path { segs, .. } = sh {
+                    for j in 0..segs.len() {
+                        if let Some((_, dev)) = merge_at(sh, j) {
+                            if dev < max_dev {
+                                cand.push((dev, li, si, Cand::Merge(j)));
+                            }
+                        }
+                    }
+                }
+                if li > 0 {
+                    let area = shape_area(sh);
+                    if area < 100.0 {
+                        cand.push((area.sqrt(), li, si, Cand::Remove));
+                    }
+                }
+                if !is_integral(sh) {
+                    cand.push((0.5, li, si, Cand::Round));
+                }
+            }
+        }
+        cand.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let mut touched = std::collections::HashSet::new();
+        let mut accepted = 0;
+        for (_, li, si, kind) in cand {
+            if touched.contains(&(li, si)) {
+                continue;
+            }
+            let mut trial = m.clone();
+            match kind {
+                Cand::Merge(j) => {
+                    let Some((s, _)) = merge_at(&m.shapes[li][si], j) else { continue };
+                    trial.shapes[li][si] = to_mshape(&s);
+                }
+                Cand::Remove => {
+                    trial.shapes[li].remove(si);
+                }
+                Cand::Round => round_shape(&mut trial.shapes[li][si]),
+            }
+            st.tried += 1;
+            // 丸めは最適化するとまた端数が出るので、そのまま評価する
+            if local_iters > 0 && kind != Cand::Round {
+                optimize(ctx, &mut trial, local_iters, lr * 0.5, false, false);
+            }
+            let (j_new, _, _) = ctx.objective(&trial, lambda);
+            if j_new < j_cur {
+                j_cur = j_new;
+                *m = trial;
+                accepted += 1;
+                match kind {
+                    Cand::Merge(_) => {
+                        st.merged += 1;
+                        touched.insert((li, si));
+                    }
+                    Cand::Round => {
+                        st.rounded += 1;
+                        touched.insert((li, si));
+                    }
+                    Cand::Remove => {
+                        st.removed += 1;
+                        break; // インデックスがずれるので候補を作り直す
+                    }
+                }
+            }
+        }
+        if accepted == 0 {
+            break;
+        }
+    }
+    st
+}
+
+fn shape_area(sh: &MShape) -> f64 {
+    match sh {
+        MShape::Ellipse { v, .. } => std::f64::consts::PI * v[2] * v[3],
+        MShape::Path { pts, segs } => {
+            let poly: Vec<P> = segs.iter().flat_map(|s| seg_points(pts, s)).collect();
+            let n = poly.len();
+            ((0..n).map(|i| poly[i].cross(poly[(i + 1) % n])).sum::<f64>() / 2.0).abs()
+        }
+    }
+}
+
+/// ほぼ水平/垂直な直線を厳密に軸へ戻す (h/v で書けるように)
+pub fn snap_axis(m: &mut Model) {
+    for sh in m.shapes.iter_mut().flatten() {
+        if let MShape::Path { pts, segs } = sh {
+            for s in segs.iter() {
+                if let MSeg::Line([a, b]) = s {
+                    let d = pts[*b] - pts[*a];
+                    if d.y.abs() < 0.03 * d.x.abs() {
+                        let y = (pts[*a].y + pts[*b].y) / 2.0;
+                        pts[*a].y = y;
+                        pts[*b].y = y;
+                    } else if d.x.abs() < 0.03 * d.y.abs() {
+                        let x = (pts[*a].x + pts[*b].x) / 2.0;
+                        pts[*a].x = x;
+                        pts[*b].x = x;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,17 @@
+icon.png: 256x256, 色数 8, 吸収した画素 656 (量子化だけの PSNR 33.05 dB)
+  tol    bytes     gzip PSNR/orig PSNR/quant  line  cub quad  ell
+ 1.00      713      400     37.98      31.98    35    6    0    2  fit
+-> icon.vec.svg
+-> icon.vec.debug.svg
+icon.png: 256x256, 色数 8, 吸収した画素 656 (量子化だけの PSNR 33.05 dB)
+  tol    bytes     gzip PSNR/orig PSNR/quant  line  cub quad  ell
+ 1.00      713      400     37.98      31.98    35    6    0    2  fit
+    iter    0  PSNR 37.93 dB
+    iter   50  PSNR 41.52 dB
+    iter  100  PSNR 42.72 dB
+    iter  150  PSNR 43.06 dB
+    iter  199  PSNR 43.11 dB
+ 1.00      731      409     42.94      32.84    35    6    0    2  refine (0.2s)
+ 1.00      685      391     42.94      32.74    32    6    0    2  reduce λ=0.05 (試行 39 / 統合 3 / 丸め 1 / 削除 0, 0.3s)
+-> icon.opt.svg
+-> icon.opt.debug.svg
