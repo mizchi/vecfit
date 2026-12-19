@@ -8,16 +8,16 @@ pub struct Quantized {
 }
 
 /// splitmix64: 依存を増やさないための小さな乱数
-struct Rng(u64);
+pub struct Rng(pub u64);
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
         z ^ (z >> 31)
     }
-    fn f64(&mut self) -> f64 {
+    pub fn f64(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
 }
@@ -39,10 +39,7 @@ fn nearest(c: &[f32; 3], centers: &[[f32; 3]]) -> usize {
 
 pub fn kmeans(pixels: &[[u8; 3]], k: usize, iters: usize, seed: u64) -> Quantized {
     let mut rng = Rng(seed);
-    let all: Vec<[f32; 3]> = pixels
-        .iter()
-        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
-        .collect();
+    let all: Vec<[f32; 3]> = pixels.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
     // 学習は間引いたサンプルで行う
     let step = (all.len() / 20000).max(1);
     let sample: Vec<[f32; 3]> = all.iter().step_by(step).copied().collect();
@@ -84,11 +81,7 @@ pub fn kmeans(pixels: &[[u8; 3]], k: usize, iters: usize, seed: u64) -> Quantize
         let mut moved = 0f32;
         for (i, s) in sum.iter().enumerate() {
             if s[3] > 0.0 {
-                let n = [
-                    (s[0] / s[3]) as f32,
-                    (s[1] / s[3]) as f32,
-                    (s[2] / s[3]) as f32,
-                ];
+                let n = [(s[0] / s[3]) as f32, (s[1] / s[3]) as f32, (s[2] / s[3]) as f32];
                 moved = moved.max(d2(&n, &centers[i]));
                 centers[i] = n;
             }
@@ -112,9 +105,6 @@ pub fn kmeans(pixels: &[[u8; 3]], k: usize, iters: usize, seed: u64) -> Quantize
     }
     Quantized {
         labels: raw.iter().map(|&l| remap[l]).collect(),
-        palette: order
-            .iter()
-            .map(|&i| centers[i].map(|v| v.round().clamp(0.0, 255.0) as u8))
-            .collect(),
+        palette: order.iter().map(|&i| centers[i].map(|v| v.round().clamp(0.0, 255.0) as u8)).collect(),
     }
 }

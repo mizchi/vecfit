@@ -1,8 +1,11 @@
+mod dataset;
 mod fit;
 mod layers;
+mod mlp;
 mod quantize;
 mod refine;
 mod svgout;
+mod synth;
 mod trace;
 
 use clap::{Parser, Subcommand};
@@ -60,9 +63,72 @@ enum Cmd {
         /// 簡約候補ごとの局所最適化の反復回数
         #[arg(long, default_value_t = 30)]
         local_iters: usize,
+        /// 簡約候補の採否を予測する学習済みモデル (train で作る)
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// 採否の決め方。--model が無ければ常に render
+        #[arg(long, value_enum, default_value_t = OracleKind::Filter)]
+        oracle: OracleKind,
+        /// filter の余裕幅 (asinh(ΔSSE) の空間)
+        #[arg(long, default_value_t = 1.0)]
+        ml_margin: f64,
         /// tol を振ってレート歪み表を出す (SVG は最後の値で出力)
         #[arg(long, value_delimiter = ',')]
         sweep: Vec<f64>,
+    },
+    /// 合成画像で簡約を実行し、候補ごとの (特徴量, 実際の ΔSSE) を TSV に書き出す
+    GenData {
+        out: PathBuf,
+        #[arg(long, default_value_t = 300)]
+        n: usize,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 160)]
+        size: usize,
+        #[arg(long, default_value_t = 100)]
+        refine: usize,
+        #[arg(long, default_value_t = 4, value_parser = positive)]
+        threads: usize,
+    },
+    /// gen-data の TSV から ΔSSE を予測する MLP を学習する
+    Train {
+        data: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 300, value_parser = positive)]
+        epochs: usize,
+        #[arg(long, default_value_t = 1e-3, value_parser = positive_f64)]
+        lr: f64,
+        /// 隠れ層の幅 (カンマ区切り、各 1 以上)
+        #[arg(long, value_delimiter = ',', default_value = "32,32", value_parser = positive)]
+        hidden: Vec<usize>,
+    },
+    /// 学習に使っていない合成画像で、render / filter / trust の 3 方式を比べる
+    Bench {
+        model: PathBuf,
+        #[arg(long, default_value_t = 24)]
+        n: usize,
+        #[arg(long, default_value_t = 100000)]
+        seed: u64,
+        #[arg(long, default_value_t = 160)]
+        size: usize,
+        #[arg(long, default_value_t = 0.05)]
+        lambda: f64,
+        #[arg(long, default_value_t = 100)]
+        refine: usize,
+        #[arg(long, default_value_t = 4, value_parser = positive)]
+        threads: usize,
+        /// 合成画像に加えて評価する画像 (カンマ区切り)
+        #[arg(long, value_delimiter = ',')]
+        extra: Vec<PathBuf>,
+    },
+    /// 学習用の合成シーンを SVG で書き出す (確認用)
+    Synth {
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 160)]
+        size: usize,
     },
     /// SVG を PNG に描画する (テスト画像の生成用)
     Render { svg: PathBuf, png: PathBuf },
@@ -120,9 +186,7 @@ fn to_debug_svg(layers: &[Layer], w: usize, h: usize, base: &str) -> String {
         let mut pw = svgout::PathWriter::new(2, 0.0);
         for sh in &l.shapes {
             pw.shape(sh);
-            let mut dot = |q: fit::P, c: &str| {
-                dots += &format!(r##"<circle cx="{:.2}" cy="{:.2}" r=".6" fill="{c}"/>"##, q.x, q.y)
-            };
+            let mut dot = |q: fit::P, c: &str| dots += &format!(r##"<circle cx="{:.2}" cy="{:.2}" r=".6" fill="{c}"/>"##, q.x, q.y);
             match sh {
                 Shape::Ellipse { c, .. } => dot(*c, "#0a0"),
                 Shape::Path { start, segs } => {
@@ -173,12 +237,8 @@ fn render(svg: &str, w: u32, h: u32) -> Vec<[u8; 3]> {
 }
 
 fn psnr(a: &[[u8; 3]], b: &[[u8; 3]]) -> f64 {
-    let mse: f64 = a
-        .iter()
-        .zip(b)
-        .map(|(x, y)| (0..3).map(|c| (x[c] as f64 - y[c] as f64).powi(2)).sum::<f64>())
-        .sum::<f64>()
-        / (a.len() * 3) as f64;
+    let mse: f64 =
+        a.iter().zip(b).map(|(x, y)| (0..3).map(|c| (x[c] as f64 - y[c] as f64).powi(2)).sum::<f64>()).sum::<f64>() / (a.len() * 3) as f64;
     if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() }
 }
 
@@ -188,8 +248,88 @@ fn gzip_len(s: &str) -> usize {
     e.finish().unwrap().len()
 }
 
+/// 画像 1 枚を、量子化 → 当てはめ → 微分可能レンダリングまで進める (gen-data と bench 用、既定値で)
+fn prepare(orig: &[[u8; 3]], w: usize, h: usize, refine_iters: usize, target: &[[f32; 3]]) -> refine::Model {
+    let mut q = quantize::kmeans(orig, 8, 30, 1);
+    layers::background_first(&mut q, w, h);
+    layers::cleanup(&mut q.labels, orig, &q.palette, w, h, 4.0, 0.6);
+    let prm = Params { tol: 1.0, corner_deg: 50.0 };
+    let layers = build_layers(&q, w, h, &prm, 4.0, true, &mut Stats::default());
+    let ctx = refine::Ctx { w, h, target, prec: 1, tol: 1.0 };
+    let mut m = refine::Model::from_layers(&layers);
+    refine::optimize(&ctx, &mut m, refine_iters, 0.1, true, false, None);
+    refine::snap_axis(&mut m);
+    m
+}
+
+fn synth_image(seed: u64, size: usize) -> Vec<[u8; 3]> {
+    render(&synth::scene(seed, size), size as u32, size as u32)
+}
+
+fn to_target(orig: &[[u8; 3]]) -> Vec<[f32; 3]> {
+    orig.iter().map(|c| c.map(|v| v as f32 / 255.0)).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum OracleKind {
+    /// 全候補を描画で確かめる
+    Render,
+    /// 予測で絞ってから描画で確かめる
+    Filter,
+    /// 予測を信じ、描画で確かめずに採用する
+    Trust,
+}
+
+fn positive(s: &str) -> Result<usize, String> {
+    match s.parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!("1 以上の整数が必要: {s}")),
+    }
+}
+
+fn positive_f64(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        _ => Err(format!("正の有限値が必要: {s}")),
+    }
+}
+
+/// 0..n を threads 本のスレッドに分けて f を実行し、結果を番号順に返す
+fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let mut out: Vec<(usize, T)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                let f = &f;
+                sc.spawn(move || (t..n).step_by(threads).map(|i| (i, f(i))).collect::<Vec<_>>())
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    out.sort_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
+}
+
+fn read_image(path: &std::path::Path) -> (Vec<[u8; 3]>, usize, usize) {
+    let img = image::open(path).expect("open image").to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let px = img
+        .pixels()
+        .map(|px| {
+            let a = px[3] as u32;
+            [0, 1, 2].map(|c| ((px[c] as u32 * a + 255 * (255 - a)) / 255) as u8)
+        })
+        .collect();
+    (px, w, h)
+}
+
 fn main() {
     match Cli::parse().cmd {
+        Cmd::Synth { out, seed, size } => std::fs::write(out, synth::scene(seed, size)).unwrap(),
+        Cmd::GenData { out, n, seed, size, refine, threads } => gen_data(&out, n, seed, size, refine, threads),
+        Cmd::Train { data, out, epochs, lr, hidden } => train(&data, &out, epochs, lr, &hidden),
+        Cmd::Bench { model, n, seed, size, lambda, refine, threads, extra } => {
+            bench(&model, n, seed, size, lambda, refine, threads, &extra)
+        }
         Cmd::Render { svg, png } => {
             let s = std::fs::read_to_string(&svg).unwrap();
             let tree = resvg::usvg::Tree::from_str(&s, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).unwrap();
@@ -199,7 +339,26 @@ fn main() {
             img.save(&png).unwrap();
             println!("{} -> {} ({w}x{h}, svg {} B)", svg.display(), png.display(), s.len());
         }
-        Cmd::Vectorize { input, output, k, tol, corner, prec, min_area, thin, no_dilate, refine, lr, lambda, local_iters, debug, sweep } => {
+        Cmd::Vectorize {
+            input,
+            output,
+            k,
+            tol,
+            corner,
+            prec,
+            min_area,
+            thin,
+            no_dilate,
+            refine,
+            lr,
+            lambda,
+            local_iters,
+            model,
+            oracle,
+            ml_margin,
+            debug,
+            sweep,
+        } => {
             let img = image::open(&input).expect("open image").to_rgba8();
             let (w, h) = (img.width() as usize, img.height() as usize);
             // 透過は白背景に合成
@@ -261,11 +420,28 @@ fn main() {
                     svg = row(&format!("refine ({:.1}s)", t0.elapsed().as_secs_f64()), &layers);
                     if lambda > 0.0 {
                         let t0 = std::time::Instant::now();
-                        let rs = refine::reduce(&ctx, &mut m, lambda, local_iters, 4.0, lr);
+                        // render ではモデルを使わないので読まない
+                        let net = model.as_ref().filter(|_| oracle != OracleKind::Render).map(|p| load_model(p));
+                        let oracle = match (&net, oracle) {
+                            (None, _) | (_, OracleKind::Render) => refine::Oracle::Render,
+                            (Some(n), OracleKind::Trust) => refine::Oracle::Trust(n),
+                            (Some(n), OracleKind::Filter) => refine::Oracle::Filter(n, ml_margin),
+                        };
+                        let opts = refine::ReduceOpts { lambda, local_iters, max_dev: 4.0, lr, oracle };
+                        let rs = refine::reduce(&ctx, &mut m, &opts, None);
                         refine::snap_axis(&mut m);
                         layers = m.to_layers();
                         svg = row(
-                            &format!("reduce λ={lambda} (試行 {} / 統合 {} / 曲線化 {} / 丸め {} / 削除 {}, {:.1}s)", rs.tried, rs.merged, rs.curved, rs.rounded, rs.removed, t0.elapsed().as_secs_f64()),
+                            &format!(
+                                "reduce λ={lambda} (予測 {} / 描画で確認 {} / 統合 {} / 曲線化 {} / 丸め {} / 削除 {}, {:.1}s)",
+                                rs.predicted,
+                                rs.tried,
+                                rs.merged,
+                                rs.curved,
+                                rs.rounded,
+                                rs.removed,
+                                t0.elapsed().as_secs_f64()
+                            ),
                             &layers,
                         );
                     }
@@ -282,5 +458,366 @@ fn main() {
                 println!("-> {}", dp.display());
             }
         }
+    }
+}
+
+const LAMBDAS: [f64; 4] = [0.01, 0.03, 0.1, 0.3];
+const SPLIT: &str = "val = seed % 5 == 0";
+
+fn load_model(path: &std::path::Path) -> mlp::Mlp {
+    let net = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| mlp::Mlp::load(&t)).and_then(|n| {
+        n.check_features(&refine::FEATURE_NAMES)?;
+        Ok(n)
+    });
+    net.unwrap_or_else(|e| {
+        eprintln!("{}: {e}", path.display());
+        std::process::exit(1)
+    })
+}
+
+/// 合成画像 seed..seed+n で簡約を実行し、試した候補を TSV の行にする。
+/// 画像 i には λ = LAMBDAS[i % 4] を使う。スレッド数によらず同じ行が同じ順で出る
+fn gen_rows(seed: u64, n: usize, size: usize, refine_iters: usize, threads: usize) -> Vec<String> {
+    let t0 = std::time::Instant::now();
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let rows = par_map(n, threads, |i| {
+        let s = seed + i as u64;
+        let orig = synth_image(s, size);
+        let target = to_target(&orig);
+        let mut m = prepare(&orig, size, size, refine_iters, &target);
+        let ctx = refine::Ctx { w: size, h: size, target: &target, prec: 1, tol: 1.0 };
+        // 画像ごとに λ を変えて、いろいろな状態の候補を集める
+        let lambda = LAMBDAS[i % LAMBDAS.len()];
+        let opts = refine::ReduceOpts { lambda, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle: refine::Oracle::Render };
+        let mut log = Vec::new();
+        refine::reduce(&ctx, &mut m, &opts, Some(&mut log));
+        let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if k.is_multiple_of(20) {
+            eprintln!("  {k}/{n} 枚 ({:.0}s)", t0.elapsed().as_secs_f64());
+        }
+        log.iter().map(|r| dataset::format_row(s, lambda, r)).collect::<Vec<_>>()
+    });
+    rows.into_iter().flatten().collect()
+}
+
+fn gen_data(out: &std::path::Path, n: usize, seed: u64, size: usize, refine_iters: usize, threads: usize) {
+    let t0 = std::time::Instant::now();
+    let rows = gen_rows(seed, n, size, refine_iters, threads);
+    let mut text = dataset::header() + "\n";
+    for r in &rows {
+        text += r;
+        text.push('\n');
+    }
+    // 書いたものを契約どおりに読めるか確かめ、照合用の集計を .meta に残す
+    let parsed = dataset::parse(&text).expect("書き出したデータが契約を満たさない");
+    let sm = dataset::summarize(&parsed);
+    std::fs::write(out, &text).unwrap();
+    let lambdas: Vec<String> = LAMBDAS.iter().map(|l| l.to_string()).collect();
+    let meta = [
+        ("schema", dataset::SCHEMA.to_string()),
+        ("grain", "描画で確かめた簡約候補 1 件の試行".into()),
+        ("key", "seed,lambda,round,cand".into()),
+        ("source", format!("synth::scene(seed, {size}) → fit → refine {refine_iters} 反復 → reduce (oracle=render, local_iters=30)")),
+        ("seeds", format!("{seed}..{}", seed + n as u64)),
+        ("size", size.to_string()),
+        ("refine_iters", refine_iters.to_string()),
+        ("lambdas", format!("{} (画像 i に lambdas[i % {}])", lambdas.join(","), LAMBDAS.len())),
+        ("features", refine::FEATURE_NAMES.join(",")),
+        ("rows", sm.rows.to_string()),
+        ("images_with_rows", sm.images.to_string()),
+        ("accepted", sm.accepted.to_string()),
+        ("sum_dsse", format!("{:.6}", sm.sum_dsse)),
+        ("fnv1a64", dataset::fnv1a(text.as_bytes())),
+        ("generator", format!("vecfit {}", env!("CARGO_PKG_VERSION"))),
+    ];
+    let meta_path = meta_path(out);
+    std::fs::write(&meta_path, meta.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect::<String>()).unwrap();
+    println!(
+        "seeds {seed}..{} の {n} 枚 ({} 枚に候補あり) から {} 件 (採用 {}, ΣΔSSE {:.3}) -> {} ({:.0}s)",
+        seed + n as u64,
+        sm.images,
+        sm.rows,
+        sm.accepted,
+        sm.sum_dsse,
+        out.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    println!("-> {}", meta_path.display());
+}
+
+fn meta_path(data: &std::path::Path) -> PathBuf {
+    PathBuf::from(format!("{}.meta", data.display()))
+}
+
+/// seed の集合を、半開区間をカンマで並べた形 "1..5,6..10" にする
+fn seed_ranges(seeds: impl Iterator<Item = u64>) -> String {
+    let set: std::collections::BTreeSet<u64> = seeds.collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut it = set.into_iter().peekable();
+    while let Some(a) = it.next() {
+        let mut b = a + 1;
+        while it.peek() == Some(&b) {
+            it.next();
+            b += 1;
+        }
+        out.push(format!("{a}..{b}"));
+    }
+    out.join(",")
+}
+
+/// seed_ranges の逆。形式が違えば None
+fn parse_seed_ranges(s: &str) -> Option<Vec<(u64, u64)>> {
+    s.split(',')
+        .map(|r| {
+            let (a, b) = r.split_once("..")?;
+            Some((a.parse().ok()?, b.parse().ok()?))
+        })
+        .collect()
+}
+
+fn train(data: &std::path::Path, out: &std::path::Path, epochs: usize, lr: f64, hidden: &[usize]) {
+    let text = std::fs::read_to_string(data).unwrap();
+    let rows = dataset::parse(&text).unwrap_or_else(|e| {
+        eprintln!("{}: {e}", data.display());
+        std::process::exit(1)
+    });
+    let sm = dataset::summarize(&rows);
+    let hash = dataset::fnv1a(text.as_bytes());
+    // .meta があれば出どころを表示し、件数と合計を照合する
+    let dmeta = std::fs::read_to_string(meta_path(data)).map(|t| dataset::parse_meta(&t)).unwrap_or_default();
+    let get = |k: &str| dataset::meta_get(&dmeta, k).unwrap_or("?").to_string();
+    println!("データ {} ({}, seeds {}, size {}, refine {})", data.display(), get("schema"), get("seeds"), get("size"), get("refine_iters"));
+    println!("  {} 件 / {} 枚 / 採用 {} / ΣΔSSE {:.3} / fnv1a64 {hash}", sm.rows, sm.images, sm.accepted, sm.sum_dsse);
+    if !dmeta.is_empty() && (get("rows") != sm.rows.to_string() || get("fnv1a64") != hash) {
+        eprintln!("警告: .meta の件数またはハッシュがデータと一致しない (meta: {} 件, {})", get("rows"), get("fnv1a64"));
+    }
+
+    // 画像単位で分ける (同じ画像の候補が両方に入ると検証が甘くなる)
+    let (va, tr): (Vec<&dataset::Row>, Vec<&dataset::Row>) = rows.iter().partition(|r| r.seed % 5 == 0);
+    let imgs = |v: &[&dataset::Row]| v.iter().map(|r| r.seed).collect::<std::collections::HashSet<_>>().len();
+    println!("学習 {} 件 ({} 枚) / 検証 {} 件 ({} 枚)  [{SPLIT}]", tr.len(), imgs(&tr), va.len(), imgs(&va));
+    if tr.is_empty() || va.is_empty() {
+        eprintln!("学習と検証の両方に 1 枚以上の画像が要る ({SPLIT})。seeds の範囲を広げて gen-data し直す");
+        std::process::exit(1);
+    }
+    let (xs, ys): (Vec<Vec<f64>>, Vec<f64>) = tr.iter().map(|r| (r.x.clone(), mlp::y_fwd(r.dsse))).unzip();
+    let (vx, vy): (Vec<Vec<f64>>, Vec<f64>) = va.iter().map(|r| (r.x.clone(), mlp::y_fwd(r.dsse))).unzip();
+    let train_seed = 7;
+    let mut net = mlp::train(&xs, &ys, (&vx, &vy), hidden, epochs, lr, train_seed).unwrap_or_else(|e| {
+        eprintln!("学習に失敗したのでモデルを書かない: {e}");
+        std::process::exit(1)
+    });
+
+    // 評価: 目的変数の決定係数と、λ ごとの採否判定の正しさ
+    let var = {
+        let m = vy.iter().sum::<f64>() / vy.len() as f64;
+        vy.iter().map(|y| (y - m).powi(2)).sum::<f64>() / vy.len() as f64
+    };
+    let base = mlp::mse(&net, &vx, &vy);
+    let r2 = 1.0 - base / var;
+    println!("\n検証: MSE {base:.4}, R² {r2:.3} (asinh(ΔSSE) に対して)");
+    // 正解は実測の ΔSSE と Δbytes、予測は描画前に分かる特徴量 (最適化前の dbytes) だけを使う
+    let ib = refine::FEATURE_NAMES.iter().position(|&n| n == "dbytes").unwrap();
+    println!("\n{:>8} {:>8} {:>8} {:>8} {:>8}  (採用 = ΔJ < 0)", "λ", "正解率", "適合率", "再現率", "採用率");
+    let conf = |label: String, truth_pred: &dyn Fn(&dataset::Row) -> (bool, bool)| {
+        let (mut tp, mut fp, mut fneg, mut tn) = (0, 0, 0, 0);
+        for r in &va {
+            match truth_pred(r) {
+                (true, true) => tp += 1,
+                (false, true) => fp += 1,
+                (true, false) => fneg += 1,
+                (false, false) => tn += 1,
+            }
+        }
+        let n = (tp + fp + fneg + tn) as f64;
+        println!(
+            "{label:>8} {:>8.3} {:>8.3} {:>8.3} {:>8.3}",
+            (tp + tn) as f64 / n,
+            tp as f64 / (tp + fp).max(1) as f64,
+            tp as f64 / (tp + fneg).max(1) as f64,
+            (tp + fneg) as f64 / n
+        );
+    };
+    for lambda in [0.01, 0.05, 0.2] {
+        conf(lambda.to_string(), &|r| (r.dsse + lambda * (r.dbytes as f64) < 0.0, mlp::y_inv(net.predict(&r.x)) + lambda * r.x[ib] < 0.0));
+    }
+    // 記録したときの λ での実際の採否 (accepted 列) との一致
+    conf("記録時".into(), &|r| (r.accepted, mlp::y_inv(net.predict(&r.x)) + r.lambda * r.x[ib] < 0.0));
+
+    // 特徴量の重要度 (並べ替え重要度): 1 列だけ検証データ内でずらしたとき MSE がどれだけ悪化するか
+    println!("\n特徴量の重要度 (列をずらしたときの検証 MSE の増加)");
+    let nf = refine::FEATURE_NAMES.len();
+    // 検証データの行の置換 (乱数で固定)。全列に同じ置換を使う
+    let perm = {
+        let mut rng = quantize::Rng(13);
+        let mut p: Vec<usize> = (0..vx.len()).collect();
+        for i in (1..p.len()).rev() {
+            p.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+        }
+        p
+    };
+    let mut imp: Vec<(f64, &str)> = (0..nf)
+        .map(|j| {
+            let px: Vec<Vec<f64>> = (0..vx.len())
+                .map(|i| {
+                    let mut x = vx[i].clone();
+                    x[j] = vx[perm[i]][j];
+                    x
+                })
+                .collect();
+            (mlp::mse(&net, &px, &vy) - base, refine::FEATURE_NAMES[j])
+        })
+        .collect();
+    imp.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    for (d, name) in imp {
+        println!("  {name:>14} {d:+.4}");
+    }
+
+    let hidden_s: Vec<String> = hidden.iter().map(|h| h.to_string()).collect();
+    net.features = refine::FEATURE_NAMES.iter().map(|s| s.to_string()).collect();
+    net.meta = vec![
+        ("data".into(), data.file_name().unwrap().to_string_lossy().into_owned()),
+        ("data_schema".into(), get("schema")),
+        ("data_seeds".into(), get("seeds")),
+        // bench の重なり検査に使う。.meta ではなく、実際に学習に使った行から求める
+        ("train_seeds".into(), seed_ranges(tr.iter().map(|r| r.seed))),
+        ("data_size".into(), get("size")),
+        ("data_rows".into(), sm.rows.to_string()),
+        ("data_fnv1a64".into(), hash),
+        ("split".into(), SPLIT.into()),
+        ("hidden".into(), hidden_s.join(",")),
+        ("epochs".into(), epochs.to_string()),
+        ("lr".into(), lr.to_string()),
+        ("train_seed".into(), train_seed.to_string()),
+        ("val_rows".into(), va.len().to_string()),
+        ("val_mse".into(), format!("{base:.4}")),
+        ("val_r2".into(), format!("{r2:.3}")),
+    ];
+    std::fs::write(out, net.save()).unwrap();
+    println!("-> {}", out.display());
+}
+
+/// bench の 1 方式・1 画像の結果
+struct Run {
+    j: f64,
+    sse: f64,
+    bytes: usize,
+    secs: f64,
+    /// 描画で確かめた候補の数
+    tried: usize,
+    /// 予測した候補の数
+    predicted: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench(model: &std::path::Path, n: usize, seed: u64, size: usize, lambda: f64, refine_iters: usize, threads: usize, extra: &[PathBuf]) {
+    let net = load_model(model);
+    // 学習に使った画像と重なっていないか (重なると汎化を測れない)
+    let meta = |k: &str| dataset::meta_get(&net.meta, k).unwrap_or("?").to_string();
+    println!("モデル {} (学習データ: {} 件, fnv1a64 {})", model.display(), meta("data_rows"), meta("data_fnv1a64"));
+    println!("評価: 合成画像 seeds {seed}..{} (size {size}, refine {refine_iters}) と実画像 {} 枚", seed + n as u64, extra.len());
+    match parse_seed_ranges(&meta("train_seeds")) {
+        Some(rs) if rs.iter().any(|&(a, b)| seed < b && a < seed + n as u64) => {
+            println!("警告: 評価用の seeds が学習に使った seeds と重なっている")
+        }
+        Some(_) => {}
+        None => println!("注意: モデルに train_seeds が無いので、学習データとの重なりを確かめられない"),
+    }
+    let names = ["render", "filter δ=0", "filter δ=1", "trust"];
+    // 各画像: 方式ごとに (J, SSE, bytes, 秒, 描画確認数, 予測数)
+    let total = n + extra.len();
+    let res = par_map(total, threads, |i| {
+        let (orig, w, h) = if i < n { (synth_image(seed + i as u64, size), size, size) } else { read_image(&extra[i - n]) };
+        let target = to_target(&orig);
+        let m0 = prepare(&orig, w, h, refine_iters, &target);
+        let ctx = refine::Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
+        let j0 = ctx.objective(&m0, lambda);
+        let rows: Vec<Run> = (0..names.len())
+            .map(|mode| {
+                let oracle = match mode {
+                    0 => refine::Oracle::Render,
+                    1 => refine::Oracle::Filter(&net, 0.0),
+                    2 => refine::Oracle::Filter(&net, 1.0),
+                    _ => refine::Oracle::Trust(&net),
+                };
+                let opts = refine::ReduceOpts { lambda, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle };
+                let mut m = m0.clone();
+                let t0 = std::time::Instant::now();
+                let st = refine::reduce(&ctx, &mut m, &opts, None);
+                let secs = t0.elapsed().as_secs_f64();
+                refine::snap_axis(&mut m);
+                let (j, sse, bytes) = ctx.objective(&m, lambda);
+                Run { j, sse, bytes, secs, tried: st.tried, predicted: st.predicted }
+            })
+            .collect();
+        (j0, (w * h) as f64, rows)
+    });
+    let psnr_of = |sse: f64, npx: f64| 10.0 * (npx * 3.0 / sse.max(1e-12)).log10();
+    let report = |label: &str, idx: &[usize]| {
+        println!("\n{label} ({} 枚, λ={lambda})", idx.len());
+        println!("{:>11} {:>10} {:>9} {:>9} {:>8} {:>9} {:>7}", "方式", "J 平均", "bytes", "PSNR", "秒", "描画確認", "予測");
+        let base = idx.iter().map(|&i| res[i].0.0).sum::<f64>() / idx.len() as f64;
+        let bbytes = idx.iter().map(|&i| res[i].0.2 as f64).sum::<f64>() / idx.len() as f64;
+        let bpsnr = idx.iter().map(|&i| psnr_of(res[i].0.1, res[i].1)).sum::<f64>() / idx.len() as f64;
+        println!("{:>11} {:>10.2} {:>9.1} {:>9.2} {:>8} {:>9} {:>7}", "(簡約前)", base, bbytes, bpsnr, "-", "-", "-");
+        for (mode, name) in names.iter().enumerate() {
+            let k = idx.len() as f64;
+            let avg = |f: &dyn Fn(&Run, f64) -> f64| idx.iter().map(|&i| f(&res[i].2[mode], res[i].1)).sum::<f64>() / k;
+            println!(
+                "{:>11} {:>10.2} {:>9.1} {:>9.2} {:>8.2} {:>9.1} {:>7.1}",
+                name,
+                avg(&|r, _| r.j),
+                avg(&|r, _| r.bytes as f64),
+                avg(&|r, npx| psnr_of(r.sse, npx)),
+                avg(&|r, _| r.secs),
+                avg(&|r, _| r.tried as f64),
+                avg(&|r, _| r.predicted as f64)
+            );
+        }
+    };
+    if n > 0 {
+        report("合成テスト画像", &(0..n).collect::<Vec<_>>());
+    }
+    for (k, p) in extra.iter().enumerate() {
+        report(&p.display().to_string(), &[n + k]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 同じ入力からは、スレッド数によらず同じ行が同じ順で出る (再実行で件数と合計が変わらない)
+    #[test]
+    fn gen_rows_is_reproducible() {
+        // 2 スレッドでは画像 0,2 と 1,3 に分かれるので、番号順に並べ直さないと順序が変わる
+        let a = gen_rows(11, 4, 64, 10, 1);
+        let b = gen_rows(11, 4, 64, 10, 2);
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
+        let text = dataset::header() + "\n" + &a.join("\n") + "\n";
+        let rows = dataset::parse(&text).unwrap();
+        assert!(rows.iter().all(|r| (11..15).contains(&r.seed) && r.lambda == LAMBDAS[(r.seed - 11) as usize % 4]));
+    }
+
+    #[test]
+    fn seed_ranges_roundtrip() {
+        let s = seed_ranges([7, 1, 2, 3, 9, 8, 20].into_iter());
+        assert_eq!(s, "1..4,7..10,20..21");
+        assert_eq!(parse_seed_ranges(&s), Some(vec![(1, 4), (7, 10), (20, 21)]));
+        assert_eq!(parse_seed_ranges("?"), None);
+    }
+
+    #[test]
+    fn cli_rejects_invalid_values() {
+        let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("vecfit").chain(args.iter().copied()));
+        assert!(parse(&["vectorize", "a.png", "--oracle", "truts"]).is_err());
+        assert!(parse(&["vectorize", "a.png", "--oracle", "trust"]).is_ok());
+        assert!(parse(&["gen-data", "o.tsv", "--threads", "0"]).is_err());
+        assert!(parse(&["bench", "m", "--threads", "0"]).is_err());
+        assert!(parse(&["train", "d.tsv", "-o", "m", "--epochs", "0"]).is_err());
+        assert!(parse(&["train", "d.tsv", "-o", "m", "--hidden", "32,0"]).is_err());
+        assert!(parse(&["train", "d.tsv", "-o", "m", "--lr", "NaN"]).is_err());
+        assert!(parse(&["train", "d.tsv", "-o", "m"]).is_ok());
     }
 }

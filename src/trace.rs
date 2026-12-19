@@ -19,9 +19,7 @@ pub struct Loop {
 pub fn trace_loops(mask: &[bool], w: usize, h: usize) -> Vec<Loop> {
     let vw = w + 1;
     let idx = |x: usize, y: usize| y * vw + x;
-    let inside = |x: i32, y: i32| {
-        x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && mask[y as usize * w + x as usize]
-    };
+    let inside = |x: i32, y: i32| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && mask[y as usize * w + x as usize];
     // 各頂点から出る有向辺 (方向ビット)。領域が進行方向の右側に来るように張る。
     let mut out = vec![0u8; vw * (h + 1)];
     for y in 0..h {
@@ -58,10 +56,7 @@ pub fn trace_loops(mask: &[bool], w: usize, h: usize) -> Vec<Loop> {
                     verts.push((x, y));
                     let bits = out[idx(x as usize, y as usize)];
                     // 鞍点では右折を優先 (= 斜めにだけ接する画素を別領域として扱う)
-                    let nd = [(d + 1) % 4, d, (d + 3) % 4]
-                        .into_iter()
-                        .find(|&c| bits & (1 << c) != 0)
-                        .expect("broken boundary");
+                    let nd = [(d + 1) % 4, d, (d + 3) % 4].into_iter().find(|&c| bits & (1 << c) != 0).expect("broken boundary");
                     out[idx(x as usize, y as usize)] &= !(1 << nd);
                     d = nd;
                     x += DIRS[d].0;
@@ -74,10 +69,7 @@ pub fn trace_loops(mask: &[bool], w: usize, h: usize) -> Vec<Loop> {
                     let (x1, y1) = verts[(i + 1) % n];
                     a2 += x0 as i64 * y1 as i64 - x1 as i64 * y0 as i64;
                 }
-                loops.push(Loop {
-                    verts,
-                    area: a2 as f64 / 2.0,
-                });
+                loops.push(Loop { verts, area: a2 as f64 / 2.0 });
             }
         }
     }

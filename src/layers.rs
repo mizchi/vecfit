@@ -169,6 +169,12 @@ pub fn background_first(q: &mut crate::quantize::Quantized, w: usize, h: usize) 
     let c = q.palette.remove(bg as usize);
     q.palette.insert(0, c);
     for l in q.labels.iter_mut() {
-        *l = if *l == bg { 0 } else if *l < bg { *l + 1 } else { *l };
+        *l = if *l == bg {
+            0
+        } else if *l < bg {
+            *l + 1
+        } else {
+            *l
+        };
     }
 }
