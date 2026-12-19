@@ -140,6 +140,20 @@ impl Model {
         }
         (v, sc)
     }
+    /// パラメータごとの持ち主 (レイヤ, 図形)。params() と同じ並び
+    fn param_owners(&self) -> Vec<(usize, usize)> {
+        let mut o = Vec::new();
+        for (li, shapes) in self.shapes.iter().enumerate() {
+            for (si, sh) in shapes.iter().enumerate() {
+                let n = match sh {
+                    MShape::Path { pts, .. } => 2 * pts.len(),
+                    MShape::Ellipse { .. } => 5,
+                };
+                o.extend(std::iter::repeat_n((li, si), n));
+            }
+        }
+        o
+    }
     fn set_params(&mut self, v: &[f64]) {
         let mut o = 0;
         for sh in self.shapes.iter_mut().flatten() {
@@ -381,8 +395,13 @@ fn update_colors(ctx: &Ctx, m: &mut Model) {
 // ------------------------------------------------------------ 最適化
 
 /// Adam で境界を動かす。戻り値は最終 SSE (高精度で描画したもの)
-pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, log: bool) -> f64 {
+/// `only` を与えると、その (レイヤ, 図形) のパラメータだけを動かす (簡約候補の局所最適化用)。
+pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, log: bool, only: Option<(usize, usize)>) -> f64 {
     let (mut v, sc) = m.params();
+    let active: Vec<bool> = match only {
+        None => vec![true; v.len()],
+        Some(o) => m.param_owners().into_iter().map(|w| w == o).collect(),
+    };
     let (mut mo, mut ve) = (vec![0.0; v.len()], vec![0.0; v.len()]);
     let (b1, b2) = (0.9f64, 0.999f64);
     let mut sse = 0.0;
@@ -399,7 +418,7 @@ pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, l
         // コサイン減衰
         let a = lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * it as f64 / iters as f64).cos()));
         let t = (it + 1) as i32;
-        for i in 0..v.len() {
+        for i in (0..v.len()).filter(|&i| active[i]) {
             mo[i] = b1 * mo[i] + (1.0 - b1) * g[i];
             ve[i] = b2 * ve[i] + (1.0 - b2) * g[i] * g[i];
             let mh = mo[i] / (1.0 - b1.powi(t));
@@ -471,17 +490,82 @@ fn merge_at(sh: &MShape, j: usize) -> Option<(Shape, f64)> {
     Some((Shape::Path { start, segs: new_segs }, merged.1))
 }
 
+/// なめらかとみなす折れ角 (度)
+const SMOOTH_DEG: f64 = 40.0;
+
+fn turn_deg(a: P, b: P) -> f64 {
+    a.dot(b).clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+/// 直線の連なり segs[j..j+k] (添字は循環) を 1 本の 3 次ベジェに置き換える。
+/// 緩い曲線は古典的な当てはめで直線の列になりやすい (12px 程度では直線と区別できない) ので、
+/// それを曲線に戻すための候補。
+/// - 連なりの内部の節点はすべてなめらか (折れ角 < SMOOTH_DEG)
+/// - 両端の少なくとも一方がなめらかに隣とつながる (= 曲線の一部。矩形の辺は対象外)
+///
+/// 接線: なめらかな端では、隣が曲線ならその接線をそのまま使い (G1 を保つ)、
+/// 隣が直線なら 2 本の向きの平均を使う。折れた端では直線自身の向きを使う。
+fn curve_lines(sh: &MShape, j: usize, k: usize) -> Option<(Shape, f64)> {
+    let MShape::Path { pts, segs } = sh else { return None };
+    let n = segs.len();
+    if k == 0 || k >= n {
+        return None;
+    }
+    let chain: Vec<&MSeg> = (0..k).map(|t| &segs[(j + t) % n]).collect();
+    if !chain.iter().all(|s| matches!(s, MSeg::Line(_))) {
+        return None;
+    }
+    let dir = |s: &MSeg, end: bool| seg_tangent(pts, s, end);
+    for t in 1..k {
+        if turn_deg(dir(chain[t - 1], true), dir(chain[t], false)) > SMOOTH_DEG {
+            return None;
+        }
+    }
+    let (prev, next) = (&segs[(j + n - 1) % n], &segs[(j + k) % n]);
+    let (first, last) = (chain[0], chain[k - 1]);
+    let smooth_in = turn_deg(dir(prev, true), dir(first, false)) < SMOOTH_DEG;
+    let smooth_out = turn_deg(dir(last, true), dir(next, false)) < SMOOTH_DEG;
+    if !smooth_in && !smooth_out {
+        return None;
+    }
+    let is_line = |s: &MSeg| matches!(s, MSeg::Line(_));
+    let t1 = match (smooth_in, is_line(prev)) {
+        (true, false) => dir(prev, true),
+        (true, true) => (dir(prev, true) + dir(first, false)).norm(),
+        _ => dir(first, false),
+    };
+    let t2 = match (smooth_out, is_line(next)) {
+        (true, false) => dir(next, false),
+        (true, true) => (dir(last, true) + dir(next, false)).norm(),
+        _ => dir(last, true),
+    } * -1.0;
+    let (p0, p3) = (pts[first.idx()[0]], pts[last.idx()[1]]);
+    let mut d = seg_points(pts, first);
+    for s in &chain[1..] {
+        d.extend(seg_points(pts, s).into_iter().skip(1));
+    }
+    let (c, err) = fit::fit_one_cubic(&d, p0, p3, t1, t2);
+    // 置き換えた曲線が先頭に来るように回す (始点は p0 になる)
+    let Shape::Path { segs: old, .. } = to_shape(sh) else { unreachable!() };
+    let mut new_segs = vec![Seg::Cubic(c[1], c[2], c[3])];
+    new_segs.extend((k..n).map(|t| old[(j + t) % n].clone()));
+    Some((Shape::Path { start: p0, segs: new_segs }, err))
+}
+
 pub struct ReduceStats {
     pub tried: usize,
     pub merged: usize,
     pub removed: usize,
     pub rounded: usize,
+    pub curved: usize,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Cand {
     /// セグメント j-1 と j を 1 本に統合
     Merge(usize),
+    /// 直線の連なり segs[j..j+k] を 1 本の 3 次ベジェに置き換え
+    Curve(usize, usize),
     /// 小さい図形を削除
     Remove,
     /// 図形の座標をすべて整数に丸める (精度もモデル選択の対象にする)
@@ -506,7 +590,7 @@ fn round_shape(sh: &mut MShape) {
 /// 候補 (2 区間の結合、小さい図形の削除) を、目的関数 SSE + λ·bytes が下がる限り貪欲に採用する。
 /// 各候補は採否判定の前に数回だけ最適化して、境界を馴染ませる。
 pub fn reduce(ctx: &Ctx, m: &mut Model, lambda: f64, local_iters: usize, max_dev: f64, lr: f64) -> ReduceStats {
-    let mut st = ReduceStats { tried: 0, merged: 0, removed: 0, rounded: 0 };
+    let mut st = ReduceStats { tried: 0, merged: 0, removed: 0, rounded: 0, curved: 0 };
     let (mut j_cur, _, _) = ctx.objective(m, lambda);
     for _round in 0..20 {
         // 候補: (ズレの大きさ, レイヤ, 図形, 種類)
@@ -518,6 +602,14 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, lambda: f64, local_iters: usize, max_dev
                         if let Some((_, dev)) = merge_at(sh, j) {
                             if dev < max_dev {
                                 cand.push((dev, li, si, Cand::Merge(j)));
+                            }
+                        }
+                        // 長い連なりほど節約が大きいので先に試す
+                        for k in 1..=6 {
+                            if let Some((_, dev)) = curve_lines(sh, j, k) {
+                                if dev < max_dev {
+                                    cand.push((dev - (k - 1) as f64, li, si, Cand::Curve(j, k)));
+                                }
                             }
                         }
                     }
@@ -546,6 +638,10 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, lambda: f64, local_iters: usize, max_dev
                     let Some((s, _)) = merge_at(&m.shapes[li][si], j) else { continue };
                     trial.shapes[li][si] = to_mshape(&s);
                 }
+                Cand::Curve(j, k) => {
+                    let Some((s, _)) = curve_lines(&m.shapes[li][si], j, k) else { continue };
+                    trial.shapes[li][si] = to_mshape(&s);
+                }
                 Cand::Remove => {
                     trial.shapes[li].remove(si);
                 }
@@ -554,9 +650,18 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, lambda: f64, local_iters: usize, max_dev
             st.tried += 1;
             // 丸めは最適化するとまた端数が出るので、そのまま評価する
             if local_iters > 0 && kind != Cand::Round {
-                optimize(ctx, &mut trial, local_iters, lr * 0.5, false, false);
+                optimize(ctx, &mut trial, local_iters, lr * 0.5, false, false, Some((li, si)));
             }
-            let (j_new, _, _) = ctx.objective(&trial, lambda);
+            let (j_new, sse_new, bytes_new) = ctx.objective(&trial, lambda);
+            if std::env::var("VECFIT_DEBUG_REDUCE").is_ok() {
+                let (_, sse_old, bytes_old) = ctx.objective(m, lambda);
+                eprintln!(
+                    "  layer {li} shape {si} {kind:?}: ΔJ {:+.2} (ΔSSE {:+.2}, Δbytes {:+})",
+                    j_new - j_cur,
+                    sse_new - sse_old,
+                    bytes_new as i64 - bytes_old as i64
+                );
+            }
             if j_new < j_cur {
                 j_cur = j_new;
                 *m = trial;
@@ -564,6 +669,10 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, lambda: f64, local_iters: usize, max_dev
                 match kind {
                     Cand::Merge(_) => {
                         st.merged += 1;
+                        touched.insert((li, si));
+                    }
+                    Cand::Curve(..) => {
+                        st.curved += 1;
                         touched.insert((li, si));
                     }
                     Cand::Round => {
