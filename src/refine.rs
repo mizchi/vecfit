@@ -554,11 +554,54 @@ fn curve_lines(sh: &MShape, j: usize, k: usize) -> Option<(Shape, f64)> {
 
 pub struct ReduceStats {
     pub tried: usize,
+    pub predicted: usize,
     pub merged: usize,
     pub removed: usize,
     pub rounded: usize,
     pub curved: usize,
 }
+
+/// 候補の採否をどう決めるか
+pub enum Oracle<'a> {
+    /// すべての候補を局所最適化して描画し、J が下がるか確かめる (正確だが遅い)
+    Render,
+    /// 学習したモデルで ΔJ を予測し、下がりそうな候補だけを描画で確かめる。
+    /// 2 つ目は余裕幅: asinh(ΔSSE) の空間で、損益分岐点からこれだけ悪い予測までは確かめる
+    /// (予測誤差の標準偏差は 0.9 程度なので、1.0 前後で取りこぼしが減る)
+    Filter(&'a crate::mlp::Mlp, f64),
+    /// 予測を信じて、描画で確かめずに採用する (最も速い)
+    Trust(&'a crate::mlp::Mlp),
+}
+
+pub struct ReduceOpts<'a> {
+    pub lambda: f64,
+    pub local_iters: usize,
+    pub max_dev: f64,
+    pub lr: f64,
+    pub oracle: Oracle<'a>,
+}
+
+/// 学習データの 1 行: 候補の特徴量と、実際の ΔSSE (局所最適化後、出力精度で描画)
+pub struct Sample {
+    pub x: Vec<f64>,
+    pub dsse: f64,
+}
+
+pub const FEATURE_NAMES: [&str; 13] = [
+    "is_merge",
+    "is_curve",
+    "is_remove",
+    "is_round",
+    "chain_len",
+    "ln_len",
+    "visible_frac",
+    "contrast",
+    "ln_disp_max",
+    "ln_disp_mean",
+    "ln_proxy",
+    "dbytes",
+    "ln_area",
+];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Cand {
@@ -587,27 +630,144 @@ fn round_shape(sh: &mut MShape) {
     }
 }
 
-/// 候補 (2 区間の結合、小さい図形の削除) を、目的関数 SSE + λ·bytes が下がる限り貪欲に採用する。
-/// 各候補は採否判定の前に数回だけ最適化して、境界を馴染ませる。
-pub fn reduce(ctx: &Ctx, m: &mut Model, lambda: f64, local_iters: usize, max_dev: f64, lr: f64) -> ReduceStats {
-    let mut st = ReduceStats { tried: 0, merged: 0, removed: 0, rounded: 0, curved: 0 };
-    let (mut j_cur, _, _) = ctx.objective(m, lambda);
+/// 境界のサンプル (点, 外向き法線, 長さ)。sel で区間を選ぶ (None は全部)
+fn boundary_samples(sh: &MShape, sel: Option<&[usize]>) -> Vec<(P, P, f64)> {
+    let mut out = Vec::new();
+    match sh {
+        MShape::Path { pts, segs } => {
+            let all: Vec<usize> = (0..segs.len()).collect();
+            let mut w = [0.0; 4];
+            for &si in sel.unwrap_or(&all) {
+                let cp: Vec<P> = segs[si].idx().iter().map(|&i| pts[i]).collect();
+                let len: f64 = cp.windows(2).map(|a| (a[1] - a[0]).len()).sum();
+                let ns = ((len / STEP).ceil() as usize).max(2);
+                let dt = 1.0 / ns as f64;
+                for k in 0..ns {
+                    let (x, d) = bezier(&cp, (k as f64 + 0.5) * dt, &mut w);
+                    let sp = d.len();
+                    if sp > 1e-9 {
+                        let tau = d * (1.0 / sp);
+                        out.push((x, p(tau.y, -tau.x), sp * dt));
+                    }
+                }
+            }
+        }
+        MShape::Ellipse { v, sweep } => {
+            let [cx, cy, rx, ry, th] = *v;
+            let (cs, sn) = (th.cos(), th.sin());
+            let rot = |q: P| p(q.x * cs - q.y * sn, q.x * sn + q.y * cs);
+            let ns = ((std::f64::consts::TAU * rx.max(ry) / STEP).ceil() as usize).max(8);
+            let dphi = std::f64::consts::TAU / ns as f64;
+            for k in 0..ns {
+                let phi = (k as f64 + 0.5) * dphi;
+                let x = p(cx, cy) + rot(p(rx * phi.cos(), ry * phi.sin()));
+                let d = rot(p(-rx * phi.sin(), ry * phi.cos()));
+                let sp = d.len();
+                let tau = d * (if *sweep { 1.0 } else { -1.0 } / sp);
+                out.push((x, p(tau.y, -tau.x), sp * dphi));
+            }
+        }
+    }
+    out
+}
+
+/// 候補が書き換える区間
+fn affected(sh: &MShape, kind: Cand) -> Option<Vec<usize>> {
+    let MShape::Path { segs, .. } = sh else { return None };
+    let n = segs.len();
+    match kind {
+        Cand::Merge(j) => Some(vec![(j + n - 1) % n, j]),
+        Cand::Curve(j, k) => Some((0..k).map(|t| (j + t) % n).collect()),
+        _ => None,
+    }
+}
+
+/// 描画せずに計算できる特徴量 (FEATURE_NAMES の順)。rend は現在の描画結果
+fn cand_features(ctx: &Ctx, rend: &[[f32; 3]], m: &Model, li: usize, si: usize, kind: Cand, trial: &Model, dbytes: f64) -> Vec<f64> {
+    let sh = &m.shapes[li][si];
+    let col = m.colors[li].map(|v| v as f32 / 255.0);
+    let old = boundary_samples(sh, affected(sh, kind).as_deref());
+    let (mut len, mut vis, mut con) = (0.0, 0.0, 0.0);
+    for &(x, n, ds) in &old {
+        len += ds;
+        let rin = sample(rend, ctx.w, ctx.h, x - n * EPS);
+        if d2(rin, col) < 0.02 {
+            vis += ds;
+            con += d2(col, sample(rend, ctx.w, ctx.h, x + n * EPS)) * ds;
+        }
+    }
+    let vis_frac = vis / len.max(1e-9);
+    let contrast = con / vis.max(1e-9);
+    let area = shape_area(sh);
+    // 境界がどれだけ動くか: 書き換え前の各サンプルから、書き換え後の境界までの最短距離
+    let (dmax, dmean) = if kind == Cand::Remove {
+        (area.sqrt(), area.sqrt())
+    } else {
+        let new: Vec<P> = boundary_samples(&trial.shapes[li][si], None).into_iter().map(|s| s.0).collect();
+        let ds: Vec<f64> = old.iter().map(|&(x, _, _)| new.iter().map(|&q| (q - x).len()).fold(f64::INFINITY, f64::min)).collect();
+        (ds.iter().copied().fold(0.0, f64::max), ds.iter().sum::<f64>() / ds.len().max(1) as f64)
+    };
+    let (k, is) = match kind {
+        Cand::Merge(_) => (2.0, [1.0, 0.0, 0.0, 0.0]),
+        Cand::Curve(_, k) => (k as f64, [0.0, 1.0, 0.0, 0.0]),
+        Cand::Remove => (0.0, [0.0, 0.0, 1.0, 0.0]),
+        Cand::Round => (0.0, [0.0, 0.0, 0.0, 1.0]),
+    };
+    vec![
+        is[0],
+        is[1],
+        is[2],
+        is[3],
+        k,
+        len.ln_1p(),
+        vis_frac,
+        contrast,
+        dmax.ln_1p(),
+        dmean.ln_1p(),
+        // 塗り替わる面積 × 色の差 ≈ ΔSSE の粗い見積もり
+        (contrast * dmean * len * vis_frac * 3.0).ln_1p(),
+        dbytes,
+        area.ln_1p(),
+    ]
+}
+
+fn apply(m: &Model, li: usize, si: usize, kind: Cand) -> Option<Model> {
+    let mut t = m.clone();
+    match kind {
+        Cand::Merge(j) => t.shapes[li][si] = to_mshape(&merge_at(&m.shapes[li][si], j)?.0),
+        Cand::Curve(j, k) => t.shapes[li][si] = to_mshape(&curve_lines(&m.shapes[li][si], j, k)?.0),
+        Cand::Remove => {
+            t.shapes[li].remove(si);
+        }
+        Cand::Round => round_shape(&mut t.shapes[li][si]),
+    }
+    Some(t)
+}
+
+/// 候補 (区間の統合・曲線化、小さい図形の削除、座標の丸め) を、
+/// 目的関数 J = SSE + λ·bytes が下がる限り貪欲に採用する (Optimize & Reduce 風)。
+/// log を渡すと、描画で確かめた候補ごとに (特徴量, 実際の ΔSSE) を記録する (学習データ用)。
+pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec<Sample>>) -> ReduceStats {
+    let mut st = ReduceStats { tried: 0, predicted: 0, merged: 0, removed: 0, rounded: 0, curved: 0 };
+    let (mut j_cur, mut sse_cur, mut bytes_cur) = ctx.objective(m, o.lambda);
+    let need_feat = log.is_some() || !matches!(o.oracle, Oracle::Render);
+    let debug = std::env::var("VECFIT_DEBUG_REDUCE").is_ok();
     for _round in 0..20 {
-        // 候補: (ズレの大きさ, レイヤ, 図形, 種類)
+        // 候補: (優先度, レイヤ, 図形, 種類)。優先度が小さいものから試す
         let mut cand: Vec<(f64, usize, usize, Cand)> = Vec::new();
         for (li, shapes) in m.shapes.iter().enumerate() {
             for (si, sh) in shapes.iter().enumerate() {
                 if let MShape::Path { segs, .. } = sh {
                     for j in 0..segs.len() {
                         if let Some((_, dev)) = merge_at(sh, j) {
-                            if dev < max_dev {
+                            if dev < o.max_dev {
                                 cand.push((dev, li, si, Cand::Merge(j)));
                             }
                         }
                         // 長い連なりほど節約が大きいので先に試す
                         for k in 1..=6 {
                             if let Some((_, dev)) = curve_lines(sh, j, k) {
-                                if dev < max_dev {
+                                if dev < o.max_dev {
                                     cand.push((dev - (k - 1) as f64, li, si, Cand::Curve(j, k)));
                                 }
                             }
@@ -625,60 +785,72 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, lambda: f64, local_iters: usize, max_dev
                 }
             }
         }
+        let mut rend = if need_feat { ctx.render(m, 3) } else { Vec::new() };
+
+        // 学習モデルがあれば、予測 ΔJ = 予測 ΔSSE + λ·Δbytes で並べ替え、下がらない候補を捨てる
+        if let Oracle::Filter(net, _) | Oracle::Trust(net) = o.oracle {
+            let margin = if let Oracle::Filter(_, d) = o.oracle { d } else { 0.0 };
+            let mut scored = Vec::new();
+            for &(_, li, si, kind) in &cand {
+                let Some(trial) = apply(m, li, si, kind) else { continue };
+                let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
+                let x = cand_features(ctx, &rend, m, li, si, kind, &trial, dbytes);
+                // 採用されるには ΔSSE < -λ·Δbytes が必要。asinh 空間で損益分岐点と比べる
+                let gap = net.predict(&x) - crate::mlp::y_fwd(-o.lambda * dbytes);
+                st.predicted += 1;
+                if gap < margin {
+                    scored.push((gap, li, si, kind));
+                }
+            }
+            cand = scored;
+        }
         cand.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+
         let mut touched = std::collections::HashSet::new();
         let mut accepted = 0;
         for (_, li, si, kind) in cand {
             if touched.contains(&(li, si)) {
                 continue;
             }
-            let mut trial = m.clone();
-            match kind {
-                Cand::Merge(j) => {
-                    let Some((s, _)) = merge_at(&m.shapes[li][si], j) else { continue };
-                    trial.shapes[li][si] = to_mshape(&s);
-                }
-                Cand::Curve(j, k) => {
-                    let Some((s, _)) = curve_lines(&m.shapes[li][si], j, k) else { continue };
-                    trial.shapes[li][si] = to_mshape(&s);
-                }
-                Cand::Remove => {
-                    trial.shapes[li].remove(si);
-                }
-                Cand::Round => round_shape(&mut trial.shapes[li][si]),
-            }
-            st.tried += 1;
+            let Some(mut trial) = apply(m, li, si, kind) else { continue };
+            let feat = log.is_some().then(|| {
+                let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
+                cand_features(ctx, &rend, m, li, si, kind, &trial, dbytes)
+            });
             // 丸めは最適化するとまた端数が出るので、そのまま評価する
-            if local_iters > 0 && kind != Cand::Round {
-                optimize(ctx, &mut trial, local_iters, lr * 0.5, false, false, Some((li, si)));
+            if o.local_iters > 0 && kind != Cand::Round && kind != Cand::Remove {
+                optimize(ctx, &mut trial, o.local_iters, o.lr * 0.5, false, false, Some((li, si)));
             }
-            let (j_new, sse_new, bytes_new) = ctx.objective(&trial, lambda);
-            if std::env::var("VECFIT_DEBUG_REDUCE").is_ok() {
-                let (_, sse_old, bytes_old) = ctx.objective(m, lambda);
-                eprintln!(
-                    "  layer {li} shape {si} {kind:?}: ΔJ {:+.2} (ΔSSE {:+.2}, Δbytes {:+})",
-                    j_new - j_cur,
-                    sse_new - sse_old,
-                    bytes_new as i64 - bytes_old as i64
-                );
-            }
-            if j_new < j_cur {
-                j_cur = j_new;
+            let ok = if let Oracle::Trust(_) = o.oracle {
+                true
+            } else {
+                st.tried += 1;
+                let (j_new, sse_new, bytes_new) = ctx.objective(&trial, o.lambda);
+                if debug {
+                    eprintln!(
+                        "  layer {li} shape {si} {kind:?}: ΔJ {:+.2} (ΔSSE {:+.2}, Δbytes {:+})",
+                        j_new - j_cur,
+                        sse_new - sse_cur,
+                        bytes_new as i64 - bytes_cur as i64
+                    );
+                }
+                if let (Some(log), Some(x)) = (log.as_deref_mut(), feat) {
+                    log.push(Sample { x, dsse: sse_new - sse_cur });
+                }
+                j_new < j_cur
+            };
+            if ok {
                 *m = trial;
+                (j_cur, sse_cur, bytes_cur) = ctx.objective(m, o.lambda);
+                if need_feat {
+                    rend = ctx.render(m, 3);
+                }
                 accepted += 1;
+                touched.insert((li, si));
                 match kind {
-                    Cand::Merge(_) => {
-                        st.merged += 1;
-                        touched.insert((li, si));
-                    }
-                    Cand::Curve(..) => {
-                        st.curved += 1;
-                        touched.insert((li, si));
-                    }
-                    Cand::Round => {
-                        st.rounded += 1;
-                        touched.insert((li, si));
-                    }
+                    Cand::Merge(_) => st.merged += 1,
+                    Cand::Curve(..) => st.curved += 1,
+                    Cand::Round => st.rounded += 1,
                     Cand::Remove => {
                         st.removed += 1;
                         break; // インデックスがずれるので候補を作り直す
