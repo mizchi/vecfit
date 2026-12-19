@@ -1,5 +1,5 @@
 //! 依存なしの小さな多層パーセプトロン (全結合 + ReLU) と、Adam による学習。
-//! 簡約候補の特徴量から ΔSSE (誤差の増減) を回帰するのに使う。
+//! 簡約候補の特徴量から ΔSSE (誤差の増減) と Δbytes (局所最適化後のバイト数の増減) を同時に回帰するのに使う。
 
 use crate::quantize::Rng;
 
@@ -22,12 +22,15 @@ pub struct Mlp {
     pub meta: Vec<(String, String)>,
 }
 
-const FORMAT: &str = "vecfit-mlp/2";
-const TARGET: &str = "asinh(dsse)";
+const FORMAT: &str = "vecfit-mlp/3";
+/// 出力の並び。どちらも y_fwd で変換した値を予測する
+pub const TARGETS: [&str; 2] = ["asinh(dsse)", "asinh(dbytes_obs)"];
+pub const OUT_DSSE: usize = 0;
+pub const OUT_DBYTES: usize = 1;
 
-/// 目的変数の変換: 符号を保った対数的な圧縮 (ΔSSE は裾が重い)
-pub fn y_fwd(dsse: f64) -> f64 {
-    dsse.asinh()
+/// 目的変数の変換: 符号を保った対数的な圧縮 (ΔSSE も Δbytes も裾が重い)
+pub fn y_fwd(v: f64) -> f64 {
+    v.asinh()
 }
 pub fn y_inv(y: f64) -> f64 {
     y.sinh()
@@ -64,18 +67,19 @@ impl Mlp {
         acts
     }
 
-    pub fn predict(&self, x: &[f64]) -> f64 {
-        self.forward_all(x).last().unwrap()[0]
+    /// 出力 (TARGETS の順、y_fwd で変換した空間)
+    pub fn predict(&self, x: &[f64]) -> Vec<f64> {
+        self.forward_all(x).pop().unwrap()
     }
 
     fn nparam(&self) -> usize {
         self.layers.iter().map(|l| l.w.len() + l.b.len()).sum()
     }
 
-    /// 1 サンプルの二乗誤差 (pred − y)² の勾配を scale 倍して grad に足す。並びは層ごとに w, b
-    fn backprop(&self, x: &[f64], y: f64, scale: f64, grad: &mut [f64]) {
+    /// 1 サンプルの二乗誤差の和 Σ(pred − y)² の勾配を scale 倍して grad に足す。並びは層ごとに w, b
+    fn backprop(&self, x: &[f64], y: &[f64], scale: f64, grad: &mut [f64]) {
         let acts = self.forward_all(x);
-        let mut delta = vec![2.0 * (acts.last().unwrap()[0] - y) * scale];
+        let mut delta: Vec<f64> = acts.last().unwrap().iter().zip(y).map(|(p, t)| 2.0 * (p - t) * scale).collect();
         let mut off = grad.len();
         for li in (0..self.layers.len()).rev() {
             let l = &self.layers[li];
@@ -105,7 +109,7 @@ impl Mlp {
     }
 
     pub fn save(&self) -> String {
-        let mut s = format!("{FORMAT}\nfeatures\t{}\ntarget\t{TARGET}\n", self.features.join(","));
+        let mut s = format!("{FORMAT}\nfeatures\t{}\ntarget\t{}\n", self.features.join(","), TARGETS.join(","));
         for (k, v) in &self.meta {
             s += &format!("{k}\t{v}\n");
         }
@@ -139,8 +143,8 @@ impl Mlp {
         };
         let features: Vec<String> = take(&mut meta, "features")?.split(',').map(String::from).collect();
         let target = take(&mut meta, "target")?;
-        if target != TARGET {
-            return Err(format!("目的変数が違う: {target} ({TARGET} が必要)"));
+        if target != TARGETS.join(",") {
+            return Err(format!("目的変数が違う: {target} ({} が必要)", TARGETS.join(",")));
         }
         let sizes: Vec<usize> = lines
             .next()
@@ -148,8 +152,8 @@ impl Mlp {
             .split(' ')
             .map(|t| t.parse::<usize>().ok().filter(|&n| n > 0).ok_or(format!("層の大きさが正の整数でない: {t}")))
             .collect::<Result<_, _>>()?;
-        if sizes.len() < 2 || *sizes.last().unwrap() != 1 {
-            return Err(format!("層の大きさ {sizes:?}: 2 層以上で、出力は 1 次元である必要がある"));
+        if sizes.len() < 2 || *sizes.last().unwrap() != TARGETS.len() {
+            return Err(format!("層の大きさ {sizes:?}: 2 層以上で、出力は {} 次元である必要がある", TARGETS.len()));
         }
         let mut nums = |what: &str| -> Result<Vec<f64>, String> {
             let l = lines.next().ok_or(format!("{what} の行が足りない"))?;
@@ -180,13 +184,13 @@ impl Mlp {
     }
 }
 
-/// 回帰の学習。xs: 特徴量、ys: 変換済みの目的変数。
+/// 回帰の学習。xs: 特徴量、ys: 変換済みの目的変数 (行ごとに同じ次元)。損失は全出力の二乗誤差の和。
 /// 戻り値は学習済みモデル (検証誤差が最小だったエポックのもの)。
 /// 学習・検証のどちらかが空のときや、有限の検証誤差が一度も出なかったときはエラー
 pub fn train(
     xs: &[Vec<f64>],
-    ys: &[f64],
-    val: (&[Vec<f64>], &[f64]),
+    ys: &[Vec<f64>],
+    val: (&[Vec<f64>], &[Vec<f64>]),
     hidden: &[usize],
     epochs: usize,
     lr: f64,
@@ -199,10 +203,14 @@ pub fn train(
         return Err(format!("epochs ({epochs}) と隠れ層の幅 ({hidden:?}) は正、lr ({lr}) は正の有限値である必要がある"));
     }
     let d = xs[0].len();
+    let k = ys.first().map_or(0, Vec::len);
+    if k == 0 || ys.len() != xs.len() || ys.iter().chain(val.1).any(|y| y.len() != k) || val.1.len() != val.0.len() {
+        return Err("目的変数の行数か次元が揃っていない".into());
+    }
     let mut rng = Rng(seed);
     let mut sizes = vec![d];
     sizes.extend(hidden);
-    sizes.push(1);
+    sizes.push(k);
     let mut net = Mlp::new(&sizes, &mut rng);
     // 標準化
     for j in 0..d {
@@ -226,7 +234,7 @@ pub fn train(
         for chunk in order.chunks(batch) {
             let mut grad = vec![0.0; nparam];
             for &i in chunk {
-                net.backprop(&xs[i], ys[i], 1.0 / chunk.len() as f64, &mut grad);
+                net.backprop(&xs[i], &ys[i], 1.0 / chunk.len() as f64, &mut grad);
             }
             // Adam
             step += 1;
@@ -254,29 +262,42 @@ pub fn train(
     best.map(|b| b.1).ok_or_else(|| "有限の検証誤差が一度も出なかった (学習が発散した)".into())
 }
 
-pub fn mse(net: &Mlp, xs: &[Vec<f64>], ys: &[f64]) -> f64 {
-    xs.iter().zip(ys).map(|(x, y)| (net.predict(x) - y).powi(2)).sum::<f64>() / xs.len().max(1) as f64
+/// 出力ごとの平均二乗誤差
+pub fn mse_each(net: &Mlp, xs: &[Vec<f64>], ys: &[Vec<f64>]) -> Vec<f64> {
+    let k = ys.first().map_or(0, Vec::len);
+    let mut s = vec![0.0; k];
+    for (x, y) in xs.iter().zip(ys) {
+        for (si, (p, t)) in s.iter_mut().zip(net.predict(x).iter().zip(y)) {
+            *si += (p - t).powi(2);
+        }
+    }
+    s.iter().map(|v| v / xs.len().max(1) as f64).collect()
+}
+
+/// 全出力の平均二乗誤差の和 (学習の損失と同じ尺度)
+pub fn mse(net: &Mlp, xs: &[Vec<f64>], ys: &[Vec<f64>]) -> f64 {
+    mse_each(net, xs, ys).iter().sum()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn toy(n: usize, seed: u64) -> (Vec<Vec<f64>>, Vec<f64>) {
+    fn toy(n: usize, seed: u64) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
         let mut rng = Rng(seed);
         let xs: Vec<Vec<f64>> = (0..n).map(|_| vec![rng.f64() * 4.0 - 2.0, rng.f64() * 10.0, rng.f64()]).collect();
-        // 非線形 (|x0|) を含む関数。ReLU 2 層なら表せる
-        let ys = xs.iter().map(|x| x[0].abs() - 0.1 * x[1] + 0.5).collect();
+        // 非線形 (|x0|, max) を含む 2 つの関数。ReLU 2 層なら表せる
+        let ys = xs.iter().map(|x| vec![x[0].abs() - 0.1 * x[1] + 0.5, (x[2] - 0.5).max(0.0) * 3.0 - 0.2 * x[0]]).collect();
         (xs, ys)
     }
 
     #[test]
     fn backprop_matches_finite_difference() {
-        let net = Mlp::new(&[3, 5, 4, 1], &mut Rng(3));
-        let (x, y) = (vec![0.3, -1.2, 0.8], 0.7);
+        let net = Mlp::new(&[3, 5, 4, 2], &mut Rng(3));
+        let (x, y) = (vec![0.3, -1.2, 0.8], vec![0.7, -0.4]);
         let mut g = vec![0.0; net.nparam()];
-        net.backprop(&x, y, 1.0, &mut g);
-        let loss = |n: &Mlp| (n.predict(&x) - y).powi(2);
+        net.backprop(&x, &y, 1.0, &mut g);
+        let loss = |n: &Mlp| n.predict(&x).iter().zip(&y).map(|(p, t)| (p - t).powi(2)).sum::<f64>();
         let eps = 1e-6;
         let mut idx = 0;
         for li in 0..net.layers.len() {
@@ -304,17 +325,18 @@ mod tests {
         let (xs, ys) = toy(2000, 1);
         let (vx, vy) = toy(300, 2);
         let net = train(&xs, &ys, (&vx, &vy), &[16, 16], 60, 3e-3, 7).unwrap();
-        let var = {
-            let m = vy.iter().sum::<f64>() / vy.len() as f64;
-            vy.iter().map(|y| (y - m).powi(2)).sum::<f64>() / vy.len() as f64
-        };
-        let r2 = 1.0 - mse(&net, &vx, &vy) / var;
-        assert!(r2 > 0.98, "R² = {r2}");
+        // 出力ごとに R² を見る (片方だけ学べていない、を見逃さない)
+        for (j, e) in mse_each(&net, &vx, &vy).into_iter().enumerate() {
+            let m = vy.iter().map(|y| y[j]).sum::<f64>() / vy.len() as f64;
+            let var = vy.iter().map(|y| (y[j] - m).powi(2)).sum::<f64>() / vy.len() as f64;
+            let r2 = 1.0 - e / var;
+            assert!(r2 > 0.97, "出力 {j}: R² = {r2}");
+        }
     }
 
     #[test]
     fn save_load_roundtrip() {
-        let mut net = Mlp::new(&[3, 4, 1], &mut Rng(5));
+        let mut net = Mlp::new(&[3, 4, 2], &mut Rng(5));
         net.mu = vec![0.1, -0.2, 0.3];
         net.sd = vec![1.5, 2.0, 0.5];
         net.features = vec!["a".into(), "b".into(), "c".into()];
@@ -334,33 +356,37 @@ mod tests {
     }
 
     fn saved(sizes: &str, mu: &str, sd: &str, rest: &str) -> String {
-        format!("{FORMAT}\nfeatures\ta,b\ntarget\t{TARGET}\ndata\ttrials---\n---\n{sizes}\n{mu}\n{sd}\n{rest}")
+        format!("{FORMAT}\nfeatures\ta,b\ntarget\t{}\ndata\ttrials---\n---\n{sizes}\n{mu}\n{sd}\n{rest}", TARGETS.join(","))
     }
 
     #[test]
     fn load_validates_shape_and_values() {
         // 見出しの値に "---" を含んでも読める
-        let ok = saved("2 1", "0 0", "1 1", "0.5 -0.5\n0.1\n");
+        let ok = saved("2 2", "0 0", "1 1", "0.5 -0.5 1 0\n0.1 -1\n");
         let net = Mlp::load(&ok).unwrap();
-        assert_eq!(net.predict(&[2.0, 1.0]), 0.1 + 0.5);
-        // 出力層が無い / 出力が 1 次元でない
+        assert_eq!(net.predict(&[2.0, 1.0]), vec![0.1 + 0.5, -1.0 + 2.0]);
+        // 出力層が無い / 出力の次元が TARGETS と合わない
         assert!(Mlp::load(&saved("2", "0 0", "1 1", "")).is_err());
-        assert!(Mlp::load(&saved("2 2", "0 0", "1 1", "0 0 0 0\n0 0\n")).is_err());
+        assert!(Mlp::load(&saved("2 1", "0 0", "1 1", "0 0\n0\n")).is_err());
+        assert!(Mlp::load(&saved("2 3", "0 0", "1 1", "0 0 0 0 0 0\n0 0 0\n")).is_err());
         // 層の大きさが 0、スケールが 0、非有限の重み
-        assert!(Mlp::load(&saved("2 0 1", "0 0", "1 1", "\n\n\n0\n")).is_err());
-        assert!(Mlp::load(&saved("2 1", "0 0", "1 0", "0.5 -0.5\n0.1\n")).is_err());
-        assert!(Mlp::load(&saved("2 1", "0 0", "1 1", "NaN 0\n0.1\n")).is_err());
+        assert!(Mlp::load(&saved("2 0 2", "0 0", "1 1", "\n\n\n0 0\n")).is_err());
+        assert!(Mlp::load(&saved("2 2", "0 0", "1 0", "0.5 -0.5 1 0\n0.1 -1\n")).is_err());
+        assert!(Mlp::load(&saved("2 2", "0 0", "1 1", "NaN 0 1 0\n0.1 -1\n")).is_err());
+        // 目的変数が 1 つだけの古い見出し
+        assert!(Mlp::load(&ok.replace(&TARGETS.join(","), "asinh(dsse)")).is_err());
     }
 
     #[test]
     fn train_rejects_empty_or_invalid_settings() {
         let (xs, ys) = toy(10, 1);
-        let empty: (&[Vec<f64>], &[f64]) = (&[], &[]);
+        let empty: (&[Vec<f64>], &[Vec<f64>]) = (&[], &[]);
         assert!(train(&xs, &ys, empty, &[4], 1, 1e-3, 1).is_err());
         assert!(train(&[], &[], (&xs, &ys), &[4], 1, 1e-3, 1).is_err());
         assert!(train(&xs, &ys, (&xs, &ys), &[4], 0, 1e-3, 1).is_err());
         assert!(train(&xs, &ys, (&xs, &ys), &[0], 1, 1e-3, 1).is_err());
         assert!(train(&xs, &ys, (&xs, &ys), &[4], 1, f64::NAN, 1).is_err());
+        assert!(train(&xs, &ys, (&xs, &ys[..5]), &[4], 1, 1e-3, 1).is_err());
         assert!(train(&xs, &ys, (&xs, &ys), &[4], 1, 1e-3, 1).is_ok());
     }
 }
