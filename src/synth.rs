@@ -14,8 +14,8 @@ impl Rng {
 }
 
 const PALETTE: [&str; 14] = [
-    "#e53e3e", "#dd6b20", "#d69e2e", "#38a169", "#319795", "#3182ce", "#5a67d8", "#805ad5", "#d53f8c", "#1a202c", "#4a5568",
-    "#a0aec0", "#f6e05e", "#9ae6b4",
+    "#e53e3e", "#dd6b20", "#d69e2e", "#38a169", "#319795", "#3182ce", "#5a67d8", "#805ad5", "#d53f8c", "#1a202c", "#4a5568", "#a0aec0",
+    "#f6e05e", "#9ae6b4",
 ];
 const BACKGROUNDS: [&str; 4] = ["#ffffff", "#f7fafc", "#f4efe6", "#edf2f7"];
 
@@ -123,4 +123,13 @@ pub fn scene(seed: u64, size: usize) -> String {
         }
     }
     svg + "</svg>"
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn same_seed_same_scene() {
+        assert_eq!(super::scene(42, 160), super::scene(42, 160));
+        assert_ne!(super::scene(42, 160), super::scene(43, 160));
+    }
 }

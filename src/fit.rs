@@ -59,8 +59,17 @@ pub enum Seg {
 #[derive(Clone, Debug)]
 pub enum Shape {
     /// rx >= ry。rot は度。sweep は SVG の sweep-flag。
-    Ellipse { c: P, rx: f64, ry: f64, rot: f64, sweep: bool },
-    Path { start: P, segs: Vec<Seg> },
+    Ellipse {
+        c: P,
+        rx: f64,
+        ry: f64,
+        rot: f64,
+        sweep: bool,
+    },
+    Path {
+        start: P,
+        segs: Vec<Seg>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -97,7 +106,13 @@ pub fn fit_loop(pts: &[P], area: f64, prm: &Params, st: &mut Stats) -> Shape {
     });
     if dbg.is_some() {
         for &i in &dp {
-            eprintln!("dp {i:4} ({:6.1},{:6.1}) corner_angle {:?} corner {}", pts[i].x, pts[i].y, corner_angle(pts, i, prm.tol).map(|a| a.round()), is_corner(i));
+            eprintln!(
+                "dp {i:4} ({:6.1},{:6.1}) corner_angle {:?} corner {}",
+                pts[i].x,
+                pts[i].y,
+                corner_angle(pts, i, prm.tol).map(|a| a.round()),
+                is_corner(i)
+            );
         }
     }
 
@@ -243,11 +258,7 @@ fn finalize(start: P, segs: Vec<Seg>, tol: f64, st: &mut Stats) -> Shape {
                 } else {
                     let q1 = (c1 * 3.0 - cur) * 0.5;
                     let q2 = (c2 * 3.0 - e) * 0.5;
-                    if (q1 - q2).len() < tol * 0.5 {
-                        Seg::Quad((q1 + q2) * 0.5, e)
-                    } else {
-                        Seg::Cubic(c1, c2, e)
-                    }
+                    if (q1 - q2).len() < tol * 0.5 { Seg::Quad((q1 + q2) * 0.5, e) } else { Seg::Cubic(c1, c2, e) }
                 }
             }
             other => other,
@@ -357,11 +368,7 @@ fn turn_angle(pts: &[P], i: usize, k: usize) -> f64 {
 /// 閉多角形の Douglas–Peucker。残った頂点のインデックスを返す。
 fn dp_closed(pts: &[P], eps: f64) -> Vec<usize> {
     let n = pts.len();
-    let far = (0..n)
-        .max_by(|&a, &b| {
-            (pts[a] - pts[0]).len().partial_cmp(&(pts[b] - pts[0]).len()).unwrap()
-        })
-        .unwrap();
+    let far = (0..n).max_by(|&a, &b| (pts[a] - pts[0]).len().partial_cmp(&(pts[b] - pts[0]).len()).unwrap()).unwrap();
     let mut keep = vec![0, far];
     dp_rec(pts, 0, far, eps, &mut keep);
     dp_rec(pts, far, n, eps, &mut keep);
@@ -387,10 +394,11 @@ fn dp_rec(pts: &[P], a: usize, b: usize, eps: f64, keep: &mut Vec<usize>) {
     }
 }
 
-/// コーナー判定: 頂点の前後 K 点にそれぞれ直線を当て、
-///   - 2 直線のなす角が corner_deg より大きく
+/// コーナー判定: 頂点の前後 K 点にそれぞれ直線を当て、次の両方を満たすときコーナーとする。
+///   - 2 直線のなす角が corner_deg より大きい
 ///   - 2 直線の交点が実際の境界点の近く (円弧なら交点は外側に離れる)
-/// のときコーナーとする。前後 3 点の弦で角度を測るとピクセルの階段に引きずられる。
+///
+/// 前後 3 点の弦で角度を測るとピクセルの階段に引きずられる。
 fn corner_angle(pts: &[P], i: usize, tol: f64) -> Option<f64> {
     let n = pts.len();
     let kk = 8.min(n / 4);
@@ -576,11 +584,7 @@ fn straight_runs(pts: &[P], min_run: usize, delta: f64, corners: &[usize]) -> Ve
 
 fn end_tangent(pc: &[P], at_end: bool) -> P {
     let k = 3.min(pc.len() - 1).max(1);
-    if at_end {
-        (pc[pc.len() - 1 - k] - pc[pc.len() - 1]).norm()
-    } else {
-        (pc[k] - pc[0]).norm()
-    }
+    if at_end { (pc[pc.len() - 1 - k] - pc[pc.len() - 1]).norm() } else { (pc[k] - pc[0]).norm() }
 }
 
 fn center_tangent(pts: &[P], i: usize) -> P {
@@ -628,11 +632,7 @@ fn gen_bezier(d: &[P], u: &[f64], p0: P, p3: P, t1: P, t2: P) -> [P; 4] {
     }
     let det = c00 * c11 - c01 * c01;
     let seg = (p3 - p0).len();
-    let (mut al, mut ar) = if det.abs() > 1e-12 {
-        ((x0 * c11 - x1 * c01) / det, (c00 * x1 - c01 * x0) / det)
-    } else {
-        (0.0, 0.0)
-    };
+    let (mut al, mut ar) = if det.abs() > 1e-12 { ((x0 * c11 - x1 * c01) / det, (c00 * x1 - c01 * x0) / det) } else { (0.0, 0.0) };
     if al < 1e-6 * seg || ar < 1e-6 * seg || al > 3.0 * seg || ar > 3.0 * seg {
         al = seg / 3.0;
         ar = seg / 3.0;

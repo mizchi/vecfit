@@ -16,7 +16,14 @@ pub struct Mlp {
     mu: Vec<f64>,
     sd: Vec<f64>,
     layers: Vec<Dense>,
+    /// 入力の特徴量名。読み込み時に、使う側の特徴量と一致するか確かめる
+    pub features: Vec<String>,
+    /// 出どころ (学習データ、ハイパーパラメータ、検証の値) を `key<TAB>value` で持つ
+    pub meta: Vec<(String, String)>,
 }
+
+const FORMAT: &str = "vecfit-mlp/2";
+const TARGET: &str = "asinh(dsse)";
 
 /// 目的変数の変換: 符号を保った対数的な圧縮 (ΔSSE は裾が重い)
 pub fn y_fwd(dsse: f64) -> f64 {
@@ -37,7 +44,7 @@ impl Mlp {
                 Dense { nin, nout, w, b: vec![0.0; nout] }
             })
             .collect();
-        Mlp { mu: vec![0.0; sizes[0]], sd: vec![1.0; sizes[0]], layers }
+        Mlp { mu: vec![0.0; sizes[0]], sd: vec![1.0; sizes[0]], layers, features: Vec::new(), meta: Vec::new() }
     }
 
     /// 各層の出力 (活性化後) を返す。最後の層は線形
@@ -61,10 +68,51 @@ impl Mlp {
         self.forward_all(x).last().unwrap()[0]
     }
 
+    fn nparam(&self) -> usize {
+        self.layers.iter().map(|l| l.w.len() + l.b.len()).sum()
+    }
+
+    /// 1 サンプルの二乗誤差 (pred − y)² の勾配を scale 倍して grad に足す。並びは層ごとに w, b
+    fn backprop(&self, x: &[f64], y: f64, scale: f64, grad: &mut [f64]) {
+        let acts = self.forward_all(x);
+        let mut delta = vec![2.0 * (acts.last().unwrap()[0] - y) * scale];
+        let mut off = grad.len();
+        for li in (0..self.layers.len()).rev() {
+            let l = &self.layers[li];
+            let inp = &acts[li];
+            off -= l.w.len() + l.b.len();
+            for o in 0..l.nout {
+                for k in 0..l.nin {
+                    grad[off + o * l.nin + k] += delta[o] * inp[k];
+                }
+                grad[off + l.w.len() + o] += delta[o];
+            }
+            if li > 0 {
+                // ReLU: 前の層で活性化していた素子にだけ誤差を戻す
+                delta =
+                    (0..l.nin).map(|k| if inp[k] > 0.0 { (0..l.nout).map(|o| delta[o] * l.w[o * l.nin + k]).sum() } else { 0.0 }).collect();
+            }
+        }
+    }
+
+    /// 特徴量名が一致しなければ理由を返す (古いモデルを新しい特徴量で使うのを防ぐ)
+    pub fn check_features(&self, names: &[&str]) -> Result<(), String> {
+        if self.features.iter().map(String::as_str).eq(names.iter().copied()) {
+            Ok(())
+        } else {
+            Err(format!("特徴量が一致しない。モデル: [{}] / 現在: [{}]。train で作り直す", self.features.join(","), names.join(",")))
+        }
+    }
+
     pub fn save(&self) -> String {
-        let mut s = String::new();
+        let mut s = format!("{FORMAT}\nfeatures\t{}\ntarget\t{TARGET}\n", self.features.join(","));
+        for (k, v) in &self.meta {
+            s += &format!("{k}\t{v}\n");
+        }
+        s += "---\n";
         let line = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(" ") + "\n";
-        let sizes: Vec<String> = std::iter::once(self.layers[0].nin).chain(self.layers.iter().map(|l| l.nout)).map(|n| n.to_string()).collect();
+        let sizes: Vec<String> =
+            std::iter::once(self.layers[0].nin).chain(self.layers.iter().map(|l| l.nout)).map(|n| n.to_string()).collect();
         s += &(sizes.join(" ") + "\n");
         s += &line(&self.mu);
         s += &line(&self.sd);
@@ -75,14 +123,42 @@ impl Mlp {
         s
     }
 
-    pub fn load(text: &str) -> Self {
-        let mut lines = text.lines();
-        let sizes: Vec<usize> = lines.next().unwrap().split(' ').map(|t| t.parse().unwrap()).collect();
-        let mut nums = || -> Vec<f64> { lines.next().unwrap().split(' ').map(|t| t.parse().unwrap()).collect() };
-        let mu = nums();
-        let sd = nums();
-        let layers = sizes.windows(2).map(|s| Dense { nin: s[0], nout: s[1], w: nums(), b: nums() }).collect();
-        Mlp { mu, sd, layers }
+    pub fn load(text: &str) -> Result<Self, String> {
+        let (head, body) = text.split_once("---\n").ok_or("見出しが無い (古い形式のモデル。train で作り直す)")?;
+        let mut hl = head.lines();
+        if hl.next() != Some(FORMAT) {
+            return Err(format!("形式が違う ({FORMAT} が必要)"));
+        }
+        let mut meta = crate::dataset::parse_meta(&hl.collect::<Vec<_>>().join("\n"));
+        let take = |meta: &mut Vec<(String, String)>, key: &str| -> Result<String, String> {
+            let i = meta.iter().position(|(k, _)| k == key).ok_or(format!("見出しに {key} が無い"))?;
+            Ok(meta.remove(i).1)
+        };
+        let features: Vec<String> = take(&mut meta, "features")?.split(',').map(String::from).collect();
+        let target = take(&mut meta, "target")?;
+        if target != TARGET {
+            return Err(format!("目的変数が違う: {target} ({TARGET} が必要)"));
+        }
+        let mut lines = body.lines();
+        let mut nums = || -> Result<Vec<f64>, String> {
+            let l = lines.next().ok_or("数値の行が足りない")?;
+            l.split(' ').map(|t| t.parse::<f64>().map_err(|e| e.to_string())).collect()
+        };
+        let sizes: Vec<usize> = nums()?.into_iter().map(|v| v as usize).collect();
+        let mu = nums()?;
+        let sd = nums()?;
+        let mut layers = Vec::new();
+        for s in sizes.windows(2) {
+            let (w, b) = (nums()?, nums()?);
+            if w.len() != s[0] * s[1] || b.len() != s[1] {
+                return Err("重みの数が層の大きさと合わない".into());
+            }
+            layers.push(Dense { nin: s[0], nout: s[1], w, b });
+        }
+        if features.len() != sizes[0] || mu.len() != sizes[0] || sd.len() != sizes[0] {
+            return Err("特徴量の数が入力層の大きさと合わない".into());
+        }
+        Ok(Mlp { mu, sd, layers, features, meta })
     }
 }
 
@@ -102,7 +178,7 @@ pub fn train(xs: &[Vec<f64>], ys: &[f64], val: (&[Vec<f64>], &[f64]), hidden: &[
         net.mu[j] = m;
         net.sd[j] = v.sqrt().max(1e-6);
     }
-    let nparam: usize = net.layers.iter().map(|l| l.w.len() + l.b.len()).sum();
+    let nparam = net.nparam();
     let (mut m1, mut m2) = (vec![0.0; nparam], vec![0.0; nparam]);
     let (b1, b2) = (0.9f64, 0.999f64);
     let mut step = 0;
@@ -117,31 +193,7 @@ pub fn train(xs: &[Vec<f64>], ys: &[f64], val: (&[Vec<f64>], &[f64]), hidden: &[
         for chunk in order.chunks(batch) {
             let mut grad = vec![0.0; nparam];
             for &i in chunk {
-                let acts = net.forward_all(&xs[i]);
-                // 出力の誤差 (MSE の微分)
-                let mut delta = vec![2.0 * (acts.last().unwrap()[0] - ys[i]) / chunk.len() as f64];
-                // 逆伝播
-                let mut off = nparam;
-                for li in (0..net.layers.len()).rev() {
-                    let l = &net.layers[li];
-                    let inp = &acts[li];
-                    off -= l.w.len() + l.b.len();
-                    for o in 0..l.nout {
-                        for k in 0..l.nin {
-                            grad[off + o * l.nin + k] += delta[o] * inp[k];
-                        }
-                        grad[off + l.w.len() + o] += delta[o];
-                    }
-                    if li > 0 {
-                        let mut nd = vec![0.0; l.nin];
-                        for (k, nd_k) in nd.iter_mut().enumerate() {
-                            if inp[k] > 0.0 {
-                                *nd_k = (0..l.nout).map(|o| delta[o] * l.w[o * l.nin + k]).sum();
-                            }
-                        }
-                        delta = nd;
-                    }
-                }
+                net.backprop(&xs[i], ys[i], 1.0 / chunk.len() as f64, &mut grad);
             }
             // Adam
             step += 1;
@@ -171,4 +223,80 @@ pub fn train(xs: &[Vec<f64>], ys: &[f64], val: (&[Vec<f64>], &[f64]), hidden: &[
 
 pub fn mse(net: &Mlp, xs: &[Vec<f64>], ys: &[f64]) -> f64 {
     xs.iter().zip(ys).map(|(x, y)| (net.predict(x) - y).powi(2)).sum::<f64>() / xs.len().max(1) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toy(n: usize, seed: u64) -> (Vec<Vec<f64>>, Vec<f64>) {
+        let mut rng = Rng(seed);
+        let xs: Vec<Vec<f64>> = (0..n).map(|_| vec![rng.f64() * 4.0 - 2.0, rng.f64() * 10.0, rng.f64()]).collect();
+        // 非線形 (|x0|) を含む関数。ReLU 2 層なら表せる
+        let ys = xs.iter().map(|x| x[0].abs() - 0.1 * x[1] + 0.5).collect();
+        (xs, ys)
+    }
+
+    #[test]
+    fn backprop_matches_finite_difference() {
+        let net = Mlp::new(&[3, 5, 4, 1], &mut Rng(3));
+        let (x, y) = (vec![0.3, -1.2, 0.8], 0.7);
+        let mut g = vec![0.0; net.nparam()];
+        net.backprop(&x, y, 1.0, &mut g);
+        let loss = |n: &Mlp| (n.predict(&x) - y).powi(2);
+        let eps = 1e-6;
+        let mut idx = 0;
+        for li in 0..net.layers.len() {
+            let nw = net.layers[li].w.len();
+            for k in 0..nw + net.layers[li].b.len() {
+                let mut p = net.clone();
+                let mut m = net.clone();
+                if k < nw {
+                    p.layers[li].w[k] += eps;
+                    m.layers[li].w[k] -= eps;
+                } else {
+                    p.layers[li].b[k - nw] += eps;
+                    m.layers[li].b[k - nw] -= eps;
+                }
+                let fd = (loss(&p) - loss(&m)) / (2.0 * eps);
+                assert!((fd - g[idx]).abs() < 1e-5 * (1.0 + fd.abs()), "param {idx}: backprop {} vs 差分 {fd}", g[idx]);
+                idx += 1;
+            }
+        }
+        assert_eq!(idx, g.len());
+    }
+
+    #[test]
+    fn learns_nonlinear_function() {
+        let (xs, ys) = toy(2000, 1);
+        let (vx, vy) = toy(300, 2);
+        let net = train(&xs, &ys, (&vx, &vy), &[16, 16], 60, 3e-3, 7);
+        let var = {
+            let m = vy.iter().sum::<f64>() / vy.len() as f64;
+            vy.iter().map(|y| (y - m).powi(2)).sum::<f64>() / vy.len() as f64
+        };
+        let r2 = 1.0 - mse(&net, &vx, &vy) / var;
+        assert!(r2 > 0.98, "R² = {r2}");
+    }
+
+    #[test]
+    fn save_load_roundtrip() {
+        let mut net = Mlp::new(&[3, 4, 1], &mut Rng(5));
+        net.mu = vec![0.1, -0.2, 0.3];
+        net.sd = vec![1.5, 2.0, 0.5];
+        net.features = vec!["a".into(), "b".into(), "c".into()];
+        net.meta = vec![("data_rows".into(), "123".into())];
+        let back = Mlp::load(&net.save()).unwrap();
+        let x = [0.4, -0.9, 2.0];
+        assert_eq!(back.predict(&x), net.predict(&x));
+        assert_eq!(back.features, net.features);
+        assert_eq!(back.meta, net.meta);
+        assert!(back.check_features(&["a", "b", "c"]).is_ok());
+        assert!(back.check_features(&["a", "c", "b"]).is_err());
+    }
+
+    #[test]
+    fn load_rejects_old_format() {
+        assert!(Mlp::load("13 32 32 1\n0 0\n").is_err());
+    }
 }

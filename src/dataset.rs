@@ -1,0 +1,192 @@
+//! 簡約候補の学習データ (TSV) の契約。
+//!
+//! 1 行 = 描画で確かめた簡約候補 1 件の試行。キーは (seed, lambda, round, cand)。
+//! 列の意味と単位は docs/dataset.md にまとめてある。列は名前で引くので、列の追加や並べ替えでは読み込みが壊れない。
+//! 意味や単位を変えるときは、列名を変えるか SCHEMA の版を上げる。
+
+use crate::refine::{FEATURE_NAMES, Sample};
+use std::collections::HashSet;
+
+pub const SCHEMA: &str = "vecfit-reduce-trials/2";
+const KEYS: [&str; 5] = ["seed", "lambda", "round", "cand", "kind"];
+const MEASURES: [&str; 3] = ["dsse", "dbytes_obs", "accepted"];
+
+/// 読み込んだ 1 行
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub seed: u64,
+    pub lambda: f64,
+    pub round: usize,
+    pub cand: String,
+    pub kind: String,
+    pub x: Vec<f64>,
+    pub dsse: f64,
+    pub dbytes: i64,
+    pub accepted: bool,
+}
+
+pub fn header() -> String {
+    let cols: Vec<&str> = KEYS.iter().chain(FEATURE_NAMES.iter()).chain(MEASURES.iter()).copied().collect();
+    cols.join("\t")
+}
+
+pub fn format_row(seed: u64, lambda: f64, s: &Sample) -> String {
+    let xs: Vec<String> = s.x.iter().map(|v| format!("{v:.6}")).collect();
+    format!(
+        "{seed}\t{lambda}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}",
+        s.round,
+        s.cand,
+        s.kind,
+        xs.join("\t"),
+        s.dsse,
+        s.dbytes,
+        u8::from(s.accepted)
+    )
+}
+
+/// TSV を読み、必須列とキーの一意性を確かめる
+pub fn parse(text: &str) -> Result<Vec<Row>, String> {
+    let mut lines = text.lines();
+    let head: Vec<&str> = lines.next().ok_or("空のファイル")?.split('\t').collect();
+    if let Some(d) = head.iter().enumerate().find_map(|(i, h)| head[..i].contains(h).then_some(*h)) {
+        return Err(format!("見出しに同じ列名が 2 回ある: {d}"));
+    }
+    let need: Vec<&str> = KEYS.iter().chain(FEATURE_NAMES.iter()).chain(MEASURES.iter()).copied().collect();
+    let missing: Vec<&str> = need.iter().filter(|n| !head.contains(n)).copied().collect();
+    if !missing.is_empty() {
+        return Err(format!("列が足りない: {} (gen-data で作り直す。{SCHEMA} が必要)", missing.join(", ")));
+    }
+    let col = |name: &str| head.iter().position(|h| *h == name).unwrap();
+    let feat_cols: Vec<usize> = FEATURE_NAMES.iter().map(|n| col(n)).collect();
+    let [c_seed, c_lambda, c_round, c_cand, c_kind] = KEYS.map(col);
+    let [c_dsse, c_dbytes, c_acc] = MEASURES.map(col);
+
+    let mut rows = Vec::new();
+    let mut keys = HashSet::new();
+    for (ln, line) in lines.enumerate() {
+        let at = |e: String| format!("{} 行目: {e}", ln + 2);
+        let v: Vec<&str> = line.split('\t').collect();
+        if v.len() != head.len() {
+            return Err(at(format!("列数 {} (見出しは {})", v.len(), head.len())));
+        }
+        let num = |c: usize| v[c].parse::<f64>().map_err(|e| at(format!("{}: {e}", head[c])));
+        let row = Row {
+            seed: v[c_seed].parse().map_err(|e| at(format!("seed: {e}")))?,
+            lambda: num(c_lambda)?,
+            round: v[c_round].parse().map_err(|e| at(format!("round: {e}")))?,
+            cand: v[c_cand].to_string(),
+            kind: v[c_kind].to_string(),
+            x: feat_cols.iter().map(|&c| num(c)).collect::<Result<_, _>>()?,
+            dsse: num(c_dsse)?,
+            dbytes: v[c_dbytes].parse().map_err(|e| at(format!("dbytes_obs: {e}")))?,
+            accepted: v[c_acc] == "1",
+        };
+        if !row.dsse.is_finite() || row.x.iter().any(|x| !x.is_finite()) {
+            return Err(at("有限でない値".into()));
+        }
+        if !keys.insert((row.seed, row.lambda.to_bits(), row.round, row.cand.clone())) {
+            return Err(at(format!("キーの重複: seed={} lambda={} round={} cand={}", row.seed, row.lambda, row.round, row.cand)));
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// 再実行や取り込みの照合に使う集計値
+pub struct Summary {
+    pub rows: usize,
+    pub images: usize,
+    pub accepted: usize,
+    pub sum_dsse: f64,
+}
+
+pub fn summarize(rows: &[Row]) -> Summary {
+    Summary {
+        rows: rows.len(),
+        images: rows.iter().map(|r| r.seed).collect::<HashSet<_>>().len(),
+        accepted: rows.iter().filter(|r| r.accepted).count(),
+        sum_dsse: rows.iter().map(|r| r.dsse).sum(),
+    }
+}
+
+/// 出どころの記録に使う 64bit FNV-1a (暗号用ではない)
+pub fn fnv1a(bytes: &[u8]) -> String {
+    let h = bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    format!("{h:016x}")
+}
+
+/// `key<TAB>value` の行を読む (.meta ファイルとモデルの見出し)
+pub fn parse_meta(text: &str) -> Vec<(String, String)> {
+    text.lines().filter_map(|l| l.split_once('\t')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+pub fn meta_get<'a>(meta: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(round: usize, cand: &str) -> Sample {
+        Sample {
+            round,
+            cand: cand.into(),
+            kind: "merge",
+            x: (0..FEATURE_NAMES.len()).map(|i| i as f64 * 0.5).collect(),
+            dsse: -1.25,
+            dbytes: -7,
+            accepted: true,
+        }
+    }
+
+    #[test]
+    fn roundtrip() {
+        let text = format!(
+            "{}\n{}\n{}\n",
+            header(),
+            format_row(3, 0.05, &sample(0, "1/2/merge:3")),
+            format_row(3, 0.05, &sample(1, "1/2/merge:3"))
+        );
+        let rows = parse(&text).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].seed, 3);
+        assert_eq!(rows[0].x, sample(0, "").x);
+        assert_eq!((rows[1].round, rows[1].dsse, rows[1].dbytes, rows[1].accepted), (1, -1.25, -7, true));
+    }
+
+    #[test]
+    fn columns_are_read_by_name() {
+        // 列の順序を入れ替えても同じ値が読める
+        let text = format!("{}\n{}\n", header(), format_row(3, 0.05, &sample(0, "0/0/round")));
+        let mut cols: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+        for c in &mut cols {
+            c.reverse();
+        }
+        let rev: String = cols.iter().map(|c| c.join("\t") + "\n").collect();
+        assert_eq!(parse(&rev).unwrap(), parse(&text).unwrap());
+    }
+
+    #[test]
+    fn rejects_duplicate_keys() {
+        let r = format_row(3, 0.05, &sample(0, "1/2/merge:3"));
+        let err = parse(&format!("{}\n{r}\n{r}\n", header())).unwrap_err();
+        assert!(err.contains("キーの重複"), "{err}");
+    }
+
+    #[test]
+    fn header_names_are_unique() {
+        let h = header();
+        let cols: Vec<&str> = h.split('\t').collect();
+        let set: HashSet<&str> = cols.iter().copied().collect();
+        assert_eq!(set.len(), cols.len(), "{h}");
+        let err = parse("seed\tseed\n1\t1\n").unwrap_err();
+        assert!(err.contains("同じ列名"), "{err}");
+    }
+
+    #[test]
+    fn rejects_missing_columns() {
+        let err = parse("img\tdsse\n0\t1.0\n").unwrap_err();
+        assert!(err.contains("列が足りない"), "{err}");
+    }
+}

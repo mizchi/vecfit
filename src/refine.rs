@@ -197,10 +197,7 @@ impl Ctx<'_> {
         to_f32(&crate::render(&self.svg(m, prec), self.w as u32, self.h as u32))
     }
     fn sse(&self, img: &[[f32; 3]]) -> f64 {
-        img.iter()
-            .zip(self.target)
-            .map(|(a, b)| (0..3).map(|c| ((a[c] - b[c]) as f64).powi(2)).sum::<f64>())
-            .sum()
+        img.iter().zip(self.target).map(|(a, b)| (0..3).map(|c| ((a[c] - b[c]) as f64).powi(2)).sum::<f64>()).sum()
     }
     pub fn psnr_of_sse(&self, sse: f64) -> f64 {
         let mse = sse / (self.w * self.h * 3) as f64;
@@ -223,14 +220,9 @@ fn sample(img: &[[f32; 3]], w: usize, h: usize, q: P) -> [f32; 3] {
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
     let (fx, fy) = ((x - x0 as f64) as f32, (y - y0 as f64) as f32);
     let g = |xx: usize, yy: usize| img[yy * w + xx];
-    let mut o = [0f32; 3];
-    for c in 0..3 {
-        o[c] = g(x0, y0)[c] * (1.0 - fx) * (1.0 - fy)
-            + g(x1, y0)[c] * fx * (1.0 - fy)
-            + g(x0, y1)[c] * (1.0 - fx) * fy
-            + g(x1, y1)[c] * fx * fy;
-    }
-    o
+    std::array::from_fn(|c| {
+        g(x0, y0)[c] * (1.0 - fx) * (1.0 - fy) + g(x1, y0)[c] * fx * (1.0 - fy) + g(x0, y1)[c] * (1.0 - fx) * fy + g(x1, y1)[c] * fx * fy
+    })
 }
 
 fn d2(a: [f32; 3], b: [f32; 3]) -> f64 {
@@ -364,7 +356,7 @@ fn update_colors(ctx: &Ctx, m: &mut Model) {
         for s in &l.shapes {
             pw.shape(s);
         }
-        svg += &format!(r#"<path fill="{}" d="{}"/>"#, format!("#{:06x}", k + 1), pw.d);
+        svg += &format!(r##"<path fill="#{:06x}" d="{}"/>"##, k + 1, pw.d);
     }
     svg += "</svg>";
     let ids: Vec<usize> = crate::render(&svg, ctx.w as u32, ctx.h as u32)
@@ -379,8 +371,8 @@ fn update_colors(ctx: &Ctx, m: &mut Model) {
             if id >= layers.len() || [i - 1, i + 1, i - ctx.w, i + ctx.w].iter().any(|&j| ids[j] != id) {
                 continue;
             }
-            for c in 0..3 {
-                sum[id][c] += ctx.target[i][c] as f64;
+            for (s, &t) in sum[id].iter_mut().zip(&ctx.target[i]) {
+                *s += t as f64;
             }
             sum[id][3] += 1.0;
         }
@@ -581,10 +573,22 @@ pub struct ReduceOpts<'a> {
     pub oracle: Oracle<'a>,
 }
 
-/// 学習データの 1 行: 候補の特徴量と、実際の ΔSSE (局所最適化後、出力精度で描画)
+/// 学習データの 1 行 = 描画で確かめた候補 1 件の試行 (粒度と単位は docs/dataset.md)
 pub struct Sample {
+    /// 簡約の何巡目か (0 始まり)
+    pub round: usize,
+    /// 候補の識別子 `レイヤ/図形/種類`。(画像, λ, round, cand) で一意
+    pub cand: String,
+    /// 種類 (merge / curve / remove / round)
+    pub kind: &'static str,
+    /// 特徴量 (FEATURE_NAMES の順)。描画せずに計算できるものだけ
     pub x: Vec<f64>,
+    /// 実際の ΔSSE (局所最適化後、出力精度で描画。画素値 0〜1、RGB 3 チャネルの和)
     pub dsse: f64,
+    /// 実際の Δbytes (局所最適化後、列名 dbytes_obs)。特徴量の dbytes は最適化前の値
+    pub dbytes: i64,
+    /// render 方式で採用されたか (ΔJ < 0)
+    pub accepted: bool,
 }
 
 pub const FEATURE_NAMES: [&str; 13] = [
@@ -613,6 +617,25 @@ enum Cand {
     Remove,
     /// 図形の座標をすべて整数に丸める (精度もモデル選択の対象にする)
     Round,
+}
+
+impl Cand {
+    fn kind(self) -> &'static str {
+        match self {
+            Cand::Merge(_) => "merge",
+            Cand::Curve(..) => "curve",
+            Cand::Remove => "remove",
+            Cand::Round => "round",
+        }
+    }
+    fn id(self, li: usize, si: usize) -> String {
+        match self {
+            Cand::Merge(j) => format!("{li}/{si}/merge:{j}"),
+            Cand::Curve(j, k) => format!("{li}/{si}/curve:{j}+{k}"),
+            Cand::Remove => format!("{li}/{si}/remove"),
+            Cand::Round => format!("{li}/{si}/round"),
+        }
+    }
 }
 
 fn is_integral(sh: &MShape) -> bool {
@@ -683,7 +706,8 @@ fn affected(sh: &MShape, kind: Cand) -> Option<Vec<usize>> {
 }
 
 /// 描画せずに計算できる特徴量 (FEATURE_NAMES の順)。rend は現在の描画結果
-fn cand_features(ctx: &Ctx, rend: &[[f32; 3]], m: &Model, li: usize, si: usize, kind: Cand, trial: &Model, dbytes: f64) -> Vec<f64> {
+/// 候補 (レイヤ li, 図形 si, 種類 kind) の特徴量。trial は候補を当てた後のモデル
+fn cand_features(ctx: &Ctx, rend: &[[f32; 3]], m: &Model, (li, si, kind): (usize, usize, Cand), trial: &Model, dbytes: f64) -> Vec<f64> {
     let sh = &m.shapes[li][si];
     let col = m.colors[li].map(|v| v as f32 / 255.0);
     let old = boundary_samples(sh, affected(sh, kind).as_deref());
@@ -752,24 +776,24 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
     let (mut j_cur, mut sse_cur, mut bytes_cur) = ctx.objective(m, o.lambda);
     let need_feat = log.is_some() || !matches!(o.oracle, Oracle::Render);
     let debug = std::env::var("VECFIT_DEBUG_REDUCE").is_ok();
-    for _round in 0..20 {
+    for round in 0..20 {
         // 候補: (優先度, レイヤ, 図形, 種類)。優先度が小さいものから試す
         let mut cand: Vec<(f64, usize, usize, Cand)> = Vec::new();
         for (li, shapes) in m.shapes.iter().enumerate() {
             for (si, sh) in shapes.iter().enumerate() {
                 if let MShape::Path { segs, .. } = sh {
                     for j in 0..segs.len() {
-                        if let Some((_, dev)) = merge_at(sh, j) {
-                            if dev < o.max_dev {
-                                cand.push((dev, li, si, Cand::Merge(j)));
-                            }
+                        if let Some((_, dev)) = merge_at(sh, j)
+                            && dev < o.max_dev
+                        {
+                            cand.push((dev, li, si, Cand::Merge(j)));
                         }
                         // 長い連なりほど節約が大きいので先に試す
                         for k in 1..=6 {
-                            if let Some((_, dev)) = curve_lines(sh, j, k) {
-                                if dev < o.max_dev {
-                                    cand.push((dev - (k - 1) as f64, li, si, Cand::Curve(j, k)));
-                                }
+                            if let Some((_, dev)) = curve_lines(sh, j, k)
+                                && dev < o.max_dev
+                            {
+                                cand.push((dev - (k - 1) as f64, li, si, Cand::Curve(j, k)));
                             }
                         }
                     }
@@ -794,7 +818,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
             for &(_, li, si, kind) in &cand {
                 let Some(trial) = apply(m, li, si, kind) else { continue };
                 let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
-                let x = cand_features(ctx, &rend, m, li, si, kind, &trial, dbytes);
+                let x = cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes);
                 // 採用されるには ΔSSE < -λ·Δbytes が必要。asinh 空間で損益分岐点と比べる
                 let gap = net.predict(&x) - crate::mlp::y_fwd(-o.lambda * dbytes);
                 st.predicted += 1;
@@ -815,7 +839,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
             let Some(mut trial) = apply(m, li, si, kind) else { continue };
             let feat = log.is_some().then(|| {
                 let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
-                cand_features(ctx, &rend, m, li, si, kind, &trial, dbytes)
+                cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes)
             });
             // 丸めは最適化するとまた端数が出るので、そのまま評価する
             if o.local_iters > 0 && kind != Cand::Round && kind != Cand::Remove {
@@ -835,7 +859,15 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                     );
                 }
                 if let (Some(log), Some(x)) = (log.as_deref_mut(), feat) {
-                    log.push(Sample { x, dsse: sse_new - sse_cur });
+                    log.push(Sample {
+                        round,
+                        cand: kind.id(li, si),
+                        kind: kind.kind(),
+                        x,
+                        dsse: sse_new - sse_cur,
+                        dbytes: bytes_new as i64 - bytes_cur as i64,
+                        accepted: j_new < j_cur,
+                    });
                 }
                 j_new < j_cur
             };
