@@ -1,5 +1,6 @@
 //! 依存なしの小さな多層パーセプトロン (全結合 + ReLU) と、Adam による学習。
-//! 簡約候補の特徴量から ΔSSE (誤差の増減) と Δbytes (局所最適化後のバイト数の増減) を同時に回帰するのに使う。
+//! 簡約候補の特徴量から ΔSSE (誤差の増減) と Δbytes (バイト数の増減) を、
+//! 局所最適化の直後と、さらに丸めた後の 2 通りで同時に回帰するのに使う。
 
 use crate::quantize::Rng;
 
@@ -22,11 +23,13 @@ pub struct Mlp {
     pub meta: Vec<(String, String)>,
 }
 
-const FORMAT: &str = "vecfit-mlp/3";
-/// 出力の並び。どちらも y_fwd で変換した値を予測する
-pub const TARGETS: [&str; 2] = ["asinh(dsse)", "asinh(dbytes_obs)"];
+pub const FORMAT: &str = "vecfit-mlp/4";
+/// 出力の並び。どれも y_fwd で変換した値を予測する
+pub const TARGETS: [&str; 4] = ["asinh(dsse)", "asinh(dbytes_obs)", "asinh(dsse_rnd)", "asinh(dbytes_rnd)"];
 pub const OUT_DSSE: usize = 0;
 pub const OUT_DBYTES: usize = 1;
+pub const OUT_DSSE_RND: usize = 2;
+pub const OUT_DBYTES_RND: usize = 3;
 
 /// 目的変数の変換: 符号を保った対数的な圧縮 (ΔSSE も Δbytes も裾が重い)
 pub fn y_fwd(v: f64) -> f64 {
@@ -336,7 +339,7 @@ mod tests {
 
     #[test]
     fn save_load_roundtrip() {
-        let mut net = Mlp::new(&[3, 4, 2], &mut Rng(5));
+        let mut net = Mlp::new(&[3, 4, TARGETS.len()], &mut Rng(5));
         net.mu = vec![0.1, -0.2, 0.3];
         net.sd = vec![1.5, 2.0, 0.5];
         net.features = vec!["a".into(), "b".into(), "c".into()];
@@ -362,19 +365,20 @@ mod tests {
     #[test]
     fn load_validates_shape_and_values() {
         // 見出しの値に "---" を含んでも読める
-        let ok = saved("2 2", "0 0", "1 1", "0.5 -0.5 1 0\n0.1 -1\n");
+        let w = "0.5 -0.5 1 0 0 0 0 1";
+        let ok = saved("2 4", "0 0", "1 1", &format!("{w}\n0.1 -1 0 0\n"));
         let net = Mlp::load(&ok).unwrap();
-        assert_eq!(net.predict(&[2.0, 1.0]), vec![0.1 + 0.5, -1.0 + 2.0]);
+        assert_eq!(net.predict(&[2.0, 1.0]), vec![0.1 + 0.5, -1.0 + 2.0, 0.0, 1.0]);
         // 出力層が無い / 出力の次元が TARGETS と合わない
         assert!(Mlp::load(&saved("2", "0 0", "1 1", "")).is_err());
-        assert!(Mlp::load(&saved("2 1", "0 0", "1 1", "0 0\n0\n")).is_err());
-        assert!(Mlp::load(&saved("2 3", "0 0", "1 1", "0 0 0 0 0 0\n0 0 0\n")).is_err());
+        assert!(Mlp::load(&saved("2 2", "0 0", "1 1", "0 0 0 0\n0 0\n")).is_err());
+        assert!(Mlp::load(&saved("2 5", "0 0", "1 1", "0 0 0 0 0 0 0 0 0 0\n0 0 0 0 0\n")).is_err());
         // 層の大きさが 0、スケールが 0、非有限の重み
-        assert!(Mlp::load(&saved("2 0 2", "0 0", "1 1", "\n\n\n0 0\n")).is_err());
-        assert!(Mlp::load(&saved("2 2", "0 0", "1 0", "0.5 -0.5 1 0\n0.1 -1\n")).is_err());
-        assert!(Mlp::load(&saved("2 2", "0 0", "1 1", "NaN 0 1 0\n0.1 -1\n")).is_err());
-        // 目的変数が 1 つだけの古い見出し
-        assert!(Mlp::load(&ok.replace(&TARGETS.join(","), "asinh(dsse)")).is_err());
+        assert!(Mlp::load(&saved("2 0 4", "0 0", "1 1", "\n\n\n0 0 0 0\n")).is_err());
+        assert!(Mlp::load(&saved("2 4", "0 0", "1 0", &format!("{w}\n0.1 -1 0 0\n"))).is_err());
+        assert!(Mlp::load(&saved("2 4", "0 0", "1 1", &format!("NaN {}\n0.1 -1 0 0\n", &w[4..]))).is_err());
+        // 目的変数が 2 つの古い見出し
+        assert!(Mlp::load(&ok.replace(&TARGETS.join(","), "asinh(dsse),asinh(dbytes_obs)")).is_err());
     }
 
     #[test]
