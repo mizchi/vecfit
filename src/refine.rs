@@ -837,6 +837,17 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                 continue;
             }
             let Some(mut trial) = apply(m, li, si, kind) else { continue };
+            if let Oracle::Trust(net) = o.oracle
+                && accepted > 0
+            {
+                // 同じ巡で先に採用した変更が、重なりやバイト数を変えているかもしれない。今のモデルで予測し直す
+                let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
+                let x = cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes);
+                st.predicted += 1;
+                if net.predict(&x) - crate::mlp::y_fwd(-o.lambda * dbytes) >= 0.0 {
+                    continue;
+                }
+            }
             let feat = log.is_some().then(|| {
                 let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
                 cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes)
@@ -845,8 +856,9 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
             if o.local_iters > 0 && kind != Cand::Round && kind != Cand::Remove {
                 optimize(ctx, &mut trial, o.local_iters, o.lr * 0.5, false, false, Some((li, si)));
             }
-            let ok = if let Oracle::Trust(_) = o.oracle {
-                true
+            // render / filter は描画で測った (J, SSE, bytes) を持つ。trust は測らない
+            let measured = if let Oracle::Trust(_) = o.oracle {
+                None
             } else {
                 st.tried += 1;
                 let (j_new, sse_new, bytes_new) = ctx.objective(&trial, o.lambda);
@@ -869,24 +881,30 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                         accepted: j_new < j_cur,
                     });
                 }
-                j_new < j_cur
-            };
-            if ok {
-                *m = trial;
-                (j_cur, sse_cur, bytes_cur) = ctx.objective(m, o.lambda);
-                if need_feat {
-                    rend = ctx.render(m, 3);
+                if j_new >= j_cur {
+                    continue;
                 }
-                accepted += 1;
-                touched.insert((li, si));
-                match kind {
-                    Cand::Merge(_) => st.merged += 1,
-                    Cand::Curve(..) => st.curved += 1,
-                    Cand::Round => st.rounded += 1,
-                    Cand::Remove => {
-                        st.removed += 1;
-                        break; // インデックスがずれるので候補を作り直す
-                    }
+                Some((j_new, sse_new, bytes_new))
+            };
+            *m = trial;
+            match measured {
+                // 測った値をそのまま引き継ぐ (同じモデルを描き直さない)
+                Some(t) => (j_cur, sse_cur, bytes_cur) = t,
+                // trust は j_cur, sse_cur を使わないので、特徴量に要るバイト数だけ更新する
+                None => bytes_cur = ctx.svg(m, ctx.prec).len(),
+            }
+            if need_feat {
+                rend = ctx.render(m, 3);
+            }
+            accepted += 1;
+            touched.insert((li, si));
+            match kind {
+                Cand::Merge(_) => st.merged += 1,
+                Cand::Curve(..) => st.curved += 1,
+                Cand::Round => st.rounded += 1,
+                Cand::Remove => {
+                    st.removed += 1;
+                    break; // インデックスがずれるので候補を作り直す
                 }
             }
         }

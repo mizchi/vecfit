@@ -79,10 +79,16 @@ pub fn parse(text: &str) -> Result<Vec<Row>, String> {
             x: feat_cols.iter().map(|&c| num(c)).collect::<Result<_, _>>()?,
             dsse: num(c_dsse)?,
             dbytes: v[c_dbytes].parse().map_err(|e| at(format!("dbytes_obs: {e}")))?,
-            accepted: v[c_acc] == "1",
+            accepted: match v[c_acc] {
+                "0" => false,
+                "1" => true,
+                a => return Err(at(format!("accepted は 0 か 1: {a:?}"))),
+            },
         };
-        if !row.dsse.is_finite() || row.x.iter().any(|x| !x.is_finite()) {
-            return Err(at("有限でない値".into()));
+        let finite =
+            [("lambda", row.lambda), ("dsse", row.dsse)].into_iter().chain(FEATURE_NAMES.iter().copied().zip(row.x.iter().copied()));
+        if let Some((name, v)) = finite.into_iter().find(|(_, v)| !v.is_finite()) {
+            return Err(at(format!("{name} が有限でない: {v}")));
         }
         if !keys.insert((row.seed, row.lambda.to_bits(), row.round, row.cand.clone())) {
             return Err(at(format!("キーの重複: seed={} lambda={} round={} cand={}", row.seed, row.lambda, row.round, row.cand)));
@@ -182,6 +188,17 @@ mod tests {
         assert_eq!(set.len(), cols.len(), "{h}");
         let err = parse("seed\tseed\n1\t1\n").unwrap_err();
         assert!(err.contains("同じ列名"), "{err}");
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        let good = format_row(3, 0.05, &sample(0, "1/2/merge:3"));
+        let bad_acc = good.rsplit_once('\t').unwrap().0.to_string() + "\t2";
+        let err = parse(&format!("{}\n{bad_acc}\n", header())).unwrap_err();
+        assert!(err.contains("accepted"), "{err}");
+        let bad_lambda = good.replacen("\t0.05\t", "\tNaN\t", 1);
+        let err = parse(&format!("{}\n{bad_lambda}\n", header())).unwrap_err();
+        assert!(err.contains("lambda"), "{err}");
     }
 
     #[test]

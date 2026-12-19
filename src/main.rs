@@ -66,9 +66,9 @@ enum Cmd {
         /// 簡約候補の採否を予測する学習済みモデル (train で作る)
         #[arg(long)]
         model: Option<PathBuf>,
-        /// 採否の決め方: render (全部描画で確認) / filter (予測で絞ってから描画で確認) / trust (予測を信じる)
-        #[arg(long, default_value = "filter")]
-        oracle: String,
+        /// 採否の決め方。--model が無ければ常に render
+        #[arg(long, value_enum, default_value_t = OracleKind::Filter)]
+        oracle: OracleKind,
         /// filter の余裕幅 (asinh(ΔSSE) の空間)
         #[arg(long, default_value_t = 1.0)]
         ml_margin: f64,
@@ -87,7 +87,7 @@ enum Cmd {
         size: usize,
         #[arg(long, default_value_t = 100)]
         refine: usize,
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 4, value_parser = positive)]
         threads: usize,
     },
     /// gen-data の TSV から ΔSSE を予測する MLP を学習する
@@ -95,11 +95,12 @@ enum Cmd {
         data: PathBuf,
         #[arg(short, long)]
         out: PathBuf,
-        #[arg(long, default_value_t = 300)]
+        #[arg(long, default_value_t = 300, value_parser = positive)]
         epochs: usize,
-        #[arg(long, default_value_t = 1e-3)]
+        #[arg(long, default_value_t = 1e-3, value_parser = positive_f64)]
         lr: f64,
-        #[arg(long, value_delimiter = ',', default_value = "32,32")]
+        /// 隠れ層の幅 (カンマ区切り、各 1 以上)
+        #[arg(long, value_delimiter = ',', default_value = "32,32", value_parser = positive)]
         hidden: Vec<usize>,
     },
     /// 学習に使っていない合成画像で、render / filter / trust の 3 方式を比べる
@@ -115,7 +116,7 @@ enum Cmd {
         lambda: f64,
         #[arg(long, default_value_t = 100)]
         refine: usize,
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 4, value_parser = positive)]
         threads: usize,
         /// 合成画像に加えて評価する画像 (カンマ区切り)
         #[arg(long, value_delimiter = ',')]
@@ -269,6 +270,30 @@ fn to_target(orig: &[[u8; 3]]) -> Vec<[f32; 3]> {
     orig.iter().map(|c| c.map(|v| v as f32 / 255.0)).collect()
 }
 
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum OracleKind {
+    /// 全候補を描画で確かめる
+    Render,
+    /// 予測で絞ってから描画で確かめる
+    Filter,
+    /// 予測を信じ、描画で確かめずに採用する
+    Trust,
+}
+
+fn positive(s: &str) -> Result<usize, String> {
+    match s.parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!("1 以上の整数が必要: {s}")),
+    }
+}
+
+fn positive_f64(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        _ => Err(format!("正の有限値が必要: {s}")),
+    }
+}
+
 /// 0..n を threads 本のスレッドに分けて f を実行し、結果を番号順に返す
 fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let mut out: Vec<(usize, T)> = std::thread::scope(|sc| {
@@ -395,11 +420,12 @@ fn main() {
                     svg = row(&format!("refine ({:.1}s)", t0.elapsed().as_secs_f64()), &layers);
                     if lambda > 0.0 {
                         let t0 = std::time::Instant::now();
-                        let net = model.as_ref().map(|p| load_model(p));
-                        let oracle = match (&net, oracle.as_str()) {
-                            (None, _) | (_, "render") => refine::Oracle::Render,
-                            (Some(n), "trust") => refine::Oracle::Trust(n),
-                            (Some(n), _) => refine::Oracle::Filter(n, ml_margin),
+                        // render ではモデルを使わないので読まない
+                        let net = model.as_ref().filter(|_| oracle != OracleKind::Render).map(|p| load_model(p));
+                        let oracle = match (&net, oracle) {
+                            (None, _) | (_, OracleKind::Render) => refine::Oracle::Render,
+                            (Some(n), OracleKind::Trust) => refine::Oracle::Trust(n),
+                            (Some(n), OracleKind::Filter) => refine::Oracle::Filter(n, ml_margin),
                         };
                         let opts = refine::ReduceOpts { lambda, local_iters, max_dev: 4.0, lr, oracle };
                         let rs = refine::reduce(&ctx, &mut m, &opts, None);
@@ -523,6 +549,32 @@ fn meta_path(data: &std::path::Path) -> PathBuf {
     PathBuf::from(format!("{}.meta", data.display()))
 }
 
+/// seed の集合を、半開区間をカンマで並べた形 "1..5,6..10" にする
+fn seed_ranges(seeds: impl Iterator<Item = u64>) -> String {
+    let set: std::collections::BTreeSet<u64> = seeds.collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut it = set.into_iter().peekable();
+    while let Some(a) = it.next() {
+        let mut b = a + 1;
+        while it.peek() == Some(&b) {
+            it.next();
+            b += 1;
+        }
+        out.push(format!("{a}..{b}"));
+    }
+    out.join(",")
+}
+
+/// seed_ranges の逆。形式が違えば None
+fn parse_seed_ranges(s: &str) -> Option<Vec<(u64, u64)>> {
+    s.split(',')
+        .map(|r| {
+            let (a, b) = r.split_once("..")?;
+            Some((a.parse().ok()?, b.parse().ok()?))
+        })
+        .collect()
+}
+
 fn train(data: &std::path::Path, out: &std::path::Path, epochs: usize, lr: f64, hidden: &[usize]) {
     let text = std::fs::read_to_string(data).unwrap();
     let rows = dataset::parse(&text).unwrap_or_else(|e| {
@@ -544,10 +596,17 @@ fn train(data: &std::path::Path, out: &std::path::Path, epochs: usize, lr: f64, 
     let (va, tr): (Vec<&dataset::Row>, Vec<&dataset::Row>) = rows.iter().partition(|r| r.seed % 5 == 0);
     let imgs = |v: &[&dataset::Row]| v.iter().map(|r| r.seed).collect::<std::collections::HashSet<_>>().len();
     println!("学習 {} 件 ({} 枚) / 検証 {} 件 ({} 枚)  [{SPLIT}]", tr.len(), imgs(&tr), va.len(), imgs(&va));
+    if tr.is_empty() || va.is_empty() {
+        eprintln!("学習と検証の両方に 1 枚以上の画像が要る ({SPLIT})。seeds の範囲を広げて gen-data し直す");
+        std::process::exit(1);
+    }
     let (xs, ys): (Vec<Vec<f64>>, Vec<f64>) = tr.iter().map(|r| (r.x.clone(), mlp::y_fwd(r.dsse))).unzip();
     let (vx, vy): (Vec<Vec<f64>>, Vec<f64>) = va.iter().map(|r| (r.x.clone(), mlp::y_fwd(r.dsse))).unzip();
     let train_seed = 7;
-    let mut net = mlp::train(&xs, &ys, (&vx, &vy), hidden, epochs, lr, train_seed);
+    let mut net = mlp::train(&xs, &ys, (&vx, &vy), hidden, epochs, lr, train_seed).unwrap_or_else(|e| {
+        eprintln!("学習に失敗したのでモデルを書かない: {e}");
+        std::process::exit(1)
+    });
 
     // 評価: 目的変数の決定係数と、λ ごとの採否判定の正しさ
     let var = {
@@ -588,12 +647,21 @@ fn train(data: &std::path::Path, out: &std::path::Path, epochs: usize, lr: f64, 
     // 特徴量の重要度 (並べ替え重要度): 1 列だけ検証データ内でずらしたとき MSE がどれだけ悪化するか
     println!("\n特徴量の重要度 (列をずらしたときの検証 MSE の増加)");
     let nf = refine::FEATURE_NAMES.len();
+    // 検証データの行の置換 (乱数で固定)。全列に同じ置換を使う
+    let perm = {
+        let mut rng = quantize::Rng(13);
+        let mut p: Vec<usize> = (0..vx.len()).collect();
+        for i in (1..p.len()).rev() {
+            p.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+        }
+        p
+    };
     let mut imp: Vec<(f64, &str)> = (0..nf)
         .map(|j| {
             let px: Vec<Vec<f64>> = (0..vx.len())
                 .map(|i| {
                     let mut x = vx[i].clone();
-                    x[j] = vx[(i * 7919 + 13) % vx.len()][j];
+                    x[j] = vx[perm[i]][j];
                     x
                 })
                 .collect();
@@ -611,6 +679,8 @@ fn train(data: &std::path::Path, out: &std::path::Path, epochs: usize, lr: f64, 
         ("data".into(), data.file_name().unwrap().to_string_lossy().into_owned()),
         ("data_schema".into(), get("schema")),
         ("data_seeds".into(), get("seeds")),
+        // bench の重なり検査に使う。.meta ではなく、実際に学習に使った行から求める
+        ("train_seeds".into(), seed_ranges(tr.iter().map(|r| r.seed))),
         ("data_size".into(), get("size")),
         ("data_rows".into(), sm.rows.to_string()),
         ("data_fnv1a64".into(), hash),
@@ -643,19 +713,15 @@ struct Run {
 fn bench(model: &std::path::Path, n: usize, seed: u64, size: usize, lambda: f64, refine_iters: usize, threads: usize, extra: &[PathBuf]) {
     let net = load_model(model);
     // 学習に使った画像と重なっていないか (重なると汎化を測れない)
-    let data_seeds = dataset::meta_get(&net.meta, "data_seeds").unwrap_or("?");
-    println!(
-        "モデル {} (学習データ: seeds {data_seeds}, {} 件, fnv1a64 {})",
-        model.display(),
-        dataset::meta_get(&net.meta, "data_rows").unwrap_or("?"),
-        dataset::meta_get(&net.meta, "data_fnv1a64").unwrap_or("?")
-    );
+    let meta = |k: &str| dataset::meta_get(&net.meta, k).unwrap_or("?").to_string();
+    println!("モデル {} (学習データ: {} 件, fnv1a64 {})", model.display(), meta("data_rows"), meta("data_fnv1a64"));
     println!("評価: 合成画像 seeds {seed}..{} (size {size}, refine {refine_iters}) と実画像 {} 枚", seed + n as u64, extra.len());
-    if let Some((a, b)) = data_seeds.split_once("..").and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
-        && seed < b
-        && a < seed + n as u64
-    {
-        println!("警告: 評価用の seeds が学習データと重なっている");
+    match parse_seed_ranges(&meta("train_seeds")) {
+        Some(rs) if rs.iter().any(|&(a, b)| seed < b && a < seed + n as u64) => {
+            println!("警告: 評価用の seeds が学習に使った seeds と重なっている")
+        }
+        Some(_) => {}
+        None => println!("注意: モデルに train_seeds が無いので、学習データとの重なりを確かめられない"),
     }
     let names = ["render", "filter δ=0", "filter δ=1", "trust"];
     // 各画像: 方式ごとに (J, SSE, bytes, 秒, 描画確認数, 予測数)
@@ -732,5 +798,26 @@ mod tests {
         let text = dataset::header() + "\n" + &a.join("\n") + "\n";
         let rows = dataset::parse(&text).unwrap();
         assert!(rows.iter().all(|r| (11..15).contains(&r.seed) && r.lambda == LAMBDAS[(r.seed - 11) as usize % 4]));
+    }
+
+    #[test]
+    fn seed_ranges_roundtrip() {
+        let s = seed_ranges([7, 1, 2, 3, 9, 8, 20].into_iter());
+        assert_eq!(s, "1..4,7..10,20..21");
+        assert_eq!(parse_seed_ranges(&s), Some(vec![(1, 4), (7, 10), (20, 21)]));
+        assert_eq!(parse_seed_ranges("?"), None);
+    }
+
+    #[test]
+    fn cli_rejects_invalid_values() {
+        let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("vecfit").chain(args.iter().copied()));
+        assert!(parse(&["vectorize", "a.png", "--oracle", "truts"]).is_err());
+        assert!(parse(&["vectorize", "a.png", "--oracle", "trust"]).is_ok());
+        assert!(parse(&["gen-data", "o.tsv", "--threads", "0"]).is_err());
+        assert!(parse(&["bench", "m", "--threads", "0"]).is_err());
+        assert!(parse(&["train", "d.tsv", "-o", "m", "--epochs", "0"]).is_err());
+        assert!(parse(&["train", "d.tsv", "-o", "m", "--hidden", "32,0"]).is_err());
+        assert!(parse(&["train", "d.tsv", "-o", "m", "--lr", "NaN"]).is_err());
+        assert!(parse(&["train", "d.tsv", "-o", "m"]).is_ok());
     }
 }

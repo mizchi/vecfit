@@ -124,10 +124,13 @@ impl Mlp {
     }
 
     pub fn load(text: &str) -> Result<Self, String> {
-        let (head, body) = text.split_once("---\n").ok_or("見出しが無い (古い形式のモデル。train で作り直す)")?;
-        let mut hl = head.lines();
+        // 見出しと数値の区切りは、ちょうど "---" だけの行 (値の中の "---" では切らない)
+        let mut all = text.lines();
+        let head: Vec<&str> = all.by_ref().take_while(|l| *l != "---").collect();
+        let mut lines = all;
+        let mut hl = head.into_iter();
         if hl.next() != Some(FORMAT) {
-            return Err(format!("形式が違う ({FORMAT} が必要)"));
+            return Err(format!("形式が違う ({FORMAT} が必要。古い形式なら train で作り直す)"));
         }
         let mut meta = crate::dataset::parse_meta(&hl.collect::<Vec<_>>().join("\n"));
         let take = |meta: &mut Vec<(String, String)>, key: &str| -> Result<String, String> {
@@ -139,32 +142,62 @@ impl Mlp {
         if target != TARGET {
             return Err(format!("目的変数が違う: {target} ({TARGET} が必要)"));
         }
-        let mut lines = body.lines();
-        let mut nums = || -> Result<Vec<f64>, String> {
-            let l = lines.next().ok_or("数値の行が足りない")?;
-            l.split(' ').map(|t| t.parse::<f64>().map_err(|e| e.to_string())).collect()
+        let sizes: Vec<usize> = lines
+            .next()
+            .ok_or("層の大きさの行が無い")?
+            .split(' ')
+            .map(|t| t.parse::<usize>().ok().filter(|&n| n > 0).ok_or(format!("層の大きさが正の整数でない: {t}")))
+            .collect::<Result<_, _>>()?;
+        if sizes.len() < 2 || *sizes.last().unwrap() != 1 {
+            return Err(format!("層の大きさ {sizes:?}: 2 層以上で、出力は 1 次元である必要がある"));
+        }
+        let mut nums = |what: &str| -> Result<Vec<f64>, String> {
+            let l = lines.next().ok_or(format!("{what} の行が足りない"))?;
+            let v: Vec<f64> = l.split(' ').map(|t| t.parse::<f64>().map_err(|e| format!("{what}: {e}"))).collect::<Result<_, _>>()?;
+            if v.iter().any(|x| !x.is_finite()) {
+                return Err(format!("{what} に有限でない値がある"));
+            }
+            Ok(v)
         };
-        let sizes: Vec<usize> = nums()?.into_iter().map(|v| v as usize).collect();
-        let mu = nums()?;
-        let sd = nums()?;
+        let mu = nums("平均")?;
+        let sd = nums("標準偏差")?;
+        if features.len() != sizes[0] || mu.len() != sizes[0] || sd.len() != sizes[0] {
+            return Err("特徴量の数が入力層の大きさと合わない".into());
+        }
+        if sd.iter().any(|&v| v <= 0.0) {
+            return Err("標準偏差は正である必要がある".into());
+        }
         let mut layers = Vec::new();
         for s in sizes.windows(2) {
-            let (w, b) = (nums()?, nums()?);
-            if w.len() != s[0] * s[1] || b.len() != s[1] {
+            let n = s[0].checked_mul(s[1]).ok_or("層が大きすぎる")?;
+            let (w, b) = (nums("重み")?, nums("バイアス")?);
+            if w.len() != n || b.len() != s[1] {
                 return Err("重みの数が層の大きさと合わない".into());
             }
             layers.push(Dense { nin: s[0], nout: s[1], w, b });
-        }
-        if features.len() != sizes[0] || mu.len() != sizes[0] || sd.len() != sizes[0] {
-            return Err("特徴量の数が入力層の大きさと合わない".into());
         }
         Ok(Mlp { mu, sd, layers, features, meta })
     }
 }
 
 /// 回帰の学習。xs: 特徴量、ys: 変換済みの目的変数。
-/// 戻り値は学習済みモデル (検証誤差が最小だったエポックのもの)
-pub fn train(xs: &[Vec<f64>], ys: &[f64], val: (&[Vec<f64>], &[f64]), hidden: &[usize], epochs: usize, lr: f64, seed: u64) -> Mlp {
+/// 戻り値は学習済みモデル (検証誤差が最小だったエポックのもの)。
+/// 学習・検証のどちらかが空のときや、有限の検証誤差が一度も出なかったときはエラー
+pub fn train(
+    xs: &[Vec<f64>],
+    ys: &[f64],
+    val: (&[Vec<f64>], &[f64]),
+    hidden: &[usize],
+    epochs: usize,
+    lr: f64,
+    seed: u64,
+) -> Result<Mlp, String> {
+    if xs.is_empty() || val.0.is_empty() {
+        return Err(format!("学習 {} 件 / 検証 {} 件: どちらも 1 件以上必要", xs.len(), val.0.len()));
+    }
+    if epochs == 0 || hidden.contains(&0) || !(lr.is_finite() && lr > 0.0) {
+        return Err(format!("epochs ({epochs}) と隠れ層の幅 ({hidden:?}) は正、lr ({lr}) は正の有限値である必要がある"));
+    }
     let d = xs[0].len();
     let mut rng = Rng(seed);
     let mut sizes = vec![d];
@@ -183,7 +216,7 @@ pub fn train(xs: &[Vec<f64>], ys: &[f64], val: (&[Vec<f64>], &[f64]), hidden: &[
     let (b1, b2) = (0.9f64, 0.999f64);
     let mut step = 0;
     let mut order: Vec<usize> = (0..xs.len()).collect();
-    let mut best = (f64::INFINITY, net.clone());
+    let mut best: Option<(f64, Mlp)> = None;
     let batch = 64;
     for ep in 0..epochs {
         // シャッフル
@@ -211,14 +244,14 @@ pub fn train(xs: &[Vec<f64>], ys: &[f64], val: (&[Vec<f64>], &[f64]), hidden: &[
             }
         }
         let vloss = mse(&net, val.0, val.1);
-        if vloss < best.0 {
-            best = (vloss, net.clone());
+        if vloss.is_finite() && best.as_ref().is_none_or(|b| vloss < b.0) {
+            best = Some((vloss, net.clone()));
         }
         if ep % 50 == 0 || ep + 1 == epochs {
             println!("  epoch {ep:4}  train MSE {:.4}  val MSE {:.4}", mse(&net, xs, ys), vloss);
         }
     }
-    best.1
+    best.map(|b| b.1).ok_or_else(|| "有限の検証誤差が一度も出なかった (学習が発散した)".into())
 }
 
 pub fn mse(net: &Mlp, xs: &[Vec<f64>], ys: &[f64]) -> f64 {
@@ -270,7 +303,7 @@ mod tests {
     fn learns_nonlinear_function() {
         let (xs, ys) = toy(2000, 1);
         let (vx, vy) = toy(300, 2);
-        let net = train(&xs, &ys, (&vx, &vy), &[16, 16], 60, 3e-3, 7);
+        let net = train(&xs, &ys, (&vx, &vy), &[16, 16], 60, 3e-3, 7).unwrap();
         let var = {
             let m = vy.iter().sum::<f64>() / vy.len() as f64;
             vy.iter().map(|y| (y - m).powi(2)).sum::<f64>() / vy.len() as f64
@@ -298,5 +331,36 @@ mod tests {
     #[test]
     fn load_rejects_old_format() {
         assert!(Mlp::load("13 32 32 1\n0 0\n").is_err());
+    }
+
+    fn saved(sizes: &str, mu: &str, sd: &str, rest: &str) -> String {
+        format!("{FORMAT}\nfeatures\ta,b\ntarget\t{TARGET}\ndata\ttrials---\n---\n{sizes}\n{mu}\n{sd}\n{rest}")
+    }
+
+    #[test]
+    fn load_validates_shape_and_values() {
+        // 見出しの値に "---" を含んでも読める
+        let ok = saved("2 1", "0 0", "1 1", "0.5 -0.5\n0.1\n");
+        let net = Mlp::load(&ok).unwrap();
+        assert_eq!(net.predict(&[2.0, 1.0]), 0.1 + 0.5);
+        // 出力層が無い / 出力が 1 次元でない
+        assert!(Mlp::load(&saved("2", "0 0", "1 1", "")).is_err());
+        assert!(Mlp::load(&saved("2 2", "0 0", "1 1", "0 0 0 0\n0 0\n")).is_err());
+        // 層の大きさが 0、スケールが 0、非有限の重み
+        assert!(Mlp::load(&saved("2 0 1", "0 0", "1 1", "\n\n\n0\n")).is_err());
+        assert!(Mlp::load(&saved("2 1", "0 0", "1 0", "0.5 -0.5\n0.1\n")).is_err());
+        assert!(Mlp::load(&saved("2 1", "0 0", "1 1", "NaN 0\n0.1\n")).is_err());
+    }
+
+    #[test]
+    fn train_rejects_empty_or_invalid_settings() {
+        let (xs, ys) = toy(10, 1);
+        let empty: (&[Vec<f64>], &[f64]) = (&[], &[]);
+        assert!(train(&xs, &ys, empty, &[4], 1, 1e-3, 1).is_err());
+        assert!(train(&[], &[], (&xs, &ys), &[4], 1, 1e-3, 1).is_err());
+        assert!(train(&xs, &ys, (&xs, &ys), &[4], 0, 1e-3, 1).is_err());
+        assert!(train(&xs, &ys, (&xs, &ys), &[0], 1, 1e-3, 1).is_err());
+        assert!(train(&xs, &ys, (&xs, &ys), &[4], 1, f64::NAN, 1).is_err());
+        assert!(train(&xs, &ys, (&xs, &ys), &[4], 1, 1e-3, 1).is_ok());
     }
 }
