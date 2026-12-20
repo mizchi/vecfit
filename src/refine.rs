@@ -573,6 +573,35 @@ pub struct ReduceOpts<'a> {
     pub oracle: Oracle<'a>,
     /// 予測で採否を決めるとき、局所最適化する候補 (統合・曲線化) の ΔJ を何で見積もるか
     pub bytes: ByteSource,
+    /// 目標モード。あれば J の代わりに「目標を満たしたままバイト数が減るか」で採否を決める (λ は使わない)。
+    /// 描画で確かめるので、trust でも描画する
+    pub goal: Option<GoalCheck<'a>>,
+}
+
+/// 目標モードで使う、正解の画素・色ラベル用の代表色・目標
+#[derive(Clone, Copy)]
+pub struct GoalCheck<'a> {
+    pub truth: &'a [[u8; 3]],
+    pub palette: &'a [[u8; 3]],
+    pub goal: crate::eval::Goal,
+}
+
+impl GoalCheck<'_> {
+    /// モデルを出力精度で描画し、目標からのはみ出しを測る (満たしていれば 0)
+    pub fn excess(&self, ctx: &Ctx, m: &Model) -> f64 {
+        let out = crate::render(&ctx.svg(m, ctx.prec), ctx.w as u32, ctx.h as u32);
+        self.goal.excess(&crate::eval::compare(self.truth, &out, ctx.w, ctx.h, self.palette, 1))
+    }
+
+    /// 軸に揃える (snap_axis)。目標の判定が悪くなるなら元に戻す
+    pub fn snap_axis(&self, ctx: &Ctx, m: &mut Model) {
+        let before = m.clone();
+        let ex = self.excess(ctx, m);
+        snap_axis(m);
+        if self.excess(ctx, m) > ex {
+            *m = before;
+        }
+    }
 }
 
 /// 局所最適化する候補 (統合・曲線化) の予測 ΔJ の作り方。最適化しない候補 (丸め・削除) は常に Est と同じ
@@ -828,6 +857,9 @@ fn apply(m: &Model, li: usize, si: usize, kind: Cand) -> Option<Model> {
 pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec<Sample>>) -> ReduceStats {
     let mut st = ReduceStats { tried: 0, predicted: 0, merged: 0, removed: 0, rounded: 0, curved: 0 };
     let (mut j_cur, mut sse_cur, mut bytes_cur) = ctx.objective(m, o.lambda);
+    // 目標モード: 今のモデルの目標からのはみ出し。(はみ出し, bytes) の辞書式順で小さくなる変更を採用する
+    let mut excess_cur = o.goal.as_ref().map_or(0.0, |g| g.excess(ctx, m));
+    let mut excess_new = 0.0;
     let need_feat = log.is_some() || !matches!(o.oracle, Oracle::Render);
     let debug = std::env::var("VECFIT_DEBUG_REDUCE").is_ok();
     // 学習データ用: 図形ごとの「今の形を丸めたとき」の (SSE, bytes)。採用でモデルが変わったら捨てる
@@ -911,7 +943,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                 optimize(ctx, &mut trial, o.local_iters, o.lr * 0.5, false, false, Some((li, si)));
             }
             // render / filter は描画で測った (J, SSE, bytes) を持つ。trust は測らない
-            let measured = if let Oracle::Trust(_) = o.oracle {
+            let measured = if matches!(o.oracle, Oracle::Trust(_)) && o.goal.is_none() {
                 None
             } else {
                 st.tried += 1;
@@ -945,12 +977,25 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                         accepted: j_new < j_cur,
                     });
                 }
-                if j_new >= j_cur {
+                let better = match &o.goal {
+                    // 目標モード: 目標を満たしていれば、満たしたままバイト数が減るなら採用。
+                    // 満たしていなければ、はみ出しが減るなら採用 (先に目標を満たしにいく)。
+                    // はみ出しが同じならバイト数が減るものを採る ((はみ出し, bytes) の辞書式順)
+                    Some(g) => {
+                        (excess_cur > 0.0 || bytes_new < bytes_cur) && {
+                            excess_new = g.excess(ctx, &trial);
+                            excess_new < excess_cur || (excess_new == excess_cur && bytes_new < bytes_cur)
+                        }
+                    }
+                    None => j_new < j_cur,
+                };
+                if !better {
                     continue;
                 }
                 Some((j_new, sse_new, bytes_new))
             };
             *m = trial;
+            excess_cur = excess_new;
             rnd_base.clear();
             match measured {
                 // 測った値をそのまま引き継ぐ (同じモデルを描き直さない)
@@ -1059,7 +1104,7 @@ mod tests {
         assert!(!Cand::Remove.optimized(30));
         assert!(!Cand::Merge(0).optimized(0));
         // 最適化しない候補は、指定によらず見積もりを使う
-        let opts = |bytes| ReduceOpts { lambda: 0.1, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle: Oracle::Render, bytes };
+        let opts = |bytes| ReduceOpts { lambda: 0.1, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle: Oracle::Render, bytes, goal: None };
         assert_eq!(Cand::Merge(0).source(&opts(ByteSource::Rnd)), ByteSource::Rnd);
         assert_eq!(Cand::Round.source(&opts(ByteSource::Rnd)), ByteSource::Est);
         assert_eq!(Cand::Remove.source(&opts(ByteSource::Pred)), ByteSource::Est);

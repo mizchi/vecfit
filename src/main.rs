@@ -1,4 +1,5 @@
 mod dataset;
+mod eval;
 mod fit;
 mod layers;
 mod mlp;
@@ -78,6 +79,11 @@ enum Cmd {
         /// tol を振ってレート歪み表を出す (SVG は最後の値で出力)
         #[arg(long, value_delimiter = ',')]
         sweep: Vec<f64>,
+        /// 目標モードで簡約する: λ の代わりに、目標 (--min-repro など) を満たしたままバイト数を減らす。描画で確かめる
+        #[arg(long)]
+        goal: bool,
+        #[command(flatten)]
+        goal_args: GoalArgs,
     },
     /// 合成画像で簡約を実行し、候補ごとの (特徴量, 実際の ΔSSE と Δbytes) を TSV に書き出す
     GenData {
@@ -124,6 +130,65 @@ enum Cmd {
         /// 合成画像に加えて評価する画像 (カンマ区切り)
         #[arg(long, value_delimiter = ',')]
         extra: Vec<PathBuf>,
+    },
+    /// 元画像と出力 SVG を比べ、再現度・色差・輪郭の一致・サイズを測る (指標は docs/eval.md)
+    Eval {
+        /// 元画像 (PNG など)
+        image: PathBuf,
+        /// 出力 SVG
+        svg: PathBuf,
+        /// 元の SVG。あれば、両方を拡大して描画したもの同士でも比べる (ベクタとしての正確さ)
+        #[arg(long)]
+        reference: Option<PathBuf>,
+        /// --reference と比べるときの拡大率
+        #[arg(long, default_value_t = 4, value_parser = positive)]
+        scale: usize,
+        /// 誤差の分布図 (PNG) の出力先。ΔE00 が大きい画素ほど赤い
+        #[arg(long)]
+        heatmap: Option<PathBuf>,
+        #[command(flatten)]
+        goal: GoalArgs,
+    },
+    /// 合成画像 (と実画像) をベクタ化し、段階 (fit / refine / reduce) ごとの出来を測って集計する
+    EvalSet {
+        #[arg(long, default_value_t = 24)]
+        n: usize,
+        #[arg(long, default_value_t = 100000)]
+        seed: u64,
+        #[arg(long, default_value_t = 160)]
+        size: usize,
+        #[arg(long, default_value_t = 100)]
+        refine: usize,
+        /// reduce の λ (カンマ区切りで複数)
+        #[arg(long, value_delimiter = ',', default_value = "0.01,0.05")]
+        lambda: Vec<f64>,
+        /// 元の SVG と比べるときの拡大率
+        #[arg(long, default_value_t = 4, value_parser = positive)]
+        scale: usize,
+        #[arg(long, default_value_t = 4, value_parser = positive)]
+        threads: usize,
+        /// 合成画像に加えて評価する画像 (カンマ区切り)。`画像=元のSVG` と書くと元の SVG とも比べる
+        #[arg(long, value_delimiter = ',')]
+        extra: Vec<String>,
+        /// 画像・段階ごとの結果を TSV に書く
+        #[arg(long)]
+        tsv: Option<PathBuf>,
+        /// 入力画像・元の SVG・段階ごとの出力 SVG と、score 用の manifest.tsv を書き出すディレクトリ
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[command(flatten)]
+        goal: GoalArgs,
+    },
+    /// 実装によらず、出力 SVG を目標で採点する。manifest は method, image, svg 列の TSV (docs/eval.md の「目標」)
+    Score {
+        manifest: PathBuf,
+        #[command(flatten)]
+        goal: GoalArgs,
+        #[arg(long, default_value_t = 4, value_parser = positive)]
+        threads: usize,
+        /// 行ごとの結果を TSV に書く
+        #[arg(long)]
+        tsv: Option<PathBuf>,
     },
     /// 学習用の合成シーンを SVG で書き出す (確認用)
     Synth {
@@ -230,13 +295,18 @@ fn count(layers: &[Layer]) -> Stats {
 }
 
 fn render(svg: &str, w: u32, h: u32) -> Vec<[u8; 3]> {
-    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).expect("svg parse");
+    try_render(svg, w, h).expect("svg parse")
+}
+
+/// SVG を白背景に w×h で描く (SVG の大きさは w×h に合わせて拡大縮小する)。読めなければ None
+fn try_render(svg: &str, w: u32, h: u32) -> Option<Vec<[u8; 3]>> {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).ok()?;
     let mut pm = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
     pm.fill(resvg::tiny_skia::Color::WHITE);
     let sz = tree.size();
     let tf = resvg::tiny_skia::Transform::from_scale(w as f32 / sz.width(), h as f32 / sz.height());
     resvg::render(&tree, tf, &mut pm.as_mut());
-    pm.data().chunks(4).map(|c| [c[0], c[1], c[2]]).collect()
+    Some(pm.data().chunks(4).map(|c| [c[0], c[1], c[2]]).collect())
 }
 
 fn psnr(a: &[[u8; 3]], b: &[[u8; 3]]) -> f64 {
@@ -251,13 +321,18 @@ fn gzip_len(s: &str) -> usize {
     e.finish().unwrap().len()
 }
 
-/// 画像 1 枚を、量子化 → 当てはめ → 微分可能レンダリングまで進める (gen-data と bench 用、既定値で)
-fn prepare(orig: &[[u8; 3]], w: usize, h: usize, refine_iters: usize, target: &[[f32; 3]]) -> refine::Model {
+/// 画像 1 枚を、量子化 → 当てはめまで進める (既定値で)
+fn fit_default(orig: &[[u8; 3]], w: usize, h: usize) -> Vec<Layer> {
     let mut q = quantize::kmeans(orig, 8, 30, 1);
     layers::background_first(&mut q, w, h);
     layers::cleanup(&mut q.labels, orig, &q.palette, w, h, 4.0, 0.6);
     let prm = Params { tol: 1.0, corner_deg: 50.0 };
-    let layers = build_layers(&q, w, h, &prm, 4.0, true, &mut Stats::default());
+    build_layers(&q, w, h, &prm, 4.0, true, &mut Stats::default())
+}
+
+/// 画像 1 枚を、量子化 → 当てはめ → 微分可能レンダリングまで進める (gen-data と bench 用、既定値で)
+fn prepare(orig: &[[u8; 3]], w: usize, h: usize, refine_iters: usize, target: &[[f32; 3]]) -> refine::Model {
+    let layers = fit_default(orig, w, h);
     let ctx = refine::Ctx { w, h, target, prec: 1, tol: 1.0 };
     let mut m = refine::Model::from_layers(&layers);
     refine::optimize(&ctx, &mut m, refine_iters, 0.1, true, false, None);
@@ -271,6 +346,39 @@ fn synth_image(seed: u64, size: usize) -> Vec<[u8; 3]> {
 
 fn to_target(orig: &[[u8; 3]]) -> Vec<[f32; 3]> {
     orig.iter().map(|c| c.map(|v| v as f32 / 255.0)).collect()
+}
+
+/// 目標: 出力が満たすべきズレの上限 (既定値は eval::Goal::default と同じ)
+#[derive(clap::Args, Clone, Copy, Debug)]
+struct GoalArgs {
+    /// 目標: 再現度 (ΔE00 ≤ 2 の画素の割合) の下限
+    #[arg(long, default_value_t = 0.98, value_parser = not_nan)]
+    min_repro: f64,
+    /// 目標: はっきり違う画素 (ΔE00 > 10) の割合の上限
+    #[arg(long, default_value_t = 0.005, value_parser = not_nan)]
+    max_bad: f64,
+    /// 目標: 輪郭のずれの平均の上限 [px]
+    #[arg(long, default_value_t = 0.10, value_parser = not_nan)]
+    max_dist: f64,
+    /// 目標: 輪郭のずれの最大の上限 [px]
+    #[arg(long, default_value_t = 2.0, value_parser = not_nan)]
+    max_edge: f64,
+}
+
+impl GoalArgs {
+    fn goal(self) -> eval::Goal {
+        eval::Goal { min_repro: self.min_repro, max_bad: self.max_bad, max_dist: self.max_dist, max_edge: self.max_edge }
+    }
+}
+
+fn goal_text(g: &eval::Goal) -> String {
+    format!(
+        "再現度 ≥ {:.2}%、はっきり違う ≤ {:.2}%、輪郭のずれ 平均 ≤ {:.3}px・最大 ≤ {:.2}px (元画像と 1× で比べる)",
+        g.min_repro * 100.0,
+        g.max_bad * 100.0,
+        g.max_dist,
+        g.max_edge
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
@@ -307,6 +415,14 @@ fn positive(s: &str) -> Result<usize, String> {
     match s.parse::<usize>() {
         Ok(n) if n > 0 => Ok(n),
         _ => Err(format!("1 以上の整数が必要: {s}")),
+    }
+}
+
+/// 目標の上限・下限: NaN は条件を黙って無効にするので受け付けない (±∞ は条件を外す意味で受け付ける)
+fn not_nan(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if !v.is_nan() => Ok(v),
+        _ => Err(format!("数値が必要: {s}")),
     }
 }
 
@@ -353,6 +469,25 @@ fn main() {
         Cmd::Bench { model, n, seed, size, lambda, refine, threads, extra } => {
             bench(&model, n, seed, size, lambda, refine, threads, &extra)
         }
+        Cmd::Eval { image, svg, reference, scale, heatmap, goal } => {
+            eval_one(&image, &svg, reference.as_deref(), scale, heatmap.as_deref(), &goal.goal())
+        }
+        Cmd::EvalSet { n, seed, size, refine, lambda, scale, threads, extra, tsv, out_dir, goal } => eval_set(&EvalSetOpts {
+            n,
+            seed,
+            size,
+            refine_iters: refine,
+            lambdas: lambda,
+            scale,
+            threads,
+            extra,
+            tsv,
+            out_dir,
+            goal: goal.goal(),
+        }),
+        Cmd::Score { manifest, goal, threads, tsv } => {
+            score(&manifest, &goal.goal(), threads, tsv.as_deref());
+        }
         Cmd::Render { svg, png } => {
             let s = std::fs::read_to_string(&svg).unwrap();
             let tree = resvg::usvg::Tree::from_str(&s, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).unwrap();
@@ -382,17 +517,17 @@ fn main() {
             ml_bytes,
             debug,
             sweep,
+            goal,
+            goal_args,
         } => {
-            let img = image::open(&input).expect("open image").to_rgba8();
-            let (w, h) = (img.width() as usize, img.height() as usize);
+            if goal && refine == 0 {
+                eprintln!("--goal は --refine N (N > 0) の後で簡約する。--refine を付けて");
+                std::process::exit(2);
+            }
             // 透過は白背景に合成
-            let orig: Vec<[u8; 3]> = img
-                .pixels()
-                .map(|px| {
-                    let a = px[3] as u32;
-                    [0, 1, 2].map(|c| ((px[c] as u32 * a + 255 * (255 - a)) / 255) as u8)
-                })
-                .collect();
+            let (orig, w, h) = read_image(&input);
+            let goal_args = goal_args.goal();
+            let goal_pal = if goal { eval_palette(&orig) } else { Vec::new() };
             let mut q = quantize::kmeans(&orig, k, 30, 1);
             layers::background_first(&mut q, w, h);
             let nbad = layers::cleanup(&mut q.labels, &orig, &q.palette, w, h, min_area, thin);
@@ -442,6 +577,19 @@ fn main() {
                     refine::snap_axis(&mut m);
                     layers = m.to_layers();
                     svg = row(&format!("refine ({:.1}s)", t0.elapsed().as_secs_f64()), &layers);
+                    let stats = |what: &str, rs: &refine::ReduceStats, t0: std::time::Instant| {
+                        format!(
+                            "{what} (予測 {} / 描画で確認 {} / 統合 {} / 曲線化 {} / 丸め {} / 削除 {}, {:.1}s)",
+                            rs.predicted,
+                            rs.tried,
+                            rs.merged,
+                            rs.curved,
+                            rs.rounded,
+                            rs.removed,
+                            t0.elapsed().as_secs_f64()
+                        )
+                    };
+                    let check = goal.then_some(refine::GoalCheck { truth: &orig, palette: &goal_pal, goal: goal_args });
                     if lambda > 0.0 {
                         let t0 = std::time::Instant::now();
                         // render ではモデルを使わないので読まない
@@ -451,28 +599,45 @@ fn main() {
                             (Some(n), OracleKind::Trust) => refine::Oracle::Trust(n),
                             (Some(n), OracleKind::Filter) => refine::Oracle::Filter(n, ml_margin),
                         };
-                        let opts = refine::ReduceOpts { lambda, local_iters, max_dev: 4.0, lr, oracle, bytes: ml_bytes.source() };
+                        let opts =
+                            refine::ReduceOpts { lambda, local_iters, max_dev: 4.0, lr, oracle, bytes: ml_bytes.source(), goal: None };
+                        let before = m.clone();
                         let rs = refine::reduce(&ctx, &mut m, &opts, None);
                         refine::snap_axis(&mut m);
                         layers = m.to_layers();
-                        svg = row(
-                            &format!(
-                                "reduce λ={lambda} (予測 {} / 描画で確認 {} / 統合 {} / 曲線化 {} / 丸め {} / 削除 {}, {:.1}s)",
-                                rs.predicted,
-                                rs.tried,
-                                rs.merged,
-                                rs.curved,
-                                rs.rounded,
-                                rs.removed,
-                                t0.elapsed().as_secs_f64()
-                            ),
-                            &layers,
-                        );
+                        svg = row(&stats(&format!("reduce λ={lambda}"), &rs, t0), &layers);
+                        // λ の結果が refine の結果より目標から離れたなら、目標モードは refine の結果から始める
+                        if let Some(c) = &check
+                            && c.excess(&ctx, &m) > c.excess(&ctx, &before)
+                        {
+                            m = before;
+                        }
+                    }
+                    if let Some(c) = check {
+                        // 目標モード: λ の代わりに、目標を満たしたままバイト数を減らす。描画で確かめるので常に render
+                        let t0 = std::time::Instant::now();
+                        let opts = refine::ReduceOpts {
+                            lambda: 0.0,
+                            local_iters,
+                            max_dev: 4.0,
+                            lr,
+                            oracle: refine::Oracle::Render,
+                            bytes: refine::ByteSource::Est,
+                            goal: Some(c),
+                        };
+                        let rs = refine::reduce(&ctx, &mut m, &opts, None);
+                        opts.goal.as_ref().unwrap().snap_axis(&ctx, &mut m);
+                        layers = m.to_layers();
+                        svg = row(&stats(GOAL_STAGE, &rs, t0), &layers);
                     }
                 }
                 last = Some((layers, svg));
             }
             let (layers, svg) = last.unwrap();
+            if goal {
+                let m1 = eval::compare(&orig, &render(&svg, w as u32, h as u32), w, h, &goal_pal, 1);
+                println!("{}", verdict(&goal_args, &m1));
+            }
             let out_path = output.unwrap_or_else(|| input.with_extension("vec.svg"));
             std::fs::write(&out_path, &svg).unwrap();
             println!("-> {}", out_path.display());
@@ -519,6 +684,7 @@ fn gen_rows(seed: u64, n: usize, size: usize, refine_iters: usize, threads: usiz
             lr: 0.1,
             oracle: refine::Oracle::Render,
             bytes: refine::ByteSource::Est,
+            goal: None,
         };
         let mut log = Vec::new();
         refine::reduce(&ctx, &mut m, &opts, Some(&mut log));
@@ -828,7 +994,7 @@ fn bench(model: &std::path::Path, n: usize, seed: u64, size: usize, lambda: f64,
                     Some(d) => refine::Oracle::Filter(&net, d),
                     None => refine::Oracle::Trust(&net),
                 };
-                let opts = refine::ReduceOpts { lambda, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle, bytes };
+                let opts = refine::ReduceOpts { lambda, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle, bytes, goal: None };
                 let mut m = m0.clone();
                 let t0 = std::time::Instant::now();
                 let st = refine::reduce(&ctx, &mut m, &opts, None);
@@ -871,6 +1037,574 @@ fn bench(model: &std::path::Path, n: usize, seed: u64, size: usize, lambda: f64,
     }
 }
 
+/// 指標の表示用の行: (見出し, 値の書き方)
+const METRIC_ROWS: [(&str, &str); 13] = [
+    ("再現度 (ΔE00 ≤ 2 の画素)", "pct"),
+    ("はっきり違う (ΔE00 > 10)", "pct"),
+    ("ΔE00 平均", "f2"),
+    ("  差の見える画素の ΔE00 平均", "f2"),
+    ("PSNR [dB]", "f2"),
+    ("SSIM", "f4"),
+    ("輪郭の F 値", "f3"),
+    ("  適合率", "f3"),
+    ("  再現率", "f3"),
+    ("輪郭のずれ 平均 [px]", "f3"),
+    ("輪郭のずれ 最大 [px]", "f2"),
+    ("色ラベルの一致", "pct"),
+    ("色ごとの面積のずれ", "pct"),
+];
+
+fn fmt_metric(v: f64, how: &str) -> String {
+    match how {
+        "pct" => format!("{:.2}%", v * 100.0),
+        "f2" => format!("{v:.2}"),
+        "f3" => format!("{v:.3}"),
+        _ => format!("{v:.4}"),
+    }
+}
+
+/// 正解の画像から、色ラベル用の代表色を作る (ベクタ化と同じ k = 8)
+fn eval_palette(truth: &[[u8; 3]]) -> Vec<[u8; 3]> {
+    quantize::kmeans(truth, 8, 30, 1).palette
+}
+
+/// 元の SVG と出力 SVG を scale 倍で描画して比べる (輪郭の許容は元の 1 画素、ずれは元の画素単位)
+fn compare_scaled(reference: &str, svg: &str, w: usize, h: usize, scale: usize, palette: Option<&[[u8; 3]]>) -> eval::Metrics {
+    let (sw, sh) = (w * scale, h * scale);
+    let truth = render(reference, sw as u32, sh as u32);
+    let out = render(svg, sw as u32, sh as u32);
+    let pal = palette.map(|p| p.to_vec()).unwrap_or_else(|| eval_palette(&truth));
+    eval::compare(&truth, &out, sw, sh, &pal, scale)
+}
+
+fn eval_one(
+    image: &std::path::Path,
+    svg_path: &std::path::Path,
+    reference: Option<&std::path::Path>,
+    scale: usize,
+    heatmap: Option<&std::path::Path>,
+    goal: &eval::Goal,
+) {
+    let (orig, w, h) = read_image(image);
+    let svg = std::fs::read_to_string(svg_path).expect("read svg");
+    let out = render(&svg, w as u32, h as u32);
+    let m1 = eval::compare(&orig, &out, w, h, &eval_palette(&orig), 1);
+    let reference = reference.map(|p| (p, std::fs::read_to_string(p).expect("read reference svg")));
+    let ms = reference.as_ref().map(|(_, r)| compare_scaled(r, &svg, w, h, scale, None));
+
+    println!("{} ({w}x{h}) と {} を比べる", image.display(), svg_path.display());
+    let img_bytes = std::fs::metadata(image).map(|m| m.len() as usize).unwrap_or(0);
+    println!(
+        "  サイズ: SVG {} B (gzip {} B)。入力画像のファイル {} B の {:.1}%",
+        svg.len(),
+        gzip_len(&svg),
+        img_bytes,
+        100.0 * svg.len() as f64 / img_bytes.max(1) as f64
+    );
+    if let Some((p, r)) = &reference {
+        println!(
+            "  元の SVG {}: {} B (gzip {} B)。出力はその {:.1}%",
+            p.display(),
+            r.len(),
+            gzip_len(r),
+            100.0 * svg.len() as f64 / r.len().max(1) as f64
+        );
+    }
+    print!("\n{:<28} {:>14}", "指標", "元画像と (1×)");
+    if ms.is_some() {
+        print!(" {:>18}", format!("元の SVG と ({scale}×)"));
+    }
+    println!();
+    for (i, (name, how)) in METRIC_ROWS.iter().enumerate() {
+        print!("{name:<28} {:>14}", fmt_metric(m1.fields()[i].1, how));
+        if let Some(ms) = &ms {
+            print!(" {:>18}", fmt_metric(ms.fields()[i].1, how));
+        }
+        println!();
+    }
+    if let Some(hp) = heatmap {
+        let hm = eval::heatmap(&orig, &eval::de_map(&orig, &out));
+        image::RgbImage::from_raw(w as u32, h as u32, hm.concat()).unwrap().save(hp).unwrap();
+        println!("-> {} (誤差の分布図。ΔE00 が 2 を超える画素ほど赤い)", hp.display());
+    }
+    println!("\n目標: {}\n{}", goal_text(goal), verdict(goal, &m1));
+}
+
+fn verdict(g: &eval::Goal, m: &eval::Metrics) -> String {
+    let v = g.violations(m);
+    if v.is_empty() { "目標: 達成".into() } else { format!("目標: 未達 ({})", v.join("、")) }
+}
+
+struct EvalSetOpts {
+    n: usize,
+    seed: u64,
+    size: usize,
+    refine_iters: usize,
+    lambdas: Vec<f64>,
+    scale: usize,
+    threads: usize,
+    extra: Vec<String>,
+    tsv: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
+    goal: eval::Goal,
+}
+
+/// eval-set の 1 画像・1 段階の結果
+struct StageEval {
+    stage: String,
+    svg: String,
+    bytes: usize,
+    gzip: usize,
+    /// 元画像 (入力の画素) との比較
+    m1: eval::Metrics,
+    /// 元の SVG との、拡大しての比較 (元の SVG があるときだけ)
+    ms: Option<eval::Metrics>,
+}
+
+/// 1 枚を fit → refine → reduce (λ ごと) まで進め、各段階の SVG を評価する
+fn eval_image(orig: &[[u8; 3]], w: usize, h: usize, reference: Option<&str>, o: &EvalSetOpts) -> Vec<StageEval> {
+    let target = to_target(orig);
+    let palette = eval_palette(orig);
+    // 拡大した元の SVG の代表色は、段階によらず同じなので 1 回だけ作る
+    let pal_s = reference.map(|r| eval_palette(&render(r, (w * o.scale) as u32, (h * o.scale) as u32)));
+    let judge = |stage: String, svg: String| {
+        let out = render(&svg, w as u32, h as u32);
+        StageEval {
+            stage,
+            bytes: svg.len(),
+            gzip: gzip_len(&svg),
+            m1: eval::compare(orig, &out, w, h, &palette, 1),
+            ms: reference.map(|r| compare_scaled(r, &svg, w, h, o.scale, pal_s.as_deref())),
+            svg,
+        }
+    };
+    let layers = fit_default(orig, w, h);
+    let mut res = vec![judge("fit".into(), to_svg(&layers, w, h, 1, 1.0))];
+    let ctx = refine::Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
+    let mut m = refine::Model::from_layers(&layers);
+    refine::optimize(&ctx, &mut m, o.refine_iters, 0.1, true, false, None);
+    refine::snap_axis(&mut m);
+    res.push(judge("refine".into(), ctx.svg(&m, 1)));
+    let goal = refine::GoalCheck { truth: orig, palette: &palette, goal: o.goal };
+    // 目標モードの出発点: refine と λ ごとの結果のうち、(目標からのはみ出し, bytes) が最も小さいもの
+    let key = |m: &refine::Model| (goal.excess(&ctx, m), ctx.svg(m, 1).len());
+    let mut start = (key(&m), m.clone());
+    for &lambda in &o.lambdas {
+        let mut mr = m.clone();
+        let opts = refine::ReduceOpts {
+            lambda,
+            local_iters: 30,
+            max_dev: 4.0,
+            lr: 0.1,
+            oracle: refine::Oracle::Render,
+            bytes: refine::ByteSource::Est,
+            goal: None,
+        };
+        refine::reduce(&ctx, &mut mr, &opts, None);
+        refine::snap_axis(&mut mr);
+        res.push(judge(format!("reduce λ={lambda}"), ctx.svg(&mr, 1)));
+        let k = key(&mr);
+        if k < start.0 {
+            start = (k, mr);
+        }
+    }
+    // 目標モード: λ の代わりに、目標を満たしたままバイト数を減らす
+    let mut m = start.1;
+    let opts = refine::ReduceOpts {
+        lambda: 0.0,
+        local_iters: 30,
+        max_dev: 4.0,
+        lr: 0.1,
+        oracle: refine::Oracle::Render,
+        bytes: refine::ByteSource::Est,
+        goal: Some(goal),
+    };
+    refine::reduce(&ctx, &mut m, &opts, None);
+    goal.snap_axis(&ctx, &mut m);
+    res.push(judge(GOAL_STAGE.into(), ctx.svg(&m, 1)));
+    res
+}
+
+const GOAL_STAGE: &str = "reduce 目標";
+/// λ ごとの出力から、画像ごとに目標を満たす最小のものを選ぶ手法 (λ を画像ごとに探したことに当たる)
+const LAMBDA_SEARCH: &str = "reduce λ 探索";
+
+/// 評価する画像: (名前, 画素, 幅, 高さ, 元の SVG)
+type EvalItem = (String, Vec<[u8; 3]>, usize, usize, Option<String>);
+
+fn eval_set(o: &EvalSetOpts) {
+    let mut items: Vec<EvalItem> = (0..o.n)
+        .map(|i| {
+            let seed = o.seed + i as u64;
+            (format!("synth:{seed}"), synth_image(seed, o.size), o.size, o.size, Some(synth::scene(seed, o.size)))
+        })
+        .collect();
+    for e in &o.extra {
+        let (img, reference) = match e.split_once('=') {
+            Some((a, b)) => (a, Some(std::fs::read_to_string(b).unwrap_or_else(|err| panic!("{b}: {err}")))),
+            None => (e.as_str(), None),
+        };
+        let (px, w, h) = read_image(std::path::Path::new(img));
+        items.push((img.to_string(), px, w, h, reference));
+    }
+    if items.is_empty() {
+        eprintln!("評価する画像が無い。--n を 1 以上にするか、--extra で画像を渡して");
+        std::process::exit(2);
+    }
+    println!(
+        "評価: 合成画像 seeds {}..{} (size {}, refine {}) と実画像 {} 枚。λ = {:?}、拡大 {}×",
+        o.seed,
+        o.seed + o.n as u64,
+        o.size,
+        o.refine_iters,
+        o.extra.len(),
+        o.lambdas,
+        o.scale
+    );
+    let t0 = std::time::Instant::now();
+    let res = par_map(items.len(), o.threads, |i| {
+        let (_, px, w, h, r) = &items[i];
+        eval_image(px, *w, *h, r.as_deref(), o)
+    });
+    println!("({:.0}s)", t0.elapsed().as_secs_f64());
+
+    let header = format!(
+        "{:<14} {:>7} {:>6} {:>8} {:>8} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8} {:>6}",
+        "段階", "bytes", "gzip", "元SVG比", "再現度", "ΔE平均", "SSIM", "輪郭ずれ", "ラベル", "拡大再現", "拡大ずれ", "目標"
+    );
+    let row = |label: &str, rs: &[(&StageEval, Option<usize>)]| {
+        let k = rs.len() as f64;
+        let avg = |f: &dyn Fn(&StageEval) -> f64| rs.iter().map(|(s, _)| f(s)).sum::<f64>() / k;
+        let ratio: Vec<f64> = rs.iter().filter_map(|(s, rb)| rb.map(|b| s.bytes as f64 / b as f64)).collect();
+        let scaled: Vec<&eval::Metrics> = rs.iter().filter_map(|(s, _)| s.ms.as_ref()).collect();
+        let savg = |f: &dyn Fn(&eval::Metrics) -> f64| {
+            if scaled.is_empty() { None } else { Some(scaled.iter().map(|m| f(m)).sum::<f64>() / scaled.len() as f64) }
+        };
+        let pass = rs.iter().filter(|(s, _)| o.goal.passes(&s.m1)).count();
+        println!(
+            "{label:<14} {:>7.0} {:>6.0} {:>8} {:>7.2}% {:>7.2} {:>7.4} {:>8} {:>6.2}% {:>8} {:>8} {:>6}",
+            avg(&|s| s.bytes as f64),
+            avg(&|s| s.gzip as f64),
+            if ratio.is_empty() { "-".to_string() } else { format!("{:.0}%", 100.0 * ratio.iter().sum::<f64>() / ratio.len() as f64) },
+            100.0 * avg(&|s| s.m1.repro),
+            avg(&|s| s.m1.de_mean),
+            avg(&|s| s.m1.ssim),
+            format!("{:.3}px", avg(&|s| s.m1.edge_dist)),
+            100.0 * avg(&|s| s.m1.label_agree),
+            savg(&|m| m.repro).map_or("-".into(), |v| format!("{:.2}%", 100.0 * v)),
+            savg(&|m| m.edge_dist).map_or("-".into(), |v| format!("{v:.3}px")),
+            format!("{pass}/{}", rs.len()),
+        );
+    };
+    let ref_bytes: Vec<Option<usize>> = items.iter().map(|it| it.4.as_ref().map(|r| r.len())).collect();
+    let nstage = res.first().map_or(0, |r| r.len());
+    if o.n > 0 {
+        println!("\n合成画像 {} 枚の平均 (拡大は元の SVG を {}× で描画して比べたもの)", o.n, o.scale);
+        println!("{header}");
+        for (st, first) in res[0].iter().enumerate() {
+            let rs: Vec<(&StageEval, Option<usize>)> = (0..o.n).map(|i| (&res[i][st], ref_bytes[i])).collect();
+            row(&first.stage, &rs);
+        }
+        // 最後の段階で、再現度が低い画像 (どこで崩れるかを見るため)
+        let last = nstage - 1;
+        let mut worst: Vec<usize> = (0..o.n).collect();
+        worst.sort_by(|&a, &b| res[a][last].m1.repro.partial_cmp(&res[b][last].m1.repro).unwrap());
+        let names: Vec<String> = worst.iter().take(3).map(|&i| format!("{} ({:.2}%)", items[i].0, 100.0 * res[i][last].m1.repro)).collect();
+        println!("{} で再現度が低い画像: {}", res[0][last].stage, names.join(", "));
+    }
+    for i in o.n..items.len() {
+        println!("\n{}{}", items[i].0, if items[i].4.is_some() { " (元の SVG あり)" } else { "" });
+        println!("{header}");
+        for s in &res[i] {
+            row(&s.stage, &[(s, ref_bytes[i])]);
+        }
+    }
+
+    // 目標による採点 (score コマンドと同じ集計)。元の SVG も 1 つの手法として並べる
+    let mut entries = Vec::new();
+    for (i, rs) in res.iter().enumerate() {
+        let name = &items[i].0;
+        if let Some(r) = &items[i].4 {
+            let (px, w, h) = (&items[i].1, items[i].2, items[i].3);
+            let m = eval::compare(px, &render(r, w as u32, h as u32), w, h, &eval_palette(px), 1);
+            entries.push(ScoreEntry { method: REFERENCE.into(), image: name.clone(), bytes: r.len(), gzip: gzip_len(r), m: Some(m) });
+        }
+        for s in rs {
+            let e = ScoreEntry { method: s.stage.clone(), image: name.clone(), bytes: s.bytes, gzip: s.gzip, m: Some(s.m1.clone()) };
+            if s.stage.starts_with("reduce λ=") {
+                entries.push(ScoreEntry { method: LAMBDA_SEARCH.into(), ..e.clone() });
+            }
+            entries.push(e);
+        }
+    }
+    println!();
+    report_score(&entries, &o.goal);
+
+    if let Some(dir) = &o.out_dir {
+        write_eval_dir(dir, &items, &res);
+    }
+    if let Some(path) = &o.tsv {
+        let names: Vec<&str> = eval::Metrics::fields(&res[0][0].m1).iter().map(|f| f.0).collect();
+        let mut text = format!(
+            "image\tstage\tbytes\tgzip\tref_bytes\t{}\t{}\n",
+            names.join("\t"),
+            names.iter().map(|n| format!("scaled_{n}")).collect::<Vec<_>>().join("\t")
+        );
+        for (i, rs) in res.iter().enumerate() {
+            for s in rs {
+                let v1: Vec<String> = s.m1.fields().iter().map(|f| format!("{:.6}", f.1)).collect();
+                let vs: Vec<String> = match &s.ms {
+                    Some(m) => m.fields().iter().map(|f| format!("{:.6}", f.1)).collect(),
+                    None => vec![String::new(); names.len()],
+                };
+                text += &format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    items[i].0,
+                    s.stage,
+                    s.bytes,
+                    s.gzip,
+                    ref_bytes[i].map_or(String::new(), |b| b.to_string()),
+                    v1.join("\t"),
+                    vs.join("\t")
+                );
+            }
+        }
+        std::fs::write(path, text).unwrap();
+        println!("-> {}", path.display());
+    }
+}
+
+/// 元の SVG (合成画像の正解) を手法として採点するときの名前
+const REFERENCE: &str = "元の SVG";
+
+/// 入力画像・元の SVG・段階ごとの出力 SVG と、score 用の manifest.tsv を書き出す
+fn write_eval_dir(dir: &std::path::Path, items: &[EvalItem], res: &[Vec<StageEval>]) {
+    let slug = |s: &str| -> String {
+        let t: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+        t.trim_matches('_').to_string()
+    };
+    let write = |rel: &str, bytes: &[u8]| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    };
+    // 使い回したディレクトリで途中で止まっても、古い manifest が新旧の混ざったファイルを指さないよう、先に消す
+    let path = dir.join("manifest.tsv");
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{}: {e}", path.display()),
+        _ => {}
+    }
+    let mut manifest = String::from("method\timage\tsvg\n");
+    let mut used = std::collections::HashSet::new();
+    for (i, (name, px, w, h, reference)) in items.iter().enumerate() {
+        let base = slug(std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name));
+        let base = if base.is_empty() { format!("img{i}") } else { base };
+        // 別のディレクトリの同じ名前の画像が上書きし合わないよう、重なったら番号を付ける
+        let base = if used.insert(base.clone()) { base } else { format!("{base}-{i}") };
+        used.insert(base.clone());
+        let img = format!("images/{base}.png");
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        image::RgbImage::from_raw(*w as u32, *h as u32, px.concat()).unwrap().save(dir.join(&img)).unwrap();
+        if let Some(r) = reference {
+            let rel = format!("reference/{base}.svg");
+            write(&rel, r.as_bytes());
+            manifest += &format!("{REFERENCE}\t{img}\t{rel}\n");
+        }
+        for s in &res[i] {
+            let rel = format!("{}/{base}.svg", slug(&s.stage.replace("λ=", "l").replace("目標", "goal")));
+            write(&rel, s.svg.as_bytes());
+            manifest += &format!("{}\t{img}\t{rel}\n", s.stage);
+            // λ 探索は、λ ごとの出力を 1 つの手法の候補としてまとめたもの
+            if s.stage.starts_with("reduce λ=") {
+                manifest += &format!("{LAMBDA_SEARCH}\t{img}\t{rel}\n");
+            }
+        }
+    }
+    // 書きかけの manifest を読まれないよう、別名で書いてから置き換える
+    let tmp = dir.join("manifest.tsv.tmp");
+    std::fs::write(&tmp, manifest).unwrap();
+    std::fs::rename(&tmp, &path).unwrap();
+    println!("-> {} (vecfit score {} で採点し直せる)", dir.display(), path.display());
+}
+
+/// 採点する出力 1 つ。m は元画像と 1× で比べた結果 (SVG が読めなければ None)
+#[derive(Clone)]
+struct ScoreEntry {
+    method: String,
+    image: String,
+    bytes: usize,
+    gzip: usize,
+    m: Option<eval::Metrics>,
+}
+
+/// 手法 1 つの採点結果
+struct MethodScore {
+    method: String,
+    /// 画像ごと: 目標を満たした出力のうち最小のもの (bytes, gzip)、満たさなければ None
+    best: Vec<Option<(usize, usize)>>,
+    /// 満たさなかった画像の理由
+    fails: Vec<(String, String)>,
+}
+
+/// 手法ごとに、画像ごとの「目標を満たす最小の出力」を選ぶ。画像は全手法の和集合で、出力の無い画像は未達
+fn score_methods(entries: &[ScoreEntry], goal: &eval::Goal) -> (Vec<String>, Vec<MethodScore>) {
+    let mut images: Vec<String> = Vec::new();
+    let mut methods: Vec<String> = Vec::new();
+    for e in entries {
+        if !images.contains(&e.image) {
+            images.push(e.image.clone());
+        }
+        if !methods.contains(&e.method) {
+            methods.push(e.method.clone());
+        }
+    }
+    let scores = methods
+        .into_iter()
+        .map(|method| {
+            let mut best = Vec::new();
+            let mut fails = Vec::new();
+            for img in &images {
+                let rows: Vec<&ScoreEntry> = entries.iter().filter(|e| e.method == method && &e.image == img).collect();
+                let ok = rows.iter().filter(|e| e.m.as_ref().is_some_and(|m| goal.passes(m))).min_by_key(|e| (e.bytes, e.gzip));
+                best.push(ok.map(|e| (e.bytes, e.gzip)));
+                if ok.is_none() {
+                    // 理由は、満たさない条件が最も少ない出力のもの
+                    let why = rows
+                        .iter()
+                        .map(|e| match &e.m {
+                            Some(m) => goal.violations(m),
+                            None => vec!["SVG を描画できない".to_string()],
+                        })
+                        .min_by_key(|v| v.len())
+                        .map_or("出力なし".to_string(), |v| v.join("、"));
+                    fails.push((img.clone(), why));
+                }
+            }
+            MethodScore { method, best, fails }
+        })
+        .collect();
+    (images, scores)
+}
+
+fn report_score(entries: &[ScoreEntry], goal: &eval::Goal) -> Vec<MethodScore> {
+    let (images, scores) = score_methods(entries, goal);
+    let n = images.len();
+    // すべての手法が目標を満たした画像 (ここでのバイト数だけが手法どうしで公平に比べられる)
+    let common: Vec<usize> = (0..n).filter(|&i| scores.iter().all(|s| s.best[i].is_some())).collect();
+    let mean = |v: &[usize]| if v.is_empty() { None } else { Some(v.iter().sum::<usize>() as f64 / v.len() as f64) };
+    let passed = |s: &MethodScore| -> Vec<(usize, usize)> { s.best.iter().flatten().copied().collect() };
+    // 基準: 達成が最も多い手法 (同数ならバイト数の平均が小さい方)。各手法と、両方が達成した画像だけで比べる
+    let leader = scores.iter().min_by(|a, b| {
+        let (pa, pb) = (passed(a), passed(b));
+        let (ma, mb) = (mean(&pa.iter().map(|x| x.0).collect::<Vec<_>>()), mean(&pb.iter().map(|x| x.0).collect::<Vec<_>>()));
+        pb.len().cmp(&pa.len()).then(ma.unwrap_or(f64::INFINITY).total_cmp(&mb.unwrap_or(f64::INFINITY)))
+    });
+    println!("目標: {}", goal_text(goal));
+    println!("画像 {n} 枚。手法ごとに、画像ごとの「目標を満たす出力のうち最小のもの」を選ぶ");
+    if let Some(l) = leader {
+        println!("対基準 = 基準 ({}) と両方が達成した画像での bytes の合計の比 (括弧内は画像数)", l.method);
+    }
+    println!(
+        "{:<16} {:>8} {:>12} {:>10} {:>16} {:>12}",
+        "手法",
+        "達成",
+        "bytes(達成)",
+        "gzip(達成)",
+        format!("bytes(共通 {} 枚)", common.len()),
+        "対基準"
+    );
+    let fmt = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.0}"));
+    for s in &scores {
+        let ok = passed(s);
+        let cb: Vec<usize> = common.iter().map(|&i| s.best[i].unwrap().0).collect();
+        let vs = leader.and_then(|l| {
+            let both: Vec<(usize, usize)> = (0..n).filter_map(|i| Some((s.best[i]?.0, l.best[i]?.0))).collect();
+            let (a, b) = both.iter().fold((0, 0), |acc, x| (acc.0 + x.0, acc.1 + x.1));
+            (b > 0).then(|| format!("{:.2}× ({})", a as f64 / b as f64, both.len()))
+        });
+        println!(
+            "{:<16} {:>8} {:>12} {:>10} {:>16} {:>12}",
+            s.method,
+            format!("{}/{n}", ok.len()),
+            fmt(mean(&ok.iter().map(|x| x.0).collect::<Vec<_>>())),
+            fmt(mean(&ok.iter().map(|x| x.1).collect::<Vec<_>>())),
+            fmt(mean(&cb)),
+            vs.unwrap_or("-".into())
+        );
+    }
+    for s in &scores {
+        if s.fails.is_empty() || s.fails.len() == n {
+            continue;
+        }
+        let shown: Vec<String> = s.fails.iter().take(3).map(|(img, why)| format!("{img} ({why})")).collect();
+        let more = if s.fails.len() > 3 { format!(" ほか {} 枚", s.fails.len() - 3) } else { String::new() };
+        println!("  {} の未達: {}{more}", s.method, shown.join(" / "));
+    }
+    for s in &scores {
+        if s.fails.len() == n {
+            let why = &s.fails[0].1;
+            println!("  {} はすべて未達 (例: {} {why})", s.method, s.fails[0].0);
+        }
+    }
+    scores
+}
+
+/// manifest (method, image, svg 列の TSV) に並んだ出力を、実装によらず採点する
+fn score(manifest: &std::path::Path, goal: &eval::Goal, threads: usize, tsv: Option<&std::path::Path>) -> Vec<MethodScore> {
+    let text = std::fs::read_to_string(manifest).unwrap_or_else(|e| panic!("{}: {e}", manifest.display()));
+    let base = manifest.parent().unwrap_or(std::path::Path::new("."));
+    let resolve = |p: &str| {
+        let p = std::path::Path::new(p);
+        if p.is_absolute() { p.to_path_buf() } else { base.join(p) }
+    };
+    let mut rows: Vec<(String, String, String)> = Vec::new();
+    for (ln, line) in text.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') || (ln == 0 && line.starts_with("method\t")) {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 3 {
+            eprintln!("{}:{}: method, image, svg の 3 列が要る", manifest.display(), ln + 1);
+            std::process::exit(2);
+        }
+        rows.push((f[0].to_string(), f[1].to_string(), f[2].to_string()));
+    }
+    let mut images: Vec<String> = rows.iter().map(|r| r.1.clone()).collect();
+    images.sort();
+    images.dedup();
+    // 正解の画像と、ラベル用の代表色は画像ごとに 1 回だけ作る
+    let truth = par_map(images.len(), threads, |i| {
+        let (px, w, h) = read_image(&resolve(&images[i]));
+        let pal = eval_palette(&px);
+        (px, w, h, pal)
+    });
+    let entries = par_map(rows.len(), threads, |i| {
+        let (method, image, svg_path) = &rows[i];
+        let (px, w, h, pal) = &truth[images.binary_search(image).unwrap()];
+        let svg = std::fs::read_to_string(resolve(svg_path)).unwrap_or_default();
+        let m = try_render(&svg, *w as u32, *h as u32).map(|out| eval::compare(px, &out, *w, *h, pal, 1));
+        ScoreEntry { method: method.clone(), image: image.clone(), bytes: svg.len(), gzip: gzip_len(&svg), m }
+    });
+    let scores = report_score(&entries, goal);
+    if let Some(path) = tsv {
+        let names: Vec<&str> = eval::Metrics::default().fields().iter().map(|f| f.0).collect();
+        let mut out = format!("method\timage\tsvg\tbytes\tgzip\tpass\tviolations\t{}\n", names.join("\t"));
+        for (e, r) in entries.iter().zip(&rows) {
+            let (pass, why, vals) = match &e.m {
+                Some(m) => {
+                    (goal.passes(m), goal.violations(m).join("; "), m.fields().iter().map(|f| format!("{:.6}", f.1)).collect::<Vec<_>>())
+                }
+                None => (false, "SVG を描画できない".to_string(), vec![String::new(); names.len()]),
+            };
+            out += &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", e.method, e.image, r.2, e.bytes, e.gzip, pass as u8, why, vals.join("\t"));
+        }
+        std::fs::write(path, out).unwrap();
+        println!("-> {}", path.display());
+    }
+    scores
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,5 +1644,75 @@ mod tests {
         assert!(parse(&["train", "d.tsv", "-o", "m", "--hidden", "32,0"]).is_err());
         assert!(parse(&["train", "d.tsv", "-o", "m", "--lr", "NaN"]).is_err());
         assert!(parse(&["train", "d.tsv", "-o", "m"]).is_ok());
+        assert!(parse(&["eval", "a.png", "a.svg", "--scale", "0"]).is_err());
+        assert!(parse(&["eval", "a.png", "a.svg", "--reference", "r.svg", "--heatmap", "h.png"]).is_ok());
+        assert!(parse(&["eval-set", "--lambda", "0.01,0.05", "--extra", "a.png=a.svg,b.png"]).is_ok());
+        assert!(parse(&["eval-set", "--threads", "0"]).is_err());
+        assert!(parse(&["eval-set", "--out-dir", "d", "--max-dist", "0.2"]).is_ok());
+        assert!(parse(&["vectorize", "a.png", "--refine", "100", "--goal", "--min-repro", "0.99"]).is_ok());
+        assert!(parse(&["score", "m.tsv", "--max-edge", "3", "--tsv", "o.tsv"]).is_ok());
+        assert!(parse(&["score", "m.tsv", "--threads", "0"]).is_err());
+        assert!(parse(&["score", "m.tsv", "--max-dist", "NaN"]).is_err());
+        assert!(parse(&["score", "m.tsv", "--max-edge", "inf", "--min-repro=-inf"]).is_ok());
+    }
+
+    /// CLI の目標の既定値は eval::Goal の既定値と同じ
+    #[test]
+    fn goal_args_default_to_eval_goal() {
+        let Cli { cmd: Cmd::Score { goal, .. } } = Cli::try_parse_from(["vecfit", "score", "m.tsv"]).unwrap() else { panic!() };
+        assert_eq!(goal.goal(), eval::Goal::default());
+    }
+
+    /// 画像ごとに目標を満たす最小の出力を選び、出力の無い画像は未達にする
+    #[test]
+    fn score_picks_smallest_passing_output() {
+        let good = eval::Metrics { repro: 1.0, label_agree: 1.0, ..Default::default() };
+        let bad = eval::Metrics { repro: 0.9, ..good.clone() };
+        let e = |method: &str, image: &str, bytes: usize, m: Option<&eval::Metrics>| ScoreEntry {
+            method: method.into(),
+            image: image.into(),
+            bytes,
+            gzip: bytes / 2,
+            m: m.cloned(),
+        };
+        let entries = [
+            e("a", "x", 300, Some(&good)),
+            e("a", "x", 100, Some(&bad)),
+            e("a", "x", 200, Some(&good)),
+            e("a", "y", 50, Some(&bad)),
+            e("b", "x", 90, None),
+        ];
+        let (images, scores) = score_methods(&entries, &eval::Goal::default());
+        assert_eq!(images, ["x", "y"]);
+        assert_eq!(scores[0].method, "a");
+        assert_eq!(scores[0].best, [Some((200, 100)), None]);
+        assert_eq!(scores[0].fails.len(), 1);
+        assert!(scores[0].fails[0].1.starts_with("再現度"), "{:?}", scores[0].fails);
+        assert_eq!(scores[1].best, [None, None]);
+        assert_eq!(scores[1].fails, [("x".to_string(), "SVG を描画できない".to_string()), ("y".to_string(), "出力なし".to_string())]);
+    }
+
+    /// manifest の相対パスは manifest の場所から読み、元の SVG は目標を満たし、白紙の SVG は満たさない
+    #[test]
+    fn score_reads_manifest() {
+        let dir = std::env::temp_dir().join(format!("vecfit-score-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("svg")).unwrap();
+        let (seed, size) = (5, 64);
+        image::RgbImage::from_raw(size as u32, size as u32, synth_image(seed, size).concat()).unwrap().save(dir.join("img.png")).unwrap();
+        std::fs::write(dir.join("svg/ref.svg"), synth::scene(seed, size)).unwrap();
+        std::fs::write(dir.join("svg/blank.svg"), format!("<svg xmlns='http://www.w3.org/2000/svg' width='{size}' height='{size}'/>"))
+            .unwrap();
+        std::fs::write(dir.join("svg/broken.svg"), "not svg").unwrap();
+        let manifest = "method\timage\tsvg\nref\timg.png\tsvg/ref.svg\nblank\timg.png\tsvg/blank.svg\nblank\timg.png\tsvg/broken.svg\n";
+        std::fs::write(dir.join("m.tsv"), manifest).unwrap();
+        let tsv = dir.join("out.tsv");
+        let scores = score(&dir.join("m.tsv"), &eval::Goal::default(), 2, Some(&tsv));
+        assert_eq!(scores.len(), 2);
+        assert!(scores[0].best[0].is_some(), "{:?}", scores[0].fails);
+        assert!(scores[1].best[0].is_none());
+        let out = std::fs::read_to_string(&tsv).unwrap();
+        assert_eq!(out.lines().count(), 4);
+        assert!(out.lines().nth(1).unwrap().starts_with("ref\timg.png\tsvg/ref.svg\t"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
