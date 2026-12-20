@@ -979,11 +979,12 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                 }
                 let better = match &o.goal {
                     // 目標モード: 目標を満たしていれば、満たしたままバイト数が減るなら採用。
-                    // 満たしていなければ、はみ出しが減るなら採用 (先に目標を満たしにいく)
+                    // 満たしていなければ、はみ出しが減るなら採用 (先に目標を満たしにいく)。
+                    // はみ出しが同じならバイト数が減るものを採る ((はみ出し, bytes) の辞書式順)
                     Some(g) => {
                         (excess_cur > 0.0 || bytes_new < bytes_cur) && {
                             excess_new = g.excess(ctx, &trial);
-                            excess_new < excess_cur || (excess_new == 0.0 && excess_cur == 0.0 && bytes_new < bytes_cur)
+                            excess_new < excess_cur || (excess_new == excess_cur && bytes_new < bytes_cur)
                         }
                     }
                     None => j_new < j_cur,

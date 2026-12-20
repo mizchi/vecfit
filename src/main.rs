@@ -352,16 +352,16 @@ fn to_target(orig: &[[u8; 3]]) -> Vec<[f32; 3]> {
 #[derive(clap::Args, Clone, Copy, Debug)]
 struct GoalArgs {
     /// 目標: 再現度 (ΔE00 ≤ 2 の画素の割合) の下限
-    #[arg(long, default_value_t = 0.98)]
+    #[arg(long, default_value_t = 0.98, value_parser = not_nan)]
     min_repro: f64,
     /// 目標: はっきり違う画素 (ΔE00 > 10) の割合の上限
-    #[arg(long, default_value_t = 0.005)]
+    #[arg(long, default_value_t = 0.005, value_parser = not_nan)]
     max_bad: f64,
     /// 目標: 輪郭のずれの平均の上限 [px]
-    #[arg(long, default_value_t = 0.10)]
+    #[arg(long, default_value_t = 0.10, value_parser = not_nan)]
     max_dist: f64,
     /// 目標: 輪郭のずれの最大の上限 [px]
-    #[arg(long, default_value_t = 2.0)]
+    #[arg(long, default_value_t = 2.0, value_parser = not_nan)]
     max_edge: f64,
 }
 
@@ -415,6 +415,14 @@ fn positive(s: &str) -> Result<usize, String> {
     match s.parse::<usize>() {
         Ok(n) if n > 0 => Ok(n),
         _ => Err(format!("1 以上の整数が必要: {s}")),
+    }
+}
+
+/// 目標の上限・下限: NaN は条件を黙って無効にするので受け付けない (±∞ は条件を外す意味で受け付ける)
+fn not_nan(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if !v.is_nan() => Ok(v),
+        _ => Err(format!("数値が必要: {s}")),
     }
 }
 
@@ -1239,6 +1247,10 @@ fn eval_set(o: &EvalSetOpts) {
         let (px, w, h) = read_image(std::path::Path::new(img));
         items.push((img.to_string(), px, w, h, reference));
     }
+    if items.is_empty() {
+        eprintln!("評価する画像が無い。--n を 1 以上にするか、--extra で画像を渡して");
+        std::process::exit(2);
+    }
     println!(
         "評価: 合成画像 seeds {}..{} (size {}, refine {}) と実画像 {} 枚。λ = {:?}、拡大 {}×",
         o.seed,
@@ -1377,9 +1389,13 @@ fn write_eval_dir(dir: &std::path::Path, items: &[EvalItem], res: &[Vec<StageEva
         std::fs::write(p, bytes).unwrap();
     };
     let mut manifest = String::from("method\timage\tsvg\n");
+    let mut used = std::collections::HashSet::new();
     for (i, (name, px, w, h, reference)) in items.iter().enumerate() {
         let base = slug(std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name));
         let base = if base.is_empty() { format!("img{i}") } else { base };
+        // 別のディレクトリの同じ名前の画像が上書きし合わないよう、重なったら番号を付ける
+        let base = if used.insert(base.clone()) { base } else { format!("{base}-{i}") };
+        used.insert(base.clone());
         let img = format!("images/{base}.png");
         std::fs::create_dir_all(dir.join("images")).unwrap();
         image::RgbImage::from_raw(*w as u32, *h as u32, px.concat()).unwrap().save(dir.join(&img)).unwrap();
@@ -1627,6 +1643,8 @@ mod tests {
         assert!(parse(&["vectorize", "a.png", "--refine", "100", "--goal", "--min-repro", "0.99"]).is_ok());
         assert!(parse(&["score", "m.tsv", "--max-edge", "3", "--tsv", "o.tsv"]).is_ok());
         assert!(parse(&["score", "m.tsv", "--threads", "0"]).is_err());
+        assert!(parse(&["score", "m.tsv", "--max-dist", "NaN"]).is_err());
+        assert!(parse(&["score", "m.tsv", "--max-edge", "inf", "--min-repro=-inf"]).is_ok());
     }
 
     /// CLI の目標の既定値は eval::Goal の既定値と同じ

@@ -41,6 +41,8 @@ def main(d: str) -> None:
         rows.append(("vtracer 既定", f"images/{f}", rel))
     with open(os.path.join(d, "manifest.tsv"), encoding="utf-8") as fh:
         base = fh.read()
+    if base and not base.endswith("\n"):
+        base += "\n"
     out = os.path.join(d, "manifest_vt.tsv")
     with open(out, "w", encoding="utf-8") as fh:
         fh.write(base + "".join("\t".join(r) + "\n" for r in rows))
