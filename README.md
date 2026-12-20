@@ -11,8 +11,10 @@ cargo build --release
 ./target/release/vecfit vectorize samples/icon.png -k 8 --refine 200 --lambda 0.05 --debug
 # 学習データを作ってモデルを学習する（後述の「9. 機械学習」）
 ./target/release/vecfit gen-data /tmp/trials.tsv --n 300 --threads 4
-./target/release/vecfit train /tmp/trials.tsv -o models/reduce.model --epochs 100
-./target/release/vecfit bench models/reduce.model --lambda 0.05 --extra samples/icon.png,samples/ui.png
+./target/release/vecfit train /tmp/trials.tsv -o /tmp/reduce.model --epochs 100
+./target/release/vecfit bench /tmp/reduce.model --lambda 0.05 --extra samples/icon.png,samples/ui.png
+# 良ければ入れ替える（models/reduce.model はコードと同じコミットで管理している）
+cp /tmp/reduce.model models/reduce.model
 # 簡約の候補を学習済みモデルで絞り込む
 ./target/release/vecfit vectorize samples/icon.png --refine 200 --lambda 0.05 --model models/reduce.model
 # 出来を測る：元画像・元の SVG と比べる（後述の「10. 評価」）
@@ -137,7 +139,8 @@ dL/dθ = ∮ ( |c_in − T(x)|² − |c_out − T(x)|² ) · (∂x/∂θ · n) d
 - モデルファイル（`vecfit-mlp/4`）の見出しに、特徴量名・目的変数・学習データの seeds とハッシュ・ハイパーパラメータ・検証の値を書く。
   読み込み時に、特徴量名と目的変数が今のコードと一致しなければ拒否する。特徴量を変えたのに古いモデルを使う、という事故を防ぐため。
   そのため、モデルは実行ファイルと対で使う。`models/reduce.model` はコードと同じコミットで管理しているので、戻すときは一緒に戻る。
-  手元で学習したモデルは、形式を上げる前のものを別名で残しておく（上書きすると古い実行ファイルでは読めない）。
+  `train` は、既にあるファイルを `--force` が無ければ上書きしない。学習は別のパスに書き、`bench` で確かめてから入れ替える。
+  入れ替える前のモデルは、そのパスを使う古い実行ファイルのために残る。書き出しは別名に書いてから置き換えるので、途中で止まっても書きかけのモデルは残らない。
   `bench` は、評価に使う seeds が学習に使った seeds（`train_seeds`、学習に使った行から求める）と重なっていれば警告する。
 
 **使い方**：`--oracle` で 3 方式を選ぶ。

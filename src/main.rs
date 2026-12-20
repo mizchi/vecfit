@@ -102,8 +102,12 @@ enum Cmd {
     /// gen-data の TSV から ΔSSE と Δbytes (局所最適化の直後と丸めた後) を予測する MLP を学習する
     Train {
         data: PathBuf,
+        /// モデルの書き出し先。既にあるファイルは --force が無ければ上書きしない
         #[arg(short, long)]
         out: PathBuf,
+        /// 既にあるモデルを置き換える (古い実行ファイルが使っているモデルを壊さないよう、ふつうは別のパスに書く)
+        #[arg(long)]
+        force: bool,
         #[arg(long, default_value_t = 300, value_parser = positive)]
         epochs: usize,
         #[arg(long, default_value_t = 1e-3, value_parser = positive_f64)]
@@ -465,7 +469,14 @@ fn main() {
     match Cli::parse().cmd {
         Cmd::Synth { out, seed, size } => std::fs::write(out, synth::scene(seed, size)).unwrap(),
         Cmd::GenData { out, n, seed, size, refine, threads } => gen_data(&out, n, seed, size, refine, threads),
-        Cmd::Train { data, out, epochs, lr, hidden } => train(&data, &out, epochs, lr, &hidden),
+        Cmd::Train { data, out, epochs, lr, hidden, force } => {
+            // 学習 (数十秒) の前に確かめる
+            if let Err(e) = check_new_output(&out, force) {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+            train(&data, &out, epochs, lr, &hidden)
+        }
         Cmd::Bench { model, n, seed, size, lambda, refine, threads, extra } => {
             bench(&model, n, seed, size, lambda, refine, threads, &extra)
         }
@@ -777,6 +788,25 @@ fn parse_seed_ranges(s: &str) -> Option<Vec<(u64, u64)>> {
         .collect()
 }
 
+/// 書き出し先が既にあれば、force が無い限り断る
+fn check_new_output(out: &std::path::Path, force: bool) -> Result<(), String> {
+    if out.exists() && !force {
+        return Err(format!(
+            "{} は既にある。別のパスに書いて bench で確かめてから置き換えるか、置き換えてよければ --force を付ける",
+            out.display()
+        ));
+    }
+    Ok(())
+}
+
+/// 別名で書いてから置き換える。途中で止まっても、書きかけのファイルが元の名前で残らない
+fn write_atomic(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
 fn train(data: &std::path::Path, out: &std::path::Path, epochs: usize, lr: f64, hidden: &[usize]) {
     let text = std::fs::read_to_string(data).unwrap();
     let rows = dataset::parse(&text).unwrap_or_else(|e| {
@@ -935,7 +965,7 @@ fn train(data: &std::path::Path, out: &std::path::Path, epochs: usize, lr: f64, 
         ("val_mse".into(), format!("{base:.4}")),
         ("val_r2".into(), r2.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(",")),
     ];
-    std::fs::write(out, net.save()).unwrap();
+    write_atomic(out, net.save()).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     println!("-> {}", out.display());
 }
 
@@ -1421,9 +1451,7 @@ fn write_eval_dir(dir: &std::path::Path, items: &[EvalItem], res: &[Vec<StageEva
         }
     }
     // 書きかけの manifest を読まれないよう、別名で書いてから置き換える
-    let tmp = dir.join("manifest.tsv.tmp");
-    std::fs::write(&tmp, manifest).unwrap();
-    std::fs::rename(&tmp, &path).unwrap();
+    write_atomic(&path, manifest).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     println!("-> {} (vecfit score {} で採点し直せる)", dir.display(), path.display());
 }
 
@@ -1644,6 +1672,7 @@ mod tests {
         assert!(parse(&["train", "d.tsv", "-o", "m", "--hidden", "32,0"]).is_err());
         assert!(parse(&["train", "d.tsv", "-o", "m", "--lr", "NaN"]).is_err());
         assert!(parse(&["train", "d.tsv", "-o", "m"]).is_ok());
+        assert!(parse(&["train", "d.tsv", "-o", "m", "--force"]).is_ok());
         assert!(parse(&["eval", "a.png", "a.svg", "--scale", "0"]).is_err());
         assert!(parse(&["eval", "a.png", "a.svg", "--reference", "r.svg", "--heatmap", "h.png"]).is_ok());
         assert!(parse(&["eval-set", "--lambda", "0.01,0.05", "--extra", "a.png=a.svg,b.png"]).is_ok());
@@ -1654,6 +1683,22 @@ mod tests {
         assert!(parse(&["score", "m.tsv", "--threads", "0"]).is_err());
         assert!(parse(&["score", "m.tsv", "--max-dist", "NaN"]).is_err());
         assert!(parse(&["score", "m.tsv", "--max-edge", "inf", "--min-repro=-inf"]).is_ok());
+    }
+
+    /// 既にあるモデルは --force が無ければ上書きしない。書き出しは置き換えで、一時ファイルを残さない
+    #[test]
+    fn model_output_is_not_overwritten_by_default() {
+        let dir = std::env::temp_dir().join(format!("vecfit-out-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("m.model");
+        assert!(check_new_output(&p, false).is_ok());
+        write_atomic(&p, "a").unwrap();
+        assert!(check_new_output(&p, false).is_err());
+        assert!(check_new_output(&p, true).is_ok());
+        write_atomic(&p, "b").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "b");
+        assert!(!dir.join("m.model.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// CLI の目標の既定値は eval::Goal の既定値と同じ
