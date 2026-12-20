@@ -31,6 +31,9 @@ cp /tmp/reduce.model models/reduce.model
 ./target/release/vecfit vectorize samples/icon.png --refine 200 --goal --goal-model models/goal.model
 # 線画を、中心線と太さ（SVG の stroke）で表す（後述の「13. 線画」）
 ./target/release/vecfit vectorize line-art.png --strokes --refine 100 --debug
+# 外部の線画（Lucide のアイコン・KanjiVG の漢字）を data/ に取ってきて評価する（後述の「評価用のデータ」）
+scripts/fetch-data.sh
+./target/release/vecfit eval-set --n 0 --extra-dir data/lucide,data/kanjivg --strokes --goal-model models/goal.model --out-dir /tmp/evaldata
 # どの実装の出力でも、目標を満たす最小の出力で採点する（manifest は docs/eval.md）
 ./target/release/vecfit score /tmp/evalset/manifest.tsv
 # SVG → PNG（テスト画像の生成と、結果の目視確認用）
@@ -519,6 +522,35 @@ vtracer 探索は 23/26 で 1.29×、vtracer 既定は 22/26 で 3.71×、reduce
 **一致度と尖った先の判定に替えたあと**：lineart は残りの湯気 1 本も線になり、refine 線 1351 B → 1209 B（再現度 97.12% のまま）、reduce 目標 線 1719 B → **1681 B**（97.71%）。
 合成画像 24 枚の reduce 目標 線は 607 B のまま、達成が 23/24 → **24/24**（refine 線も 21/24 → 22/24）。イラスト 6 枚（cat_line など）は 1 バイトも変わらない。
 
+## 評価用のデータ（`data/`）
+
+`scripts/fetch-data.sh` で、元の SVG がある線画を `data/` に取ってきて PNG に描く。`data/` は `.gitignore` に入れていて、リポジトリには含めない。
+取ってくる版は固定している。2 回目以降は、取得済みのファイルを取り直さない。
+
+| ディレクトリ | 中身 | 版 | 描画 | ライセンス |
+|---|---|---|---|---|
+| `data/lucide` | [Lucide](https://lucide.dev) のアイコン 32 個（house・bell・camera など）。元の SVG はそのまま | 1.94.0（GitHub のタグ） | 96px（線は 8px） | ISC（`data/lucide/LICENSE`） |
+| `data/kanjivg` | [KanjiVG](https://kanjivg.tagaini.net) の漢字 32 字（水・火・森・糸・竹など）。注釈と筆順の番号を除いたもの（元は `orig/`） | r20260714（GitHub のタグ） | 160px（線は 4.4px） | CC BY-SA 3.0（`data/kanjivg/COPYING`） |
+
+- 描く大きさは `LUCIDE_SIZE`・`KANJIVG_SIZE` で変えられる。`vecfit render --size N` で、長い辺を N px にして描いている。
+- `eval-set --extra-dir DIR` は、DIR の `*.png` を名前順に読み、同じ名前の `*.svg` を元の SVG として比べる。`--extra` と一緒に使える。
+- KanjiVG の出力を公開するときは、CC BY-SA 3.0 に従って出典を示し、同じライセンスにする。
+
+**結果**（`eval-set --n 0 --extra-dir data/lucide,data/kanjivg --strokes --goal-model models/goal.model`、既定の目標、4 分ほど）。
+達成は目標を満たした画像の数で、bytes はその画像での平均、対基準は元の SVG との bytes の比。
+
+| データ | 手法 | 達成 | bytes（達成） | 対基準 | 再現度の平均（全画像） |
+|---|---|---|---|---|---|
+| Lucide 32 個（元 381 B） | reduce 目標 予測 | 13/32 | 455 | 1.30× | 97.53% |
+| | reduce 目標 予測 線 | 6/32 | 487 | 1.39× | 97.19% |
+| KanjiVG 32 字（元 771 B） | reduce 目標 予測 | 25/32 | 833 | 1.13× | 98.48% |
+| | reduce 目標 予測 線 | **26/32** | **720** | **0.99×** | 98.46% |
+
+- KanjiVG は線にすると元の SVG とほぼ同じ大きさで目標を満たす。画が独立した線で、交わりは多いが太さが一定なので、中心線と太さで素直に表せる。
+  未達の 6 字（先・月・林・森・気・音）は再現度 98% にわずかに届かないもの。
+- Lucide は、塗りでも線でも半分以上が再現度 98% に届かない（多くは 97% 台）。96px で線が 8px と太く、短い線と小さな丸が多いので、丸い端と角の丸みの誤差の割合が大きい。
+  線にすると平均の bytes は小さくなるが（624 → 591 B）、目標に届く画像は減る。
+
 ## デモ（GitHub Pages）
 
 <https://mizchi.github.io/vecfit/> に、main の最新のコードで `eval-set --out-dir` を実行した結果を置いている（`.github/workflows/pages.yml`）。
@@ -579,6 +611,7 @@ vtracer 探索は 23/26 で 1.29×、vtracer 既定は 22/26 で 3.71×、reduce
   - 線の左右の輪郭は太さを挟んで連動するので、元の線画の太さが場所によって揺れていると合わせきれない（cat_line 256px で目標に届かない一因と考えている）。
   - ラベルの掃除（面積/周長 < 0.6 の細い成分の吸収）が、1〜2px 幅の線を隣の色に吸収することがある。
   - 3px ほどの細い線は、丸い端と尖った先が画素の上で区別できない（どちらも骨格の端の外までの距離が 1 になる）。尖った先とみなして塗りのまま残すことがある。
+  - Lucide のアイコン（96px、線 8px）は、線にしても再現度 98% に届かないものが多い（「評価用のデータ」）。丸い端・小さな丸の当てはめを詰める余地がある。
   - 合成画像の 4〜5px の線（黄色の輪、紫・緑の曲線）は、線にすると目標モードで塗りより 5〜10% 大きくなる。細い線では、塗りの多角形を簡約したほうが小さく済むことがある。
 - **グラデーション・写真**は未対応。量子化で縞になる。`linearGradient` の当てはめ（Photo2ClipArt 系）が次の題材。
 - 色空間は RGB の k-means。知覚的には Lab のほうがよい。

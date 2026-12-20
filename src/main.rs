@@ -226,6 +226,10 @@ enum Cmd {
         /// 合成画像に加えて評価する画像 (カンマ区切り)。`画像=元のSVG` と書くと元の SVG とも比べる
         #[arg(long, value_delimiter = ',')]
         extra: Vec<String>,
+        /// 合成画像に加えて評価する画像のディレクトリ (カンマ区切り)。中の *.png を名前順に読み、
+        /// 同じ名前の *.svg があれば元の SVG として比べる (scripts/fetch-data.sh で作る data/lucide など)
+        #[arg(long, value_delimiter = ',')]
+        extra_dir: Vec<PathBuf>,
         /// 画像・段階ごとの結果を TSV に書く
         #[arg(long)]
         tsv: Option<PathBuf>,
@@ -261,7 +265,13 @@ enum Cmd {
         size: usize,
     },
     /// SVG を PNG に描画する (テスト画像の生成用)
-    Render { svg: PathBuf, png: PathBuf },
+    Render {
+        svg: PathBuf,
+        png: PathBuf,
+        /// 長い辺をこの画素数にして描く (縦横比は保つ)。省くと SVG の width・height のまま
+        #[arg(long, value_parser = positive)]
+        size: Option<usize>,
+    },
 }
 
 struct Layer {
@@ -570,6 +580,27 @@ fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> 
     out.into_iter().map(|x| x.1).collect()
 }
 
+/// ディレクトリの *.png を名前順に、同じ名前の *.svg があれば `画像=元のSVG` の形で並べる (eval-set --extra-dir)
+fn dir_items(dir: &std::path::Path) -> Vec<String> {
+    let rd = std::fs::read_dir(dir).unwrap_or_else(|e| {
+        eprintln!("{}: {e} (data/ 以下は scripts/fetch-data.sh で取ってくる)", dir.display());
+        std::process::exit(2);
+    });
+    let mut pngs: Vec<PathBuf> =
+        rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+    pngs.sort();
+    if pngs.is_empty() {
+        eprintln!("{}: *.png が無い", dir.display());
+        std::process::exit(2);
+    }
+    pngs.into_iter()
+        .map(|p| {
+            let svg = p.with_extension("svg");
+            if svg.exists() { format!("{}={}", p.display(), svg.display()) } else { p.display().to_string() }
+        })
+        .collect()
+}
+
 fn read_image(path: &std::path::Path) -> (Vec<[u8; 3]>, usize, usize) {
     let img = image::open(path).expect("open image").to_rgba8();
     let (w, h) = (img.width() as usize, img.height() as usize);
@@ -617,7 +648,10 @@ fn main() {
         Cmd::Eval { image, svg, reference, scale, heatmap, goal } => {
             eval_one(&image, &svg, reference.as_deref(), scale, heatmap.as_deref(), &goal.goal())
         }
-        Cmd::EvalSet { n, seed, size, refine, lambda, scale, threads, extra, tsv, out_dir, goal_model, strokes, goal } => {
+        Cmd::EvalSet { n, seed, size, refine, lambda, scale, threads, mut extra, extra_dir, tsv, out_dir, goal_model, strokes, goal } => {
+            for d in &extra_dir {
+                extra.extend(dir_items(d));
+            }
             eval_set(&EvalSetOpts {
                 n,
                 seed,
@@ -637,10 +671,12 @@ fn main() {
         Cmd::Score { manifest, goal, threads, tsv } => {
             score(&manifest, &goal.goal(), threads, tsv.as_deref());
         }
-        Cmd::Render { svg, png } => {
-            let s = std::fs::read_to_string(&svg).unwrap();
+        Cmd::Render { svg, png, size } => {
+            let s = std::fs::read_to_string(&svg).unwrap_or_else(|e| panic!("{}: {e}", svg.display()));
             let tree = resvg::usvg::Tree::from_str(&s, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).unwrap();
-            let (w, h) = (tree.size().width().ceil() as u32, tree.size().height().ceil() as u32);
+            let (sw, sh) = (tree.size().width(), tree.size().height());
+            let k = size.map_or(1.0, |n| n as f32 / sw.max(sh));
+            let (w, h) = (((sw * k).round() as u32).max(1), ((sh * k).round() as u32).max(1));
             let px = render(&s, w, h);
             let img = image::RgbImage::from_raw(w, h, px.concat()).unwrap();
             img.save(&png).unwrap();
@@ -1962,6 +1998,22 @@ mod tests {
         assert!(parse(&["vectorize", "a.png", "--goal-margin", "NaN"]).is_err());
         assert!(parse(&["vectorize", "a.png", "--strokes", "--refine", "100", "--goal"]).is_ok());
         assert!(parse(&["eval-set", "--strokes", "--out-dir", "d"]).is_ok());
+        assert!(parse(&["eval-set", "--extra-dir", "data/lucide,data/kanjivg", "--extra", "a.png"]).is_ok());
+        assert!(parse(&["render", "a.svg", "a.png", "--size", "96"]).is_ok());
+        assert!(parse(&["render", "a.svg", "a.png", "--size", "0"]).is_err());
+    }
+
+    #[test]
+    fn dir_items_pairs_png_with_same_stem_svg_in_name_order() {
+        let d = std::env::temp_dir().join(format!("vecfit-dir-items-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["b.png", "b.svg", "a.png", "c.svg", "note.txt"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        let got = dir_items(&d);
+        let p = |f: &str| d.join(f).display().to_string();
+        assert_eq!(got, vec![p("a.png"), format!("{}={}", p("b.png"), p("b.svg"))]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// 同じ太さ (書き出しの桁で) の線は 1 つの <path> にまとまり、太さが 2 種類以上なら共通の属性を <g> にくくる
