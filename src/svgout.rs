@@ -233,6 +233,20 @@ impl PathWriter {
     }
 }
 
+impl PathWriter {
+    /// 開いたパス (線画の中心線)。z で閉じず、最後の直線も書く
+    pub fn open(&mut self, start: P, segs: &[Seg]) {
+        self.move_to(start);
+        for s in segs {
+            match s {
+                Seg::Line(e) => self.line_to(*e),
+                Seg::Cubic(c1, c2, e) => self.cubic_to(*c1, *c2, *e),
+                Seg::Quad(c, e) => self.quad_to(*c, *e),
+            }
+        }
+    }
+}
+
 pub fn hex(c: [u8; 3]) -> String {
     if c.iter().all(|v| v >> 4 == v & 15) {
         format!("#{:x}{:x}{:x}", c[0] & 15, c[1] & 15, c[2] & 15)

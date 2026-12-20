@@ -300,7 +300,7 @@ fn edt_1d(f: &[f64]) -> Vec<f64> {
 }
 
 /// 境界画素からのユークリッド距離 (画素単位)。境界が無ければ None
-fn distance_to(e: &[bool], w: usize, h: usize) -> Option<Vec<f64>> {
+pub fn distance_to(e: &[bool], w: usize, h: usize) -> Option<Vec<f64>> {
     if !e.iter().any(|&v| v) {
         return None;
     }
