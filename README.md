@@ -3,6 +3,8 @@
 純 Rust で書いた試作です（依存は `image`, `resvg`, `clap`, `flate2` だけ）。
 OpenCV 相当の処理（k-means、輪郭追跡、Douglas–Peucker、直線・楕円・ベジェの当てはめ）は、勉強のためにすべて自前で実装しています。
 
+**手法の全体像**：[docs/pipeline.md](docs/pipeline.md) に、今の main で動いている手法を段階ごとに整理している（このファイルは試したことの経緯と数字の記録）。
+
 **デモ**：<https://mizchi.github.io/vecfit/> — 合成画像 24 枚とサンプル 3 枚を各段階（fit / refine / reduce、線画を stroke で表した「線」の段階も）で変換した SVG を、入力画像・誤差の分布と並べて目視で確かめられる（後述の「デモ」）。
 
 ```bash
