@@ -118,7 +118,7 @@ pub fn fit_loop(pts: &[P], area: f64, prm: &Params, st: &mut Stats) -> Shape {
 
     // 区切り点 = コーナー ∪ 直線区間の両端 (角丸矩形の辺と角の境目など)
     let min_run = (6.0 * prm.tol).max(12.0) as usize;
-    let mut runs = straight_runs(pts, min_run, prm.tol.min(0.6), &corners);
+    let mut runs = straight_runs(pts, min_run, prm.tol.min(0.6), &corners, true);
     // コーナー間がまるごと直線で当てはまるなら、その中の直線区間で分割しない
     // (傾きの小さい直線はピクセル化で長い水平部分ができ、そこが直線区間として拾われる)
     if !corners.is_empty() {
@@ -234,6 +234,11 @@ pub fn fit_loop(pts: &[P], area: f64, prm: &Params, st: &mut Stats) -> Shape {
 
 /// 開いた曲線 (線画の中心線) の当てはめ。戻り値は (始点, セグメント列)。
 /// 鋭く曲がる点で区切り、区間ごとに直線か 3 次ベジェ (Schneider) を当てる
+/// 丸い角とみなす、角の前後の直線区間の間の点の数 (下限, 上限)
+const ROUND_GAP: (usize, usize) = (3, 16);
+/// 丸い角とみなす、角の点と前後の直線の交点との距離の下限 [px] (90° で半径 r の円弧なら 0.41 r)
+const ROUND_OFF: f64 = 0.75;
+
 pub fn fit_open(pts: &[P], prm: &Params, st: &mut Stats) -> (P, Vec<Seg>) {
     let n = pts.len();
     if n < 3 {
@@ -264,6 +269,57 @@ pub fn fit_open(pts: &[P], prm: &Params, st: &mut Stats) -> (P, Vec<Seg>) {
         }
     }
     cuts.push(n - 1);
+    // 直線区間の両端でも区切る (角の丸い長方形の辺と角の境目。角の丸みは折れ角が分散して、角・直線・角を 1 本の 3 次ベジェで
+    // 表すか、丸みの中ほどを尖った角とみなしてしまう)。閉じた輪郭 (fit_loop) と同じ考え方。
+    let min_run = (6.0 * prm.tol).max(12.0) as usize;
+    // 角への吸着は、丸い角かどうかを見てから (吸着すると、丸みの両側の直線区間が角まで届いて見える)
+    let runs = straight_runs(pts, min_run, prm.tol.min(0.6), &[], false);
+    // 丸い角: 角の前後に直線区間があり、その間が ROUND_GAP 点ほど空いていて、間の点が 2 本の直線の交点から ROUND_OFF 以上離れているもの。
+    // 尖った角 (細線化で削られた角を戻したもの) は交点を通るので、角のまま残る
+    let rounded = |c: usize| {
+        let before = runs.iter().filter(|r| r.1 <= c).max_by_key(|r| r.1);
+        let after = runs.iter().filter(|r| r.0 >= c).min_by_key(|r| r.0);
+        let (Some(&(a0, b)), Some(&(a, b1))) = (before, after) else { return false };
+        if !(ROUND_GAP.0..=ROUND_GAP.1).contains(&(a - b)) || !(b < c && c < a) {
+            return false;
+        }
+        let ((c1, d1), (c2, d2)) = (tls(&pts[a0..=b]), tls(&pts[a..=b1]));
+        let den = d1.cross(d2);
+        if den.abs() < 0.2 {
+            return false; // ほぼ平行 (折り返し)
+        }
+        let x = c1 + d1 * ((c2 - c1).cross(d2) / den);
+        pts[b..=a].iter().map(|&q| (q - x).len()).fold(f64::INFINITY, f64::min) > ROUND_OFF
+    };
+    let corners: Vec<usize> = cuts.iter().copied().filter(|&c| c == 0 || c == n - 1 || !rounded(c)).collect();
+    // 角の間がまるごと直線で当たるなら、その中は分けない (傾きの小さい直線の画素の段差を拾わない)
+    let span_is_line = |a: usize, b: usize| {
+        let c0 = corners.iter().copied().filter(|&c| c <= a).max().unwrap_or(0);
+        let c1 = corners.iter().copied().filter(|&c| c >= b).min().unwrap_or(n - 1);
+        fit_line(&pts[c0..=c1], prm.tol).is_some()
+    };
+    let snap = |i: usize| corners.iter().copied().find(|&c| c.abs_diff(i) <= 2).unwrap_or(i);
+    let runs: Vec<(usize, usize)> =
+        runs.into_iter().map(|(a, b)| (snap(a), snap(b))).filter(|&(a, b)| a < b && !span_is_line(a, b)).collect();
+    if !runs.is_empty() {
+        cuts = corners;
+        cuts.extend(runs.iter().flat_map(|&(a, b)| [a, b]));
+        cuts.sort();
+        cuts.dedup();
+        // 近すぎる区切り (2 点未満) は、前のものに寄せる (両端は残す)
+        let mut kept = vec![0];
+        for &c in &cuts[1..] {
+            if c == n - 1 {
+                if n - 1 - kept[kept.len() - 1] < 2 && kept.len() > 1 {
+                    kept.pop();
+                }
+                kept.push(c);
+            } else if c - kept[kept.len() - 1] >= 2 {
+                kept.push(c);
+            }
+        }
+        cuts = kept;
+    }
     let mut segs = Vec::new();
     for w in cuts.windows(2) {
         let pc = &pts[w[0]..=w[1]];
@@ -539,11 +595,12 @@ pub(crate) fn fit_line(pc: &[P], tol: f64) -> Option<(P, P)> {
 /// 「直線区間」の判定。誤差内に収まるだけだと緩い円弧の弦も通ってしまうので、
 /// 残差がほぼ 0 か、残差の符号が何度も入れ替わる (=階段状のノイズ) ことを要求する。
 /// 円弧の弦では残差が「中央 +、両端 -」と偏り、符号変化が 2 回程度しかない。
-fn is_straight_run(run: &[P], tol: f64) -> bool {
+/// flat は「残差がほぼ 0」とみなす上限
+fn is_straight_run(run: &[P], tol: f64, flat: f64) -> bool {
     let Some((c, d)) = fit_line(run, tol) else { return false };
     let r: Vec<f64> = run.iter().map(|&q| (q - c).cross(d)).collect();
     let maxr = r.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    if maxr < 0.35 {
+    if maxr < flat {
         return true;
     }
     let mut changes = 0;
@@ -562,20 +619,22 @@ fn is_straight_run(run: &[P], tol: f64) -> bool {
 
 /// potrace の「最長直線部分列」に近い考え方:
 /// 各始点から直線のまま伸ばせる最大長を求め、長い順に重ならないものを採用する。
-/// 戻り値は (始点, 終点) のインデックス対。
-fn straight_runs(pts: &[P], min_run: usize, delta: f64, corners: &[usize]) -> Vec<(usize, usize)> {
+/// 戻り値は (始点, 終点) のインデックス対。closed でなければ (開いた曲線)、端をまたぐ区間は作らない。
+fn straight_runs(pts: &[P], min_run: usize, delta: f64, corners: &[usize], closed: bool) -> Vec<(usize, usize)> {
     let n = pts.len();
-    if n < 2 * min_run {
+    if n < if closed { 2 * min_run } else { min_run + 1 } {
         return vec![];
     }
     let ok = |a: usize, len: usize| {
         let run: Vec<P> = (0..=len).map(|t| pts[(a + t) % n]).collect();
-        is_straight_run(&run, delta)
+        // 開いた曲線 (線の中心線) は均した骨格なので、本当の直線の残差はごく小さい。
+        // 0.35px まで許すと、半径 50px ほどの緩い弧の一部も直線区間になってしまう
+        is_straight_run(&run, delta, if closed { 0.35 } else { 0.15 })
     };
-    let maxlen = n - 2;
     let mut cand = Vec::new();
     for a in 0..n {
-        if !ok(a, min_run) {
+        let maxlen = if closed { n - 2 } else { n - 1 - a };
+        if maxlen < min_run || !ok(a, min_run) {
             continue;
         }
         // 倍々で伸ばしてから二分探索
@@ -762,4 +821,42 @@ pub fn fit_one_cubic(d: &[P], p0: P, p3: P, t1: P, t2: P) -> ([P; 4], f64) {
     }
     let err = (0..d.len()).map(|i| (bez(&c, u[i]) - d[i]).len()).fold(0.0, f64::max);
     (c, err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 角の丸い折れ線 (直線・半径 4 の 4 分円・直線) を開いた曲線として当てはめると、直線の区間と、角の丸みの区間に分かれる。
+    /// 区間の境目は、直線と円弧の境目 (20,0) と (24,4) の近く
+    #[test]
+    fn fit_open_splits_rounded_corner_from_straight_runs() {
+        let mut pts: Vec<P> = (0..20).map(|x| p(x as f64, 0.0)).collect();
+        pts.extend((0..6).map(|k| {
+            let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_2 * k as f64 / 6.0;
+            p(20.0 + 4.0 * a.cos(), 4.0 + 4.0 * a.sin())
+        }));
+        pts.extend((4..=24).map(|y| p(24.0, y as f64)));
+        let prm = Params { tol: 1.0, corner_deg: 50.0 };
+        let (start, segs) = fit_open(&pts, &prm, &mut Stats::default());
+        let mut ends = vec![start];
+        ends.extend(segs.iter().map(|s| match s {
+            Seg::Line(e) | Seg::Quad(_, e) | Seg::Cubic(_, _, e) => *e,
+        }));
+        for q in [p(20.0, 0.0), p(24.0, 4.0)] {
+            let d = ends.iter().map(|&e| (e - q).len()).fold(f64::INFINITY, f64::min);
+            assert!(d < 2.0, "{q:?} から {d:.2} ({segs:?})");
+        }
+        assert!(matches!(segs.first(), Some(Seg::Line(_))) && matches!(segs.last(), Some(Seg::Line(_))), "{segs:?}");
+    }
+
+    /// 尖った角 (丸みなし) の折れ線は、角で分かれた直線 2 本のまま
+    #[test]
+    fn fit_open_keeps_sharp_corner() {
+        let mut pts: Vec<P> = (0..=24).map(|x| p(x as f64, 0.0)).collect();
+        pts.extend((1..=24).map(|y| p(24.0, y as f64)));
+        let prm = Params { tol: 1.0, corner_deg: 50.0 };
+        let (_, segs) = fit_open(&pts, &prm, &mut Stats::default());
+        assert!(matches!(segs.as_slice(), [Seg::Line(a), Seg::Line(_)] if (*a - p(24.0, 0.0)).len() < 1e-9), "{segs:?}");
+    }
 }
