@@ -33,9 +33,9 @@ cp /tmp/reduce.model models/reduce.model
 ./target/release/vecfit vectorize samples/icon.png --refine 200 --goal --goal-model models/goal.model
 # 線画を、中心線と太さ（SVG の stroke）で表す（後述の「13. 線画」）
 ./target/release/vecfit vectorize line-art.png --strokes --refine 100 --debug
-# 外部の線画（Lucide のアイコン・KanjiVG の漢字）を data/ に取ってきて評価する（後述の「評価用のデータ」）
+# 外部の線画（Lucide のアイコン・KanjiVG の漢字・Quick, Draw! の落書き）を data/ に取ってきて評価する（後述の「評価用のデータ」）
 scripts/fetch-data.sh
-./target/release/vecfit eval-set --n 0 --extra-dir data/lucide,data/kanjivg --strokes --goal-model models/goal.model --out-dir /tmp/evaldata
+./target/release/vecfit eval-set --n 0 --extra-dir data/lucide,data/kanjivg,data/quickdraw --strokes --goal-model models/goal.model --out-dir /tmp/evaldata
 # どの実装の出力でも、目標を満たす最小の出力で採点する（manifest は docs/eval.md）
 ./target/release/vecfit score /tmp/evalset/manifest.tsv
 # SVG → PNG（テスト画像の生成と、結果の目視確認用）
@@ -533,10 +533,15 @@ vtracer 探索は 23/26 で 1.29×、vtracer 既定は 22/26 で 3.71×、reduce
 |---|---|---|---|---|
 | `data/lucide` | [Lucide](https://lucide.dev) のアイコン 32 個（house・bell・camera など）。元の SVG はそのまま | 1.94.0（GitHub のタグ） | 96px（線は 8px） | ISC（`data/lucide/LICENSE`） |
 | `data/kanjivg` | [KanjiVG](https://kanjivg.tagaini.net) の漢字 32 字（水・火・森・糸・竹など）。注釈と筆順の番号を除いたもの（元は `orig/`） | r20260714（GitHub のタグ） | 160px（線は 4.4px） | CC BY-SA 3.0（`data/kanjivg/COPYING`） |
+| `data/quickdraw` | [Quick, Draw!](https://github.com/googlecreativelab/quickdraw-dataset) の手描きの落書き 32 枚（猫・家・自転車・木・顔・魚・花・時計を 4 枚ずつ）。筆跡の点列を、太さ一定の線の SVG にしたもの | 2017 年公開の `full/simplified/<分類>.ndjson` の先頭 128 KiB（`raw/`）。使った絵の `key_id` は `SOURCE` | 192px（線は 4.2px） | CC BY 4.0（`data/quickdraw/LICENSE`） |
 
-- 描く大きさは `LUCIDE_SIZE`・`KANJIVG_SIZE` で変えられる。`vecfit render --size N` で、長い辺を N px にして描いている。
+- 描く大きさは `LUCIDE_SIZE`・`KANJIVG_SIZE`・`QUICKDRAW_SIZE` で変えられる。`vecfit render --size N` で、長い辺を N px にして描いている。
+- Quick, Draw! は、分類ごとの ndjson（数十 MB）の先頭だけを取り、AI に認識された絵を先頭から `QUICKDRAW_PER`（既定 4）枚ずつ使う。ファイルは 2017 年の公開から変わっていないので、毎回同じ絵になる。
+  元の点列（0〜255 の正方形）の各筆跡を 1 つの subpath にし、太さ 6 の丸い端・丸い継ぎ目の線で描く。元の SVG の bytes はこの SVG で測る。
+  Lucide・KanjiVG と違い、マウスや指で描いた線なので、ぶれ・重ね描き・閉じきらない輪郭・はみ出しがある。
 - `eval-set --extra-dir DIR` は、DIR の `*.png` を名前順に読み、同じ名前の `*.svg` を元の SVG として比べる。`--extra` と一緒に使える。
 - KanjiVG の出力を公開するときは、CC BY-SA 3.0 に従って出典を示し、同じライセンスにする。
+- Quick, Draw! の出力を公開するときは、CC BY 4.0 に従って出典（Google の Quick, Draw! データセット）を示す。
 
 **結果**（`eval-set --n 0 --extra-dir data/lucide,data/kanjivg --strokes --goal-model models/goal.model`、既定の目標、4 分ほど）。
 達成は目標を満たした画像の数で、bytes はその画像での平均、対基準は元の SVG との bytes の比。
@@ -613,6 +618,22 @@ Lucide は key・zap が新たに達成し、user が外れた（頭の円は閉
 settings（93.5% → 94.4%）・phone（96.2% → 96.9%）・map-pin（95.7% → 96.3%）は上がり、star（97.05% → 96.73%）・bell（97.56% → 96.88%）は下がった。
 効果は小さいが、継ぎ目の重なりという構造上の欠陥を除くので残す。
 
+**Quick, Draw! の結果**（`eval-set --n 0 --extra-dir data/quickdraw --strokes --goal-model models/goal.model`、既定の目標、56f103e）。
+元の SVG は、点列をそのまま並べた折れ線（平均 541 B）。
+
+| 手法 | 達成 | bytes（達成） | 対基準 | bytes の平均（全画像） | 再現度の平均（全画像） |
+|---|---|---|---|---|---|
+| reduce 目標 予測 | 19/32 | 1375 | 3.03× | 1713 | 98.14% |
+| reduce 目標 予測 線 | 20/32 | 1312 | 2.86× | 1586 | 98.07% |
+
+- 線にしても、ほとんどの絵は塗りのまま残る（32 枚中 16 枚は線の段階の出力が塗りと 1 バイトも変わらない）。
+  落書きは筆跡が交わってつながり、絵全体が 1 つの成分になる。線にしてみると一致度は 0.99〜1.00 と高いが、
+  食い違いの最大が 3〜4px あり、上限（2.5px）を超えて成分ごと塗りに戻る。
+  食い違いはどれも「元の画素を線が覆っていない」側で、線がはみ出す側ではない（魚・自転車・木・家で確かめた）。
+  筆跡の端の短いかぎ（刈った枝）などが覆えていない。成分を丸ごと塗りに戻す代わりに、覆えなかった画素だけを塗りで残せば、線にできるはず。
+- 塗りでも、元の折れ線の 3 倍ほどの大きさになる。線を両側の輪郭で表すので点が 2 倍要り、ぶれた線は細かい曲線に分かれる。
+- 未達の多くは輪郭のずれの最大（4〜12px）。塗りでも同じなので、線の判定とは別の原因（重ね描きでできた小さな白い穴が、ラベルの掃除で消えるなど。確かめてはいない）と考えている。
+
 ## デモ（GitHub Pages）
 
 <https://mizchi.github.io/vecfit/> に、main の最新のコードで `eval-set --out-dir` を実行した結果を置いている（`.github/workflows/pages.yml`）。
@@ -681,5 +702,8 @@ settings（93.5% → 94.4%）・phone（96.2% → 96.9%）・map-pin（95.7% →
     残りの誤差は角よりも、辺や弧がまるごと 0.1px ほどずれた局所解（ハートの左のふくらみが内側に寄る、星の辺が途中で少し折れる）に見える。
     閉じた線の始点と終点が重なっていた件は直した（「閉じた線の始点と終点をそろえたあと」）が、達成は 1 個増えただけ。
   - 合成画像の 4〜5px の線（黄色の輪、紫・緑の曲線）は、線にすると目標モードで塗りより 5〜10% 大きくなる。細い線では、塗りの多角形を簡約したほうが小さく済むことがある。
+- **本物のラフスケッチ**（鉛筆の濃淡・ハッチング・重ね描き）は向かない。[Rough Sketch Benchmark](https://cragl.cs.gmu.edu/sketchbench/)（Yan ら 2020）の 2 枚を 384px に縮めて試すと、
+  fit と refine だけで再現度 78〜85%、35〜44 KB。濃淡が 8 色の量子化で段になり、細い線と面が混ざるので、線にしても 7% ほどしか小さくならない。
+  目標モードの簡約は 20 分で終わらなかった。ラフは「画素を写す」より「清書する」（線をまとめる）ほうが目的に合い、評価も清書の正解との比較になる。`data/` には入れていない。
 - **グラデーション・写真**は未対応。量子化で縞になる。`linearGradient` の当てはめ（Photo2ClipArt 系）が次の題材。
 - 色空間は RGB の k-means。知覚的には Lab のほうがよい。
