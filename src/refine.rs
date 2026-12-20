@@ -50,6 +50,15 @@ pub struct Model {
     pub strokes: Vec<Vec<Stroke>>,
 }
 
+/// 局所最適化で動かす部分
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Part {
+    /// 塗りの図形 (レイヤ, 図形)
+    Shape(usize, usize),
+    /// 線 (レイヤ, 線)
+    Stroke(usize, usize),
+}
+
 // ------------------------------------------------------------ 変換
 
 fn to_mshape(s: &Shape) -> MShape {
@@ -159,8 +168,8 @@ impl Model {
         }
         (v, sc)
     }
-    /// パラメータごとの持ち主 (レイヤ, 図形)。params() と同じ並び
-    fn param_owners(&self) -> Vec<(usize, usize)> {
+    /// パラメータごとの持ち主。params() と同じ並び
+    fn param_owners(&self) -> Vec<Part> {
         let mut o = Vec::new();
         for (li, shapes) in self.shapes.iter().enumerate() {
             for (si, sh) in shapes.iter().enumerate() {
@@ -168,13 +177,13 @@ impl Model {
                     MShape::Path { pts, .. } => 2 * pts.len(),
                     MShape::Ellipse { .. } => 5,
                 };
-                o.extend(std::iter::repeat_n((li, si), n));
+                o.extend(std::iter::repeat_n(Part::Shape(li, si), n));
             }
         }
-        // 線画はどの図形の持ち主でもない (図形 1 つだけの局所最適化では動かさない)
         for (li, ss) in self.strokes.iter().enumerate() {
-            let n: usize = ss.iter().map(|s| 2 * stroke_cps(s).len() + 1).sum();
-            o.extend(std::iter::repeat_n((li, usize::MAX), n));
+            for (k, s) in ss.iter().enumerate() {
+                o.extend(std::iter::repeat_n(Part::Stroke(li, k), 2 * stroke_cps(s).len() + 1));
+            }
         }
         o
     }
@@ -220,6 +229,21 @@ impl Model {
                 }
                 i = j;
             }
+        }
+    }
+}
+
+impl Model {
+    /// 線 k の太さを、同じレイヤのほかの線の太さのうち、差が WIDTH_SNAP 以内で最も近いものにそろえる。
+    /// 線 1 本の局所最適化のあとに使う (書き出しの <path> を増やさない)
+    fn snap_width_of(&mut self, li: usize, k: usize) {
+        let w = self.strokes[li][k].width;
+        let near = (self.strokes[li].iter().enumerate())
+            .filter(|&(i, s)| i != k && (s.width - w).abs() <= WIDTH_SNAP)
+            .map(|(_, s)| s.width)
+            .min_by(|a, b| (a - w).abs().total_cmp(&(b - w).abs()));
+        if let Some(t) = near {
+            self.strokes[li][k].width = t;
         }
     }
 }
@@ -553,8 +577,8 @@ fn update_colors(ctx: &Ctx, m: &mut Model) {
 // ------------------------------------------------------------ 最適化
 
 /// Adam で境界を動かす。戻り値は最終 SSE (高精度で描画したもの)
-/// `only` を与えると、その (レイヤ, 図形) のパラメータだけを動かす (簡約候補の局所最適化用)。
-pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, log: bool, only: Option<(usize, usize)>) -> f64 {
+/// `only` を与えると、その部分 (塗りの図形 1 つか線 1 本) のパラメータだけを動かす (簡約候補の局所最適化用)。
+pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, log: bool, only: Option<Part>) -> f64 {
     let (mut v, sc) = m.params();
     let active: Vec<bool> = match only {
         None => vec![true; v.len()],
@@ -595,17 +619,24 @@ pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, l
 // ------------------------------------------------------------ 簡約 (Optimize & Reduce 風)
 
 fn seg_points(pts: &[P], s: &MSeg) -> Vec<P> {
-    let cp: Vec<P> = s.idx().iter().map(|&i| pts[i]).collect();
+    cp_points(&s.idx().iter().map(|&i| pts[i]).collect::<Vec<P>>())
+}
+
+/// 制御点 cp (始点・終点を含む) の曲線を STEP 間隔ほどで刻んだ点列
+fn cp_points(cp: &[P]) -> Vec<P> {
     let len: f64 = cp.windows(2).map(|a| (a[1] - a[0]).len()).sum();
     let ns = ((len / STEP).ceil() as usize).max(2);
     let mut w = [0.0; 4];
-    (0..=ns).map(|k| bezier(&cp, k as f64 / ns as f64, &mut w).0).collect()
+    (0..=ns).map(|k| bezier(cp, k as f64 / ns as f64, &mut w).0).collect()
 }
 
 fn seg_tangent(pts: &[P], s: &MSeg, at_end: bool) -> P {
-    let cp: Vec<P> = s.idx().iter().map(|&i| pts[i]).collect();
+    cp_tangent(&s.idx().iter().map(|&i| pts[i]).collect::<Vec<P>>(), at_end)
+}
+
+fn cp_tangent(cp: &[P], at_end: bool) -> P {
     let mut w = [0.0; 4];
-    let d = bezier(&cp, if at_end { 1.0 } else { 0.0 }, &mut w).1;
+    let d = bezier(cp, if at_end { 1.0 } else { 0.0 }, &mut w).1;
     if d.len() > 1e-9 {
         return d.norm();
     }
@@ -650,6 +681,80 @@ fn merge_at(sh: &MShape, j: usize) -> Option<(Shape, f64)> {
         new_segs.extend(old[j + 1..].iter().cloned());
     }
     Some((Shape::Path { start, segs: new_segs }, merged.1))
+}
+
+/// 線の区間 j の制御点 (始点を含む)
+fn stroke_seg_cp(s: &Stroke, j: usize) -> Vec<P> {
+    let mut cp = vec![if j == 0 { s.start } else { seg_end(&s.segs[j - 1]) }];
+    match &s.segs[j] {
+        Seg::Line(e) => cp.push(*e),
+        Seg::Quad(c, e) => cp.extend([*c, *e]),
+        Seg::Cubic(c1, c2, e) => cp.extend([*c1, *c2, *e]),
+    }
+    cp
+}
+
+fn seg_end(s: &Seg) -> P {
+    match s {
+        Seg::Line(e) | Seg::Quad(_, e) | Seg::Cubic(_, _, e) => *e,
+    }
+}
+
+/// 線の区間 j-1 と j を 1 本にまとめた線と、まとめた区間の元の点列からの最大のずれ (1 ≤ j < 区間の数)
+fn merge_stroke_at(s: &Stroke, j: usize) -> Option<(Stroke, f64)> {
+    if j == 0 || j >= s.segs.len() {
+        return None;
+    }
+    let (a, b) = (stroke_seg_cp(s, j - 1), stroke_seg_cp(s, j));
+    let (p0, p3) = (a[0], b[b.len() - 1]);
+    if (p3 - p0).len() < 1e-9 {
+        return None;
+    }
+    let mut d = cp_points(&a);
+    d.extend(cp_points(&b).into_iter().skip(1));
+    let (seg, dev) = if a.len() == 2 && b.len() == 2 {
+        let dev = d.iter().map(|&q| (q - p0).cross((p3 - p0).norm()).abs()).fold(0.0, f64::max);
+        (Seg::Line(p3), dev)
+    } else {
+        let (c, err) = fit::fit_one_cubic(&d, p0, p3, cp_tangent(&a, false), cp_tangent(&b, true) * -1.0);
+        (Seg::Cubic(c[1], c[2], c[3]), err)
+    };
+    let mut segs = s.segs.clone();
+    segs.splice(j - 1..=j, [seg]);
+    Some((Stroke { segs, ..s.clone() }, dev))
+}
+
+/// 線の区間 j を、t = 1/2 で 2 つに分けた線 (de Casteljau。形は変わらない)
+fn split_stroke_at(s: &Stroke, j: usize) -> Stroke {
+    let cp = stroke_seg_cp(s, j);
+    let mid = |a: P, b: P| (a + b) * 0.5;
+    let halves = match *cp.as_slice() {
+        [a, b] => [Seg::Line(mid(a, b)), Seg::Line(b)],
+        [a, c, b] => {
+            let (ac, cb) = (mid(a, c), mid(c, b));
+            [Seg::Quad(ac, mid(ac, cb)), Seg::Quad(cb, b)]
+        }
+        [a, c1, c2, b] => {
+            let (p01, p12, p23) = (mid(a, c1), mid(c1, c2), mid(c2, b));
+            let (p012, p123) = (mid(p01, p12), mid(p12, p23));
+            let m = mid(p012, p123);
+            [Seg::Cubic(p01, p012, m), Seg::Cubic(p123, p23, b)]
+        }
+        _ => unreachable!(),
+    };
+    let mut segs = s.segs.clone();
+    segs.splice(j..=j, halves);
+    Stroke { segs, ..s.clone() }
+}
+
+fn stroke_is_integral(s: &Stroke) -> bool {
+    stroke_cps(s).iter().all(|q| (q.x - q.x.round()).abs() < 1e-9 && (q.y - q.y.round()).abs() < 1e-9)
+}
+
+/// 線の座標を整数に丸める (太さはそのまま)
+fn round_stroke(s: &mut Stroke) {
+    let q: Vec<P> = stroke_cps(s).iter().map(|q| p(q.x.round(), q.y.round())).collect();
+    set_stroke_cps(s, &q);
 }
 
 /// なめらかとみなす折れ角 (度)
@@ -721,6 +826,8 @@ pub struct ReduceStats {
     pub removed: usize,
     pub rounded: usize,
     pub curved: usize,
+    /// 採用した線の候補 (統合・局所最適化・丸め)
+    pub strokes: usize,
 }
 
 /// 候補の採否をどう決めるか
@@ -924,6 +1031,15 @@ enum Cand {
     Remove,
     /// 図形の座標をすべて整数に丸める (精度もモデル選択の対象にする)
     Round,
+    /// 線の区間 j-1 と j を 1 本に統合 (以下、線の候補は目標モードだけで、予測を使わず描画で確かめる)
+    StrokeMerge(usize),
+    /// 線を局所最適化するだけ (目標を満たしていない間だけ。精度を上げて目標に近づける)
+    StrokePolish,
+    /// 線の区間 j を中点で 2 つに分けてから局所最適化する (目標を満たしていない間だけ。
+    /// 分けた時点では形は変わらず、動かせる制御点が増える)
+    StrokeSplit(usize),
+    /// 線の座標を整数に丸める
+    StrokeRound,
 }
 
 /// 予測した ΔJ が損益分岐点からどれだけ離れているか (asinh(ΔSSE) の空間)。負なら J が下がる見込み。
@@ -955,7 +1071,15 @@ fn rounded(ctx: &Ctx, m: &Model, (li, si): (usize, usize), lambda: f64, now: (f6
 impl Cand {
     /// 採否の前に局所最適化するか。丸めは最適化するとまた端数が出るので、削除は動かす図形が無いので、しない
     fn optimized(self, local_iters: usize) -> bool {
-        local_iters > 0 && !matches!(self, Cand::Round | Cand::Remove)
+        local_iters > 0 && !matches!(self, Cand::Round | Cand::Remove | Cand::StrokeRound)
+    }
+    /// 線の候補か (特徴量を作らず、予測で絞らず、学習データに記録しない)
+    fn is_stroke(self) -> bool {
+        matches!(self, Cand::StrokeMerge(_) | Cand::StrokePolish | Cand::StrokeSplit(_) | Cand::StrokeRound)
+    }
+    /// 候補が書き換える部分。i は図形または線の番号
+    fn part(self, li: usize, i: usize) -> Part {
+        if self.is_stroke() { Part::Stroke(li, i) } else { Part::Shape(li, i) }
     }
 
     /// 予測 ΔJ の作り方。最適化しない候補は常に見積もり
@@ -968,6 +1092,10 @@ impl Cand {
             Cand::Curve(..) => "curve",
             Cand::Remove => "remove",
             Cand::Round => "round",
+            Cand::StrokeMerge(_) => "stroke_merge",
+            Cand::StrokePolish => "stroke_polish",
+            Cand::StrokeSplit(_) => "stroke_split",
+            Cand::StrokeRound => "stroke_round",
         }
     }
     fn id(self, li: usize, si: usize) -> String {
@@ -976,6 +1104,10 @@ impl Cand {
             Cand::Curve(j, k) => format!("{li}/{si}/curve:{j}+{k}"),
             Cand::Remove => format!("{li}/{si}/remove"),
             Cand::Round => format!("{li}/{si}/round"),
+            Cand::StrokeMerge(j) => format!("{li}/s{si}/merge:{j}"),
+            Cand::StrokePolish => format!("{li}/s{si}/polish"),
+            Cand::StrokeSplit(j) => format!("{li}/s{si}/split:{j}"),
+            Cand::StrokeRound => format!("{li}/s{si}/round"),
         }
     }
 }
@@ -1078,6 +1210,9 @@ fn cand_features(ctx: &Ctx, rend: &[[f32; 3]], m: &Model, (li, si, kind): (usize
         Cand::Curve(_, k) => (k as f64, [0.0, 1.0, 0.0, 0.0]),
         Cand::Remove => (0.0, [0.0, 0.0, 1.0, 0.0]),
         Cand::Round => (0.0, [0.0, 0.0, 0.0, 1.0]),
+        Cand::StrokeMerge(_) | Cand::StrokePolish | Cand::StrokeSplit(_) | Cand::StrokeRound => {
+            unreachable!("線の候補には特徴量を作らない")
+        }
     };
     vec![
         is[0],
@@ -1106,6 +1241,10 @@ fn apply(m: &Model, li: usize, si: usize, kind: Cand) -> Option<Model> {
             t.shapes[li].remove(si);
         }
         Cand::Round => round_shape(&mut t.shapes[li][si]),
+        Cand::StrokeMerge(j) => t.strokes[li][si] = merge_stroke_at(&m.strokes[li][si], j)?.0,
+        Cand::StrokePolish => {}
+        Cand::StrokeSplit(j) => t.strokes[li][si] = split_stroke_at(&m.strokes[li][si], j),
+        Cand::StrokeRound => round_stroke(&mut t.strokes[li][si]),
     }
     Some(t)
 }
@@ -1114,7 +1253,7 @@ fn apply(m: &Model, li: usize, si: usize, kind: Cand) -> Option<Model> {
 /// 目的関数 J = SSE + λ·bytes が下がる限り貪欲に採用する (Optimize & Reduce 風)。
 /// log を渡すと、描画で確かめた候補ごとに (特徴量, 実際の ΔSSE) を記録する (学習データ用)。
 pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec<Sample>>) -> ReduceStats {
-    let mut st = ReduceStats { tried: 0, predicted: 0, merged: 0, removed: 0, rounded: 0, curved: 0 };
+    let mut st = ReduceStats { tried: 0, predicted: 0, merged: 0, removed: 0, rounded: 0, curved: 0, strokes: 0 };
     let (mut j_cur, mut sse_cur, mut bytes_cur) = ctx.objective(m, o.lambda);
     // 目標モード: 今のモデルの目標の指標と、目標からのはみ出し。(はみ出し, bytes) の辞書式順で小さくなる変更を採用する
     let mut m_cur = o.goal.as_ref().map(|g| g.measure(ctx, m));
@@ -1160,13 +1299,42 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                 }
             }
         }
+        // 線の候補 (目標モードだけ)。統合・丸めで小さくし、目標を満たしていない間は局所最適化で精度を上げる
+        if o.goal.is_some() {
+            for (li, ss) in m.strokes.iter().enumerate() {
+                for (k, s) in ss.iter().enumerate() {
+                    for j in 1..s.segs.len() {
+                        if let Some((_, dev)) = merge_stroke_at(s, j)
+                            && dev < o.max_dev
+                        {
+                            cand.push((dev, li, k, Cand::StrokeMerge(j)));
+                        }
+                    }
+                    if excess_cur > 0.0 && o.local_iters > 0 {
+                        cand.push((-1.0, li, k, Cand::StrokePolish));
+                        // 局所最適化だけで足りなければ、区間を増やして動かす (長い区間から)
+                        for j in 0..s.segs.len() {
+                            let len: f64 = stroke_seg_cp(s, j).windows(2).map(|a| (a[1] - a[0]).len()).sum();
+                            cand.push((-0.5 - 1e-3 * len.min(400.0), li, k, Cand::StrokeSplit(j)));
+                        }
+                    }
+                    if !stroke_is_integral(s) {
+                        cand.push((0.5, li, k, Cand::StrokeRound));
+                    }
+                }
+            }
+        }
         let mut rend = if need_feat { ctx.render(m, 3) } else { Vec::new() };
 
         // 学習モデルがあれば、予測 ΔJ = 予測 ΔSSE + λ·Δbytes で並べ替え、下がらない候補を捨てる
         if let Oracle::Filter(net, _) | Oracle::Trust(net) = o.oracle {
             let margin = if let Oracle::Filter(_, d) = o.oracle { d } else { 0.0 };
             let mut scored = Vec::new();
-            for &(_, li, si, kind) in &cand {
+            for &(prio, li, si, kind) in &cand {
+                if kind.is_stroke() {
+                    scored.push((prio, li, si, kind));
+                    continue;
+                }
                 let Some(trial) = apply(m, li, si, kind) else { continue };
                 let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
                 let x = cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes);
@@ -1183,6 +1351,9 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
             && excess_cur == 0.0
         {
             cand.retain(|&(_, li, si, kind)| {
+                if kind.is_stroke() {
+                    return true;
+                }
                 let Some(trial) = apply(m, li, si, kind) else { return false };
                 let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
                 let x = cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes);
@@ -1196,12 +1367,14 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
         let mut touched = std::collections::HashSet::new();
         let mut accepted = 0;
         for (_, li, si, kind) in cand {
-            if touched.contains(&(li, si)) {
+            let part = kind.part(li, si);
+            if touched.contains(&part) {
                 continue;
             }
             let Some(mut trial) = apply(m, li, si, kind) else { continue };
             if let Oracle::Trust(net) = o.oracle
                 && accepted > 0
+                && !kind.is_stroke()
             {
                 // 同じ巡で先に採用した変更が、重なりやバイト数を変えているかもしれない。今のモデルで予測し直す
                 let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
@@ -1211,15 +1384,18 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                     continue;
                 }
             }
-            let feat = log.is_some().then(|| {
+            let feat = (log.is_some() && !kind.is_stroke()).then(|| {
                 let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
                 cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes)
             });
             if kind.optimized(o.local_iters) {
-                optimize(ctx, &mut trial, o.local_iters, o.lr * 0.5, false, false, Some((li, si)));
+                optimize(ctx, &mut trial, o.local_iters, o.lr * 0.5, false, false, Some(part));
+                if let Part::Stroke(li, k) = part {
+                    trial.snap_width_of(li, k);
+                }
             }
             // render / filter は描画で測った (J, SSE, bytes) を持つ。trust は測らない
-            let measured = if matches!(o.oracle, Oracle::Trust(_)) && o.goal.is_none() {
+            let measured = if matches!(o.oracle, Oracle::Trust(_)) && o.goal.is_none() && !kind.is_stroke() {
                 None
             } else {
                 st.tried += 1;
@@ -1302,7 +1478,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                 rend = ctx.render(m, 3);
             }
             accepted += 1;
-            touched.insert((li, si));
+            touched.insert(part);
             match kind {
                 Cand::Merge(_) => st.merged += 1,
                 Cand::Curve(..) => st.curved += 1,
@@ -1311,6 +1487,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                     st.removed += 1;
                     break; // インデックスがずれるので候補を作り直す
                 }
+                Cand::StrokeMerge(_) | Cand::StrokePolish | Cand::StrokeSplit(_) | Cand::StrokeRound => st.strokes += 1,
             }
         }
         if accepted == 0 {
@@ -1365,13 +1542,40 @@ mod tests {
             Model { colors: vec![[0, 0, 0]], shapes: vec![vec![]], strokes: vec![vec![line(1.0, 14.1), line(3.0, 15.2), line(5.0, 14.3)]] };
         let (v, _) = m.params();
         assert_eq!(v.len(), 3 * (2 * 4 + 1));
-        assert!(m.param_owners().iter().all(|&o| o == (0, usize::MAX)));
+        assert!(m.param_owners().iter().all(|o| matches!(o, Part::Stroke(0, _))));
         let before = m.strokes.clone();
         m.set_params(&v);
         assert_eq!(format!("{:?}", m.strokes), format!("{before:?}"));
         m.snap_widths();
         let w: Vec<f64> = m.strokes[0].iter().map(|s| s.width).collect();
         assert!((w[0] - 14.2).abs() < 1e-9 && (w[2] - 14.2).abs() < 1e-9 && w[1] == 15.2, "{w:?}");
+    }
+
+    /// 線の区間の統合: 一直線の 2 区間は直線 1 本に、なめらかな 2 区間は 3 次ベジェ 1 本になる。端の区間 (j = 0) は統合しない
+    #[test]
+    fn stroke_segments_merge() {
+        let st = |segs: Vec<Seg>| Stroke { start: p(0.0, 0.0), segs, width: 3.0 };
+        let (m, dev) = merge_stroke_at(&st(vec![Seg::Line(p(5.0, 0.0)), Seg::Line(p(10.0, 0.0)), Seg::Line(p(10.0, 5.0))]), 1).unwrap();
+        assert!(dev < 1e-9 && m.segs.len() == 2, "{m:?}");
+        assert!(matches!(m.segs[0], Seg::Line(e) if (e - p(10.0, 0.0)).len() < 1e-9));
+        assert!(merge_stroke_at(&st(vec![Seg::Line(p(5.0, 0.0)), Seg::Line(p(10.0, 0.0))]), 0).is_none());
+        // 半円を 2 つの 4 分円に分けたものは、1 本にまとめてもずれが小さい
+        let k = 0.5523 * 10.0;
+        let arc =
+            st(vec![Seg::Cubic(p(0.0, -k), p(10.0 - k, -10.0), p(10.0, -10.0)), Seg::Cubic(p(10.0 + k, -10.0), p(20.0, -k), p(20.0, 0.0))]);
+        let (m, dev) = merge_stroke_at(&arc, 1).unwrap();
+        assert!(matches!(m.segs.as_slice(), [Seg::Cubic(..)]) && dev < 1.0, "{dev}");
+        // 中点で分けても形は変わらず、分けてから統合すると元に戻る
+        let sp = split_stroke_at(&arc, 0);
+        assert_eq!(sp.segs.len(), 3);
+        let pts = |s: &Stroke| (0..s.segs.len()).flat_map(|j| cp_points(&stroke_seg_cp(s, j))).collect::<Vec<P>>();
+        let near = |q: P, s: &Stroke| pts(s).iter().map(|&r| (r - q).len()).fold(f64::INFINITY, f64::min);
+        assert!(pts(&sp).iter().all(|&q| near(q, &arc) < 0.3));
+        let (back, dev) = merge_stroke_at(&sp, 1).unwrap();
+        assert!(dev < 0.05 && back.segs.len() == 2, "{dev}");
+        let mut r = arc.clone();
+        round_stroke(&mut r);
+        assert!(stroke_is_integral(&r) && !stroke_is_integral(&arc) && r.width == 3.0);
     }
 
     /// 図形 1 つの局所最適化 (簡約で使う) は、線の制御点も太さも変えない (太さをそろえるのは全体の仕上げだけ)
@@ -1387,7 +1591,7 @@ mod tests {
             strokes: vec![vec![line(4.0, 4.0), line(12.0, 4.25), line(20.0, 4.4)]],
         };
         let before = format!("{:?}", m.strokes);
-        optimize(&ctx, &mut m, 3, 0.1, false, false, Some((0, 0)));
+        optimize(&ctx, &mut m, 3, 0.1, false, false, Some(Part::Shape(0, 0)));
         assert_eq!(format!("{:?}", m.strokes), before);
         optimize(&ctx, &mut m, 1, 0.0, false, false, None);
         let w: Vec<f64> = m.strokes[0].iter().map(|s| s.width).collect();

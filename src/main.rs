@@ -737,13 +737,14 @@ fn main() {
                     svg = row(&format!("refine ({:.1}s)", t0.elapsed().as_secs_f64()), &layers);
                     let stats = |what: &str, rs: &refine::ReduceStats, t0: std::time::Instant| {
                         format!(
-                            "{what} (予測 {} / 描画で確認 {} / 統合 {} / 曲線化 {} / 丸め {} / 削除 {}, {:.1}s)",
+                            "{what} (予測 {} / 描画で確認 {} / 統合 {} / 曲線化 {} / 丸め {} / 削除 {} / 線 {}, {:.1}s)",
                             rs.predicted,
                             rs.tried,
                             rs.merged,
                             rs.curved,
                             rs.rounded,
                             rs.removed,
+                            rs.strokes,
                             t0.elapsed().as_secs_f64()
                         )
                     };
@@ -1978,6 +1979,39 @@ mod tests {
         let got = eval::compare(&orig, &render(&ctx.svg(&m, 1), w as u32, h as u32), w, h, &palette, 1);
         // 線の輪郭も仕上げで合わせるので、輪郭のずれは画素の 1/10 未満になる
         assert!(got.repro > 0.96 && got.edge_dist < 0.08, "{} {}", got.repro, got.edge_dist);
+    }
+
+    /// 目標モードの簡約は線も扱う: 目標から離れていれば線の局所最適化で近づけ、はみ出しを増やさない
+    #[test]
+    fn goal_reduce_handles_strokes() {
+        let (w, h) = (96, 64);
+        let src = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="#fff"/><path d="M10 50 C25 10 40 10 48 32 S70 55 86 15" fill="none" stroke="#235" stroke-width="5" stroke-linecap="round"/></svg>"##
+        );
+        let orig = render(&src, w as u32, h as u32);
+        let layers = fit_default(&orig, w, h, true);
+        let target = to_target(&orig);
+        let ctx = refine::Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
+        let mut m = refine::Model::from_layers(&layers);
+        // 仕上げを短くして、目標から離れた状態から始める
+        refine::optimize(&ctx, &mut m, 3, 0.1, true, false, None);
+        let palette = eval_palette(&orig);
+        let check = refine::GoalCheck { truth: &orig, palette: &palette, goal: eval::Goal::default() };
+        let before = check.excess(&ctx, &m);
+        assert!(before > 0.0);
+        let opts = refine::ReduceOpts {
+            lambda: 0.0,
+            local_iters: 10,
+            max_dev: 4.0,
+            lr: 0.1,
+            oracle: refine::Oracle::Render,
+            bytes: refine::ByteSource::Est,
+            goal: Some(check),
+        };
+        let rs = refine::reduce(&ctx, &mut m, &opts, None);
+        assert!(rs.strokes > 0);
+        assert!(check.excess(&ctx, &m) < before, "{} → {}", before, check.excess(&ctx, &m));
+        assert_eq!(m.strokes.iter().map(|ss| ss.len()).sum::<usize>(), 1);
     }
 
     /// 既にあるモデルは --force が無ければ上書きしない。書き出しは置き換えで、一時ファイルを残さない
