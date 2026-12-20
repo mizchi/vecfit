@@ -387,22 +387,31 @@ fn to_debug_svg(layers: &[Layer], w: usize, h: usize, base: &str) -> String {
     s + "</g>" + &dots + "</svg>"
 }
 
+/// 出力の要素数。線画の区間も、塗りの区間と同じ欄に数える
 fn count(layers: &[Layer]) -> Stats {
     let mut st = Stats::default();
-    for s in layers.iter().flat_map(|l| &l.shapes) {
-        match s {
-            Shape::Ellipse { .. } => st.ellipses += 1,
-            Shape::Path { segs, .. } => {
-                for sg in segs {
-                    match sg {
-                        fit::Seg::Line(_) => st.lines += 1,
-                        fit::Seg::Cubic(..) => st.cubics += 1,
-                        fit::Seg::Quad(..) => st.quads += 1,
-                    }
-                }
+    let mut segs = |segs: &[fit::Seg]| {
+        for sg in segs {
+            match sg {
+                fit::Seg::Line(_) => st.lines += 1,
+                fit::Seg::Cubic(..) => st.cubics += 1,
+                fit::Seg::Quad(..) => st.quads += 1,
             }
         }
+    };
+    let mut ellipses = 0;
+    for l in layers {
+        for s in &l.shapes {
+            match s {
+                Shape::Ellipse { .. } => ellipses += 1,
+                Shape::Path { segs: sg, .. } => segs(sg),
+            }
+        }
+        for s in &l.strokes {
+            segs(&s.segs);
+        }
     }
+    st.ellipses = ellipses;
     st
 }
 
@@ -1938,6 +1947,11 @@ mod tests {
         let n_strokes = |ls: &[Layer]| ls.iter().map(|l| l.strokes.len()).sum::<usize>();
         let layers = fit_default(&orig, w, h, true);
         assert_eq!(n_strokes(&layers), 1);
+        // 線の区間も要素数に入る
+        let total = |c: Stats| c.lines + c.cubics + c.quads;
+        let fills: Vec<Layer> = layers.iter().map(|l| Layer { color: l.color, shapes: l.shapes.clone(), strokes: vec![] }).collect();
+        let stroke_segs: usize = layers.iter().flat_map(|l| &l.strokes).map(|s| s.segs.len()).sum();
+        assert_eq!(total(count(&layers)), total(count(&fills)) + stroke_segs);
         assert!(to_svg(&layers, w, h, 1, 1.0).contains("stroke-width"));
         assert!(!to_svg(&fit_default(&orig, w, h, false), w, h, 1, 1.0).contains("stroke-width"));
         // 線だけのレイヤも色の推定に入り、仕上げ・簡約の後も残る
