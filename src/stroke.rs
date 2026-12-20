@@ -530,52 +530,11 @@ fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut 
             best = (v, wd);
         }
     }
-    let drawn = rasterize(&strokes, best.1, &g);
-    let md = max_dev(&drawn, &local, g.w, g.h);
-    if std::env::var("SDBG").is_ok() {
-        if let (Some(da), Some(db)) = (crate::eval::distance_to(&drawn, g.w, g.h), crate::eval::distance_to(&local, g.w, g.h)) {
-            let mut v: Vec<(f64, usize, bool)> =
-                (0..local.len()).filter(|&i| local[i] != drawn[i]).map(|i| (if drawn[i] { db[i] } else { da[i] }, i, drawn[i])).collect();
-            v.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (d, i, extra) in v.iter().take(3) {
-                eprintln!(
-                    "  dev {d:.2} at ({},{}) {}",
-                    i % g.w + g.x0 as usize,
-                    i / g.w + g.y0 as usize,
-                    if *extra { "extra" } else { "missing" }
-                );
-            }
-        }
-        eprintln!(
-            "comp bbox=({},{} {}x{}) px={} w0={w0:.2} edges={} best={:.3}@{:.2} dev={md:.2} segs={:?}",
-            g.x0,
-            g.y0,
-            g.w,
-            g.h,
-            px.len(),
-            strokes.len(),
-            best.0,
-            best.1,
-            strokes.iter().map(|s| s.segs.len()).collect::<Vec<_>>()
-        );
-        if std::env::var("SDBG").unwrap() == "img" {
-            let mut img = image::RgbImage::new(g.w as u32, g.h as u32);
-            for i in 0..local.len() {
-                let c = match (local[i], drawn[i]) {
-                    (true, true) => [0, 0, 0],
-                    (true, false) => [255, 0, 0],
-                    (false, true) => [0, 180, 0],
-                    _ => [255, 255, 255],
-                };
-                img.put_pixel((i % g.w) as u32, (i / g.w) as u32, image::Rgb(c));
-            }
-            img.save(format!("/tmp/claude-0/s/619792037314/scratchpad/dbg_{}_{}.png", g.x0, g.y0)).unwrap();
-        }
-    }
     if best.0 < o.min_iou {
         return None;
     }
-    if md > o.max_dev.max(o.max_dev_ratio * best.1) {
+    let drawn = rasterize(&strokes, best.1, &g);
+    if max_dev(&drawn, &local, g.w, g.h) > o.max_dev.max(o.max_dev_ratio * best.1) {
         return None;
     }
     st.lines += st_local.lines;
