@@ -232,6 +232,51 @@ pub fn fit_loop(pts: &[P], area: f64, prm: &Params, st: &mut Stats) -> Shape {
     finalize(pos[0], segs, prm.tol, st)
 }
 
+/// 開いた曲線 (線画の中心線) の当てはめ。戻り値は (始点, セグメント列)。
+/// 鋭く曲がる点で区切り、区間ごとに直線か 3 次ベジェ (Schneider) を当てる
+pub fn fit_open(pts: &[P], prm: &Params, st: &mut Stats) -> (P, Vec<Seg>) {
+    let n = pts.len();
+    if n < 3 {
+        st.lines += 1;
+        return (pts[0], vec![Seg::Line(pts[n - 1])]);
+    }
+    if fit_line(pts, prm.tol).is_some() {
+        st.lines += 1;
+        return (pts[0], vec![Seg::Line(pts[n - 1])]);
+    }
+    // 区切り点: Douglas–Peucker の頂点のうち、前後の直線のなす角が corner_deg を超えるもの
+    let mut dp = vec![0, n - 1];
+    dp_rec(pts, 0, n - 1, prm.tol.max(1.0), &mut dp);
+    dp.sort();
+    dp.dedup();
+    let kk = 4;
+    let mut cuts = vec![0];
+    for &i in &dp[1..dp.len() - 1] {
+        if i < kk || i + kk >= n {
+            continue;
+        }
+        let (_, d1) = tls(&pts[i - kk..=i]);
+        let (_, d2) = tls(&pts[i..=i + kk]);
+        let d1 = if d1.dot(pts[i] - pts[i - kk]) < 0.0 { d1 * -1.0 } else { d1 };
+        let d2 = if d2.dot(pts[i + kk] - pts[i]) < 0.0 { d2 * -1.0 } else { d2 };
+        if d1.dot(d2).clamp(-1.0, 1.0).acos().to_degrees() > prm.corner_deg && i - cuts[cuts.len() - 1] >= 2 {
+            cuts.push(i);
+        }
+    }
+    cuts.push(n - 1);
+    let mut segs = Vec::new();
+    for w in cuts.windows(2) {
+        let pc = &pts[w[0]..=w[1]];
+        if pc.len() < 3 || fit_line(pc, prm.tol).is_some() {
+            segs.push(Seg::Line(pc[pc.len() - 1]));
+        } else {
+            fit_cubic(pc, pc[0], pc[pc.len() - 1], end_tangent(pc, false), end_tangent(pc, true), prm.tol, 0, &mut segs);
+        }
+    }
+    let Shape::Path { start, segs } = finalize(pts[0], segs, prm.tol, st) else { unreachable!() };
+    (start, segs)
+}
+
 fn smooth_closed(pts: &[P], start: usize, prm: &Params, st: &mut Stats) -> Shape {
     let n = pts.len();
     let half = n / 2;

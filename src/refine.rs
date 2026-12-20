@@ -16,6 +16,7 @@
 
 use crate::Layer;
 use crate::fit::{self, P, Seg, Shape, p};
+use crate::stroke::Stroke;
 
 #[derive(Clone, Debug)]
 pub enum MSeg {
@@ -45,6 +46,8 @@ pub enum MShape {
 pub struct Model {
     pub colors: Vec<[u8; 3]>,
     pub shapes: Vec<Vec<MShape>>,
+    /// 線画 (レイヤごと)。仕上げでは中心線と太さを動かし、簡約では動かさない
+    pub strokes: Vec<Vec<Stroke>>,
 }
 
 // ------------------------------------------------------------ 変換
@@ -111,15 +114,22 @@ impl Model {
         Model {
             colors: layers.iter().map(|l| l.color).collect(),
             shapes: layers.iter().map(|l| l.shapes.iter().map(to_mshape).collect()).collect(),
+            strokes: layers.iter().map(|l| l.strokes.clone()).collect(),
         }
     }
     pub fn to_layers(&self) -> Vec<Layer> {
-        self.colors
-            .iter()
-            .zip(&self.shapes)
-            .filter(|(_, s)| !s.is_empty())
-            .map(|(c, s)| Layer { color: *c, shapes: s.iter().map(to_shape).collect() })
+        (0..self.colors.len())
+            .filter(|&i| self.live(i))
+            .map(|i| Layer {
+                color: self.colors[i],
+                shapes: self.shapes[i].iter().map(to_shape).collect(),
+                strokes: self.strokes[i].clone(),
+            })
             .collect()
+    }
+    /// 描くものが残っているレイヤか (to_layers に出るもの)
+    fn live(&self, i: usize) -> bool {
+        !self.shapes[i].is_empty() || !self.strokes[i].is_empty()
     }
     /// 平坦化したパラメータと、パラメータごとの学習率の倍率
     fn params(&self) -> (Vec<f64>, Vec<f64>) {
@@ -138,6 +148,15 @@ impl Model {
                 }
             }
         }
+        // 線画: 線ごとに制御点、続けて太さ
+        for s in self.strokes.iter().flatten() {
+            for q in stroke_cps(s) {
+                v.extend([q.x, q.y]);
+                sc.extend([1.0, 1.0]);
+            }
+            v.push(s.width);
+            sc.push(0.5);
+        }
         (v, sc)
     }
     /// パラメータごとの持ち主 (レイヤ, 図形)。params() と同じ並び
@@ -151,6 +170,11 @@ impl Model {
                 };
                 o.extend(std::iter::repeat_n((li, si), n));
             }
+        }
+        // 線画はどの図形の持ち主でもない (図形 1 つだけの局所最適化では動かさない)
+        for (li, ss) in self.strokes.iter().enumerate() {
+            let n: usize = ss.iter().map(|s| 2 * stroke_cps(s).len() + 1).sum();
+            o.extend(std::iter::repeat_n((li, usize::MAX), n));
         }
         o
     }
@@ -172,6 +196,64 @@ impl Model {
                 }
             }
         }
+        for s in self.strokes.iter_mut().flatten() {
+            let n = stroke_cps(s).len();
+            let q: Vec<P> = (0..n).map(|k| p(v[o + 2 * k], v[o + 2 * k + 1])).collect();
+            set_stroke_cps(s, &q);
+            s.width = v[o + 2 * n].max(0.5);
+            o += 2 * n + 1;
+        }
+    }
+    /// レイヤごとに、太さの差が WIDTH_SNAP 以内の線を同じ太さ (平均) にそろえる。
+    /// 書き出しでは同じ太さの線が 1 つの <path> にまとまるので、要素の数とバイト数を抑えられる
+    fn snap_widths(&mut self) {
+        for ss in &mut self.strokes {
+            let mut ord: Vec<usize> = (0..ss.len()).collect();
+            ord.sort_by(|&a, &b| ss[a].width.total_cmp(&ss[b].width));
+            let mut i = 0;
+            while i < ord.len() {
+                let lo = ss[ord[i]].width;
+                let j = i + ord[i..].iter().take_while(|&&k| ss[k].width - lo <= WIDTH_SNAP).count();
+                let mean = ord[i..j].iter().map(|&k| ss[k].width).sum::<f64>() / (j - i) as f64;
+                for &k in &ord[i..j] {
+                    ss[k].width = mean;
+                }
+                i = j;
+            }
+        }
+    }
+}
+
+/// 仕上げのあとに同じ太さにそろえる線の、太さの差の上限 [px]。輪郭は片側 0.15px 以内しか動かない
+const WIDTH_SNAP: f64 = 0.3;
+
+/// 線の制御点 (始点、続けて各セグメントの制御点と終点)
+fn stroke_cps(s: &Stroke) -> Vec<P> {
+    let mut q = vec![s.start];
+    for sg in &s.segs {
+        match sg {
+            Seg::Line(e) => q.push(*e),
+            Seg::Quad(c, e) => q.extend([*c, *e]),
+            Seg::Cubic(c1, c2, e) => q.extend([*c1, *c2, *e]),
+        }
+    }
+    q
+}
+
+fn set_stroke_cps(s: &mut Stroke, q: &[P]) {
+    s.start = q[0];
+    let mut k = 1;
+    for sg in &mut s.segs {
+        match sg {
+            Seg::Line(e) => *e = q[k],
+            Seg::Quad(c, e) => (*c, *e) = (q[k], q[k + 1]),
+            Seg::Cubic(c1, c2, e) => (*c1, *c2, *e) = (q[k], q[k + 1], q[k + 2]),
+        }
+        k += match sg {
+            Seg::Line(_) => 1,
+            Seg::Quad(..) => 2,
+            Seg::Cubic(..) => 3,
+        };
     }
 }
 
@@ -264,7 +346,12 @@ const STEP: f64 = 0.5; // 境界のサンプル間隔 (px)
 
 /// 境界上の点 x での dL/d(外向き変位)。隠れている境界は None
 fn edge_term(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], x: P, n: P) -> Option<f64> {
-    let rin = sample(rend, ctx.w, ctx.h, x - n * EPS);
+    edge_term_in(ctx, rend, col, x, n, EPS)
+}
+
+/// edge_term の、内側の色を読む距離 ein を指定する版 (細い線では線の中心より奥を読まない)
+fn edge_term_in(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], x: P, n: P, ein: f64) -> Option<f64> {
+    let rin = sample(rend, ctx.w, ctx.h, x - n * ein);
     if d2(rin, col) > 0.02 {
         return None; // 内側に自分の色が見えない = 上のレイヤに隠れている
     }
@@ -341,7 +428,84 @@ fn gradient(ctx: &Ctx, m: &Model, rend: &[[f32; 3]]) -> Vec<f64> {
             }
         }
     }
+    for (li, ss) in m.strokes.iter().enumerate() {
+        let col = m.colors[li].map(|v| v as f32 / 255.0);
+        for s in ss {
+            let mut gw = 0.0;
+            let gp = stroke_gradient(ctx, rend, col, s, &mut gw);
+            g.extend(gp.iter().flat_map(|q| [q.x, q.y]));
+            g.push(gw);
+        }
+    }
     g
+}
+
+/// 線 1 本の、制御点ごとの勾配。太さの勾配は gw に足す。
+/// 線の輪郭は中心線を左右に太さの半分ずらした 2 本と、両端の半円 (round cap)。
+/// 中心線の点を δ 動かすと輪郭も δ 動き、太さを δ 増やすと輪郭は外向きに δ/2 動く
+fn stroke_gradient(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], s: &Stroke, gw: &mut f64) -> Vec<P> {
+    let cps = stroke_cps(s);
+    let mut gp = vec![p(0.0, 0.0); cps.len()];
+    let hw = s.width / 2.0;
+    let ein = EPS.min(hw);
+    let mut w = [0.0; 4];
+    let mut a = 0; // 区間の始点の番号
+    let (mut t0, mut t1) = (None, None); // 始点・終点での進行方向
+    for sg in &s.segs {
+        let k = match sg {
+            Seg::Line(_) => 1,
+            Seg::Quad(..) => 2,
+            Seg::Cubic(..) => 3,
+        };
+        let idx: Vec<usize> = (a..=a + k).collect();
+        a += k;
+        let cp: Vec<P> = idx.iter().map(|&i| cps[i]).collect();
+        let tan = |t: f64| {
+            let d = bezier(&cp, t, &mut [0.0; 4]).1;
+            if d.len() > 1e-9 { d.norm() } else { (cp[k] - cp[0]).norm() }
+        };
+        t0.get_or_insert_with(|| tan(0.0));
+        t1 = Some(tan(1.0));
+        let len: f64 = cp.windows(2).map(|a| (a[1] - a[0]).len()).sum();
+        let ns = ((len / STEP).ceil() as usize).max(2);
+        let dt = 1.0 / ns as f64;
+        for j in 0..ns {
+            let (x, d) = bezier(&cp, (j as f64 + 0.5) * dt, &mut w);
+            let sp = d.len();
+            if sp < 1e-9 {
+                continue;
+            }
+            let nl = p(d.y, -d.x) * (1.0 / sp);
+            let ds = sp * dt;
+            let mut f = p(0.0, 0.0);
+            for n in [nl, nl * -1.0] {
+                if let Some(e) = edge_term_in(ctx, rend, col, x + n * hw, n, ein) {
+                    f = f + n * (e * ds);
+                    *gw += 0.5 * e * ds;
+                }
+            }
+            for (j, &pi) in idx.iter().enumerate() {
+                gp[pi] = gp[pi] + f * w[j];
+            }
+        }
+    }
+    // 両端の半円。端点を δ 動かすと半円も δ 動く (閉じた線では内側に隠れて勾配 0)
+    if let (Some(t0), Some(t1)) = (t0, t1) {
+        let ns = ((std::f64::consts::PI * hw / STEP).ceil() as usize).max(4);
+        let dphi = std::f64::consts::PI / ns as f64;
+        for (pi, u) in [(0, t0 * -1.0), (cps.len() - 1, t1)] {
+            let v = p(u.y, -u.x);
+            for j in 0..ns {
+                let phi = -std::f64::consts::FRAC_PI_2 + (j as f64 + 0.5) * dphi;
+                let n = u * phi.cos() + v * phi.sin();
+                if let Some(e) = edge_term_in(ctx, rend, col, cps[pi] + n * hw, n, ein) {
+                    gp[pi] = gp[pi] + n * (e * hw * dphi);
+                    *gw += 0.5 * e * hw * dphi;
+                }
+            }
+        }
+    }
+    gp
 }
 
 // ------------------------------------------------------------ 色の閉形式更新
@@ -350,13 +514,15 @@ fn gradient(ctx: &Ctx, m: &Model, rend: &[[f32; 3]]) -> Vec<f64> {
 fn update_colors(ctx: &Ctx, m: &mut Model) {
     let layers = m.to_layers();
     let mut svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}" shape-rendering="crispEdges">"#, ctx.w, ctx.h);
-    let live: Vec<usize> = (0..m.colors.len()).filter(|&i| !m.shapes[i].is_empty()).collect();
+    let live: Vec<usize> = (0..m.colors.len()).filter(|&i| m.live(i)).collect();
     for (k, l) in layers.iter().enumerate() {
         let mut pw = crate::svgout::PathWriter::new(3, 0.0);
         for s in &l.shapes {
             pw.shape(s);
         }
         svg += &format!(r##"<path fill="#{:06x}" d="{}"/>"##, k + 1, pw.d);
+        // 線画も同じ番号で描く (線が覆う画素は下の塗りの色の推定に入れず、線の色の推定に使う)
+        svg += &crate::stroke_paths(&l.strokes, &format!("#{:06x}", k + 1), 3, 0.0);
     }
     svg += "</svg>";
     let ids: Vec<usize> = crate::render(&svg, ctx.w as u32, ctx.h as u32)
@@ -418,6 +584,9 @@ pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, l
             v[i] -= a * sc[i] * mh / (vh.sqrt() + 1e-8);
         }
         m.set_params(&v);
+    }
+    if iters > 0 {
+        m.snap_widths();
     }
     sse
 }
@@ -1186,6 +1355,23 @@ pub fn snap_axis(m: &mut Model) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 太さの差が WIDTH_SNAP 以内の線は平均にそろい、離れた太さは残る。線の制御点は params を往復しても変わらない
+    #[test]
+    fn stroke_widths_snap_and_params_roundtrip() {
+        let line = |x: f64, width: f64| Stroke { start: p(x, 0.0), segs: vec![Seg::Cubic(p(x, 3.0), p(x + 1.0, 6.0), p(x, 9.0))], width };
+        let mut m =
+            Model { colors: vec![[0, 0, 0]], shapes: vec![vec![]], strokes: vec![vec![line(1.0, 14.1), line(3.0, 15.2), line(5.0, 14.3)]] };
+        let (v, _) = m.params();
+        assert_eq!(v.len(), 3 * (2 * 4 + 1));
+        assert!(m.param_owners().iter().all(|&o| o == (0, usize::MAX)));
+        let before = m.strokes.clone();
+        m.set_params(&v);
+        assert_eq!(format!("{:?}", m.strokes), format!("{before:?}"));
+        m.snap_widths();
+        let w: Vec<f64> = m.strokes[0].iter().map(|s| s.width).collect();
+        assert!((w[0] - 14.2).abs() < 1e-9 && (w[2] - 14.2).abs() < 1e-9 && w[1] == 15.2, "{w:?}");
+    }
 
     /// 入力によらず、TARGETS の順に (0.5, asinh(10), −2, asinh(−30)) を出すモデル
     fn constant_model() -> crate::mlp::Mlp {

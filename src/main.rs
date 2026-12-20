@@ -7,6 +7,7 @@ mod mlp;
 mod quantize;
 mod refine;
 mod report;
+mod stroke;
 mod svgout;
 mod synth;
 mod trace;
@@ -54,6 +55,9 @@ enum Cmd {
         /// 上の色との境界で 1px 膨張させない
         #[arg(long)]
         no_dilate: bool,
+        /// 細長い領域 (線画) を、中心線と太さ (SVG の stroke) で表す
+        #[arg(long)]
+        strokes: bool,
         /// 微分可能レンダリングによる仕上げの反復回数 (0 で無効)
         #[arg(long, default_value_t = 0)]
         refine: usize,
@@ -231,6 +235,9 @@ enum Cmd {
         /// 目標のモデル (train-goal で作る)。あれば、目標モードの簡約を予測で絞った段階 (reduce 目標 予測) も並べる
         #[arg(long)]
         goal_model: Option<PathBuf>,
+        /// fit で、細長い領域 (線画) を中心線と太さ (SVG の stroke) で表す
+        #[arg(long)]
+        strokes: bool,
         #[command(flatten)]
         goal: GoalArgs,
     },
@@ -260,16 +267,32 @@ enum Cmd {
 struct Layer {
     color: [u8; 3],
     shapes: Vec<Shape>,
+    /// 線画 (中心線 + 太さ)。塗りと同じ色で、塗りの上に描く
+    strokes: Vec<stroke::Stroke>,
+}
+
+/// レイヤを作るときの設定
+struct LayerOpts {
+    /// これより小さい領域 (px^2) は捨てる
+    min_area: f64,
+    /// 上の色との境界で 1px 膨張させる
+    dilate: bool,
+    /// 細長い連結成分を線画 (stroke) にする
+    strokes: Option<stroke::StrokeOpts>,
 }
 
 /// 面積の大きい色から順に塗り重ねる。マスクの作り方は layers::layer_mask を参照。
-fn build_layers(q: &quantize::Quantized, w: usize, h: usize, prm: &Params, min_area: f64, dilate: bool, st: &mut Stats) -> Vec<Layer> {
+fn build_layers(q: &quantize::Quantized, w: usize, h: usize, prm: &Params, o: &LayerOpts, st: &mut Stats) -> Vec<Layer> {
     let mut layers = Vec::new();
     for (rank, &color) in q.palette.iter().enumerate() {
-        let mask = layers::layer_mask(&q.labels, rank as u8, w, h, dilate);
+        let mask = layers::layer_mask(&q.labels, rank as u8, w, h, o.dilate);
+        let (lines, mask) = match &o.strokes {
+            Some(o) => stroke::extract(&mask, w, h, prm, o, st),
+            None => (Vec::new(), mask),
+        };
         let mut shapes = Vec::new();
         for lp in trace::trace_loops(&mask, w, h) {
-            if lp.area.abs() < min_area {
+            if lp.area.abs() < o.min_area {
                 continue;
             }
             // 辺の中点列 = 階段状の境界の良い推定
@@ -282,8 +305,8 @@ fn build_layers(q: &quantize::Quantized, w: usize, h: usize, prm: &Params, min_a
                 .collect();
             shapes.push(fit::fit_loop(&pts, lp.area, prm, st));
         }
-        if !shapes.is_empty() {
-            layers.push(Layer { color, shapes });
+        if !shapes.is_empty() || !lines.is_empty() {
+            layers.push(Layer { color, shapes, strokes: lines });
         }
     }
     layers
@@ -292,13 +315,43 @@ fn build_layers(q: &quantize::Quantized, w: usize, h: usize, prm: &Params, min_a
 fn to_svg(layers: &[Layer], w: usize, h: usize, prec: u32, tol: f64) -> String {
     let mut s = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}">"#);
     for l in layers {
-        let mut pw = svgout::PathWriter::new(prec, tol);
-        for sh in &l.shapes {
-            pw.shape(sh);
+        if !l.shapes.is_empty() {
+            let mut pw = svgout::PathWriter::new(prec, tol);
+            for sh in &l.shapes {
+                pw.shape(sh);
+            }
+            s += &format!(r#"<path fill="{}" d="{}"/>"#, svgout::hex(l.color), pw.d);
         }
-        s += &format!(r#"<path fill="{}" d="{}"/>"#, svgout::hex(l.color), pw.d);
+        s += &stroke_paths(&l.strokes, &svgout::hex(l.color), prec, tol);
     }
     s + "</svg>"
+}
+
+/// 線画を、書き出す太さ (0.1px 刻み、prec ≥ 2 なら 0.01px) ごとに 1 つの <path> にまとめる。
+/// 太さが 2 種類以上なら、共通の属性を <g> にくくる
+fn stroke_paths(strokes: &[stroke::Stroke], color: &str, prec: u32, tol: f64) -> String {
+    let mut by_width: Vec<(String, svgout::PathWriter)> = Vec::new();
+    for st in strokes {
+        let wd = format!("{:.*}", prec.clamp(1, 2) as usize, st.width);
+        let wd = wd.trim_end_matches('0').trim_end_matches('.').to_string();
+        let k = match by_width.iter().position(|(w, _)| *w == wd) {
+            Some(k) => k,
+            None => {
+                by_width.push((wd, svgout::PathWriter::new(prec, tol)));
+                by_width.len() - 1
+            }
+        };
+        by_width[k].1.open(st.start, &st.segs);
+    }
+    let common = format!(r#"fill="none" stroke="{color}" stroke-linecap="round" stroke-linejoin="round""#);
+    match by_width.as_slice() {
+        [] => String::new(),
+        [(wd, pw)] => format!(r#"<path {common} stroke-width="{wd}" d="{}"/>"#, pw.d),
+        _ => {
+            let paths: String = by_width.iter().map(|(wd, pw)| format!(r#"<path stroke-width="{wd}" d="{}"/>"#, pw.d)).collect();
+            format!("<g {common}>{paths}</g>")
+        }
+    }
 }
 
 fn to_debug_svg(layers: &[Layer], w: usize, h: usize, base: &str) -> String {
@@ -323,6 +376,10 @@ fn to_debug_svg(layers: &[Layer], w: usize, h: usize, base: &str) -> String {
                     }
                 }
             }
+        }
+        for st in &l.strokes {
+            pw.open(st.start, &st.segs);
+            dots += &format!(r##"<circle cx="{:.2}" cy="{:.2}" r=".6" fill="#f80"/>"##, st.start.x, st.start.y);
         }
         s += &format!(r#"<path d="{}"/>"#, pw.d);
     }
@@ -377,17 +434,18 @@ fn gzip_len(s: &str) -> usize {
 }
 
 /// 画像 1 枚を、量子化 → 当てはめまで進める (既定値で)
-fn fit_default(orig: &[[u8; 3]], w: usize, h: usize) -> Vec<Layer> {
+fn fit_default(orig: &[[u8; 3]], w: usize, h: usize, strokes: bool) -> Vec<Layer> {
     let mut q = quantize::kmeans(orig, 8, 30, 1);
     layers::background_first(&mut q, w, h);
     layers::cleanup(&mut q.labels, orig, &q.palette, w, h, 4.0, 0.6);
     let prm = Params { tol: 1.0, corner_deg: 50.0 };
-    build_layers(&q, w, h, &prm, 4.0, true, &mut Stats::default())
+    let o = LayerOpts { min_area: 4.0, dilate: true, strokes: strokes.then(stroke::StrokeOpts::default) };
+    build_layers(&q, w, h, &prm, &o, &mut Stats::default())
 }
 
 /// 画像 1 枚を、量子化 → 当てはめ → 微分可能レンダリングまで進める (gen-data と bench 用、既定値で)
 fn prepare(orig: &[[u8; 3]], w: usize, h: usize, refine_iters: usize, target: &[[f32; 3]]) -> refine::Model {
-    let layers = fit_default(orig, w, h);
+    let layers = fit_default(orig, w, h, false);
     let ctx = refine::Ctx { w, h, target, prec: 1, tol: 1.0 };
     let mut m = refine::Model::from_layers(&layers);
     refine::optimize(&ctx, &mut m, refine_iters, 0.1, true, false, None);
@@ -550,20 +608,23 @@ fn main() {
         Cmd::Eval { image, svg, reference, scale, heatmap, goal } => {
             eval_one(&image, &svg, reference.as_deref(), scale, heatmap.as_deref(), &goal.goal())
         }
-        Cmd::EvalSet { n, seed, size, refine, lambda, scale, threads, extra, tsv, out_dir, goal_model, goal } => eval_set(&EvalSetOpts {
-            n,
-            seed,
-            size,
-            refine_iters: refine,
-            lambdas: lambda,
-            scale,
-            threads,
-            extra,
-            tsv,
-            out_dir,
-            goal_net: goal_model.as_deref().map(goalml::load_goal_model),
-            goal: goal.goal(),
-        }),
+        Cmd::EvalSet { n, seed, size, refine, lambda, scale, threads, extra, tsv, out_dir, goal_model, strokes, goal } => {
+            eval_set(&EvalSetOpts {
+                n,
+                seed,
+                size,
+                refine_iters: refine,
+                lambdas: lambda,
+                scale,
+                threads,
+                extra,
+                tsv,
+                out_dir,
+                goal_net: goal_model.as_deref().map(goalml::load_goal_model),
+                strokes,
+                goal: goal.goal(),
+            })
+        }
         Cmd::Score { manifest, goal, threads, tsv } => {
             score(&manifest, &goal.goal(), threads, tsv.as_deref());
         }
@@ -586,6 +647,7 @@ fn main() {
             min_area,
             thin,
             no_dilate,
+            strokes,
             refine,
             lr,
             lambda,
@@ -634,7 +696,8 @@ fn main() {
             for &t in &tols {
                 let prm = Params { tol: t, corner_deg: corner };
                 let mut st = Stats::default();
-                let mut layers = build_layers(&q, w, h, &prm, min_area, !no_dilate, &mut st);
+                let lo = LayerOpts { min_area, dilate: !no_dilate, strokes: strokes.then(stroke::StrokeOpts::default) };
+                let mut layers = build_layers(&q, w, h, &prm, &lo, &mut st);
                 let row = |label: &str, layers: &[Layer]| {
                     let svg = to_svg(layers, w, h, prec, t);
                     let out = render(&svg, w as u32, h as u32);
@@ -1259,6 +1322,8 @@ struct EvalSetOpts {
     tsv: Option<PathBuf>,
     out_dir: Option<PathBuf>,
     goal_net: Option<mlp::Mlp>,
+    /// fit で線画を stroke にする
+    strokes: bool,
     goal: eval::Goal,
 }
 
@@ -1291,7 +1356,7 @@ fn eval_image(orig: &[[u8; 3]], w: usize, h: usize, reference: Option<&str>, o: 
             svg,
         }
     };
-    let layers = fit_default(orig, w, h);
+    let layers = fit_default(orig, w, h, o.strokes);
     let mut res = vec![judge("fit".into(), to_svg(&layers, w, h, 1, 1.0))];
     let ctx = refine::Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
     let mut m = refine::Model::from_layers(&layers);
@@ -1470,7 +1535,7 @@ fn eval_set(o: &EvalSetOpts) {
             o.extra.len(),
             o.lambdas,
             if o.goal_net.is_some() { format!("、目標のモデルの余裕幅 {GOAL_MARGIN}") } else { String::new() }
-        );
+        ) + if o.strokes { "、線画は stroke" } else { "" };
         write_eval_dir(dir, &items, &res, &o.goal, &config);
     }
     if let Some(path) = &o.tsv {
@@ -1844,6 +1909,61 @@ mod tests {
         assert!(parse(&["bench-goal", "m", "--threads", "0"]).is_err());
         assert!(parse(&["vectorize", "a.png", "--refine", "100", "--goal", "--goal-model", "g.model", "--goal-margin", "0.5"]).is_ok());
         assert!(parse(&["vectorize", "a.png", "--goal-margin", "NaN"]).is_err());
+        assert!(parse(&["vectorize", "a.png", "--strokes", "--refine", "100", "--goal"]).is_ok());
+        assert!(parse(&["eval-set", "--strokes", "--out-dir", "d"]).is_ok());
+    }
+
+    /// 同じ太さ (書き出しの桁で) の線は 1 つの <path> にまとまり、太さが 2 種類以上なら共通の属性を <g> にくくる
+    #[test]
+    fn stroke_paths_group_by_width() {
+        let line = |x: f64, width: f64| stroke::Stroke { start: fit::p(x, 0.0), segs: vec![fit::Seg::Line(fit::p(x, 9.0))], width };
+        assert_eq!(stroke_paths(&[], "#000", 1, 0.0), "");
+        let one = stroke_paths(&[line(1.0, 2.04), line(3.0, 1.96)], "#000", 1, 0.0);
+        assert_eq!(one.matches("<path").count(), 1, "{one}");
+        assert!(one.contains(r#"stroke-width="2""#) && !one.contains("<g"), "{one}");
+        let two = stroke_paths(&[line(1.0, 2.0), line(3.0, 3.5), line(5.0, 2.0)], "#000", 1, 0.0);
+        assert!(two.starts_with("<g ") && two.ends_with("</g>"), "{two}");
+        assert_eq!(two.matches("<path").count(), 2, "{two}");
+        assert!(two.contains(r#"stroke-width="3.5""#), "{two}");
+    }
+
+    /// 線画は stroke になり、仕上げ (形と色の最適化) と簡約を通っても線のまま残る
+    #[test]
+    fn line_art_becomes_strokes() {
+        let (w, h) = (96, 64);
+        let src = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="#fff"/><path d="M10 50 C30 5 60 5 86 40" fill="none" stroke="#235" stroke-width="5" stroke-linecap="round"/></svg>"##
+        );
+        let orig = render(&src, w as u32, h as u32);
+        let n_strokes = |ls: &[Layer]| ls.iter().map(|l| l.strokes.len()).sum::<usize>();
+        let layers = fit_default(&orig, w, h, true);
+        assert_eq!(n_strokes(&layers), 1);
+        assert!(to_svg(&layers, w, h, 1, 1.0).contains("stroke-width"));
+        assert!(!to_svg(&fit_default(&orig, w, h, false), w, h, 1, 1.0).contains("stroke-width"));
+        // 線だけのレイヤも色の推定に入り、仕上げ・簡約の後も残る
+        let target = to_target(&orig);
+        let ctx = refine::Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
+        let mut m = refine::Model::from_layers(&layers);
+        refine::optimize(&ctx, &mut m, 20, 0.1, true, false, None);
+        let opts = refine::ReduceOpts {
+            lambda: 0.05,
+            local_iters: 10,
+            max_dev: 4.0,
+            lr: 0.1,
+            oracle: refine::Oracle::Render,
+            bytes: refine::ByteSource::Est,
+            goal: None,
+        };
+        refine::reduce(&ctx, &mut m, &opts, None);
+        let out = m.to_layers();
+        assert_eq!(n_strokes(&out), 1);
+        let line = out.iter().find(|l| !l.strokes.is_empty()).unwrap();
+        let d = line.color.iter().zip([0x22, 0x33, 0x55]).map(|(&a, b)| (a as i32 - b).abs()).max().unwrap();
+        assert!(d <= 24, "{:?}", line.color);
+        let palette = eval_palette(&orig);
+        let got = eval::compare(&orig, &render(&ctx.svg(&m, 1), w as u32, h as u32), w, h, &palette, 1);
+        // 線の輪郭も仕上げで合わせるので、輪郭のずれは画素の 1/10 未満になる
+        assert!(got.repro > 0.96 && got.edge_dist < 0.08, "{} {}", got.repro, got.edge_dist);
     }
 
     /// 既にあるモデルは --force が無ければ上書きしない。書き出しは置き換えで、一時ファイルを残さない
