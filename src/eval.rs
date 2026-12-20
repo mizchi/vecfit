@@ -7,7 +7,7 @@
 //! - 色の領域: ラベルの一致率と、色ごとの面積のずれ
 
 /// 2 枚の画像の比較結果
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Metrics {
     /// RGB (0〜255) の PSNR [dB]
     pub psnr: f64,
@@ -55,6 +55,59 @@ impl Metrics {
             ("label_agree", self.label_agree),
             ("area_err", self.area_err),
         ]
+    }
+}
+
+/// 目標: 出力が満たすべきズレの上限。実装によらず、出力 SVG と元画像だけから判定する (docs/eval.md の「目標」)。
+/// 目標を満たした出力のうち、バイト数が小さいほど良い
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Goal {
+    /// 再現度 (ΔE00 ≤ 2 の画素の割合) の下限
+    pub min_repro: f64,
+    /// はっきり違う画素 (ΔE00 > 10) の割合の上限
+    pub max_bad: f64,
+    /// 輪郭のずれの平均の上限 [画素]
+    pub max_dist: f64,
+    /// 輪郭のずれの最大の上限 [画素] (図形の欠けや余分な図形を捕まえる)
+    pub max_edge: f64,
+}
+
+impl Default for Goal {
+    fn default() -> Self {
+        Goal { min_repro: 0.98, max_bad: 0.005, max_dist: 0.10, max_edge: 2.0 }
+    }
+}
+
+impl Goal {
+    /// 満たしていない条件の説明 (空なら合格)
+    pub fn violations(&self, m: &Metrics) -> Vec<String> {
+        let mut v = Vec::new();
+        if m.repro < self.min_repro {
+            v.push(format!("再現度 {:.2}% < {:.2}%", m.repro * 100.0, self.min_repro * 100.0));
+        }
+        if m.bad > self.max_bad {
+            v.push(format!("はっきり違う {:.2}% > {:.2}%", m.bad * 100.0, self.max_bad * 100.0));
+        }
+        if m.edge_dist > self.max_dist {
+            v.push(format!("輪郭のずれ平均 {:.3}px > {:.3}px", m.edge_dist, self.max_dist));
+        }
+        if m.edge_max > self.max_edge {
+            v.push(format!("輪郭のずれ最大 {:.2}px > {:.2}px", m.edge_max, self.max_edge));
+        }
+        v
+    }
+
+    pub fn passes(&self, m: &Metrics) -> bool {
+        self.violations(m).is_empty()
+    }
+
+    /// 目標からのはみ出しの大きさ: 条件ごとの (超過分 / 上限) の和。満たしていれば 0
+    pub fn excess(&self, m: &Metrics) -> f64 {
+        let over = |v: f64, lim: f64| ((v - lim) / lim.max(1e-9)).max(0.0);
+        over(1.0 - m.repro, 1.0 - self.min_repro)
+            + over(m.bad, self.max_bad)
+            + over(m.edge_dist, self.max_dist)
+            + over(m.edge_max, self.max_edge)
     }
 }
 
@@ -457,6 +510,37 @@ mod tests {
         let s = ssim(&a, &noisy, 24, 24);
         assert!(s < 0.95 && s > 0.0, "{s}");
         assert!((ssim(&noisy, &a, 24, 24) - s).abs() < 1e-12);
+    }
+
+    #[test]
+    fn goal_checks_each_limit() {
+        let pal = [[255, 255, 255], [30, 90, 200]];
+        let a = stripe(32, 24, 10, pal[1]);
+        let g = Goal::default();
+        assert!(g.passes(&compare(&a, &a, 32, 24, &pal, 1)));
+        // 3 画素ずれ: 再現度・はっきり違う・輪郭のずれ (平均と最大) のすべてに引っかかる
+        let m3 = compare(&a, &stripe(32, 24, 13, pal[1]), 32, 24, &pal, 1);
+        assert_eq!(g.violations(&m3).len(), 4, "{:?}", g.violations(&m3));
+        // 上限を緩めれば合格する
+        let loose = Goal { min_repro: 0.5, max_bad: 0.5, max_dist: 5.0, max_edge: 5.0 };
+        assert!(loose.passes(&m3));
+        // はみ出しは、満たせば 0、ずれが大きいほど大きい
+        assert_eq!(g.excess(&compare(&a, &a, 32, 24, &pal, 1)), 0.0);
+        assert_eq!(loose.excess(&m3), 0.0);
+        let m1 = compare(&a, &stripe(32, 24, 11, pal[1]), 32, 24, &pal, 1);
+        assert!(g.excess(&m3) > g.excess(&m1) && g.excess(&m1) > 0.0, "{} {}", g.excess(&m3), g.excess(&m1));
+        // 条件ごとに独立に効く
+        for (i, tight) in [
+            Goal { min_repro: 0.95, ..loose },
+            Goal { max_bad: 0.01, ..loose },
+            Goal { max_dist: 2.0, ..loose },
+            Goal { max_edge: 2.0, ..loose },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(tight.violations(&m3).len(), 1, "条件 {i}");
+        }
     }
 
     #[test]
