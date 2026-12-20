@@ -44,6 +44,9 @@ impl Default for StrokeOpts {
     }
 }
 
+/// 短い成分 (骨格の長さが太さの 3 倍未満) を線にするときの、はみ出し・欠けの最大の幅の上限 [px]
+const SHORT_MAX_DEV: f64 = 1.0;
+
 /// 8 近傍 (時計回り、上から)
 const NB: [(i32, i32); 8] = [(0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1)];
 
@@ -518,8 +521,11 @@ fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut 
     }
     dts.sort_by(f64::total_cmp);
     let w0 = (2.0 * dts[dts.len() / 2] - 1.0).max(1.0);
-    // 細長くない (骨格の長さが太さの 3 倍に満たない) 成分は、点や塊なので塗りのまま
-    if (dts.len() as f64) < 3.0 * w0 {
+    // 短い成分 (骨格の長さが太さの 3 倍に満たない): 点や塊か、両端が丸い短い線 (アイコンの「M10 2v2」など)。
+    // 細線化は両端から太さの半分ずつ削るので、長さが太さほどの線でも骨格は太さの半分ほどになる。
+    // 短い線は、ずれの上限を SHORT_MAX_DEV に絞って通す (小さい長方形の角は丸い端から 1.7px ほど外れ、塗りのまま残る)
+    let short = (dts.len() as f64) < 3.0 * w0;
+    if (dts.len() as f64) < 0.5 * w0 {
         return None;
     }
     let es = prune(edges(&sk, &g), w0.max(3.0), &dt, &g);
@@ -569,7 +575,8 @@ fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut 
         }
     }
     let (agree, dev) = agreement(&rasterize(&strokes, best.1, &g), &local, g.w, g.h);
-    if agree < o.min_agree || dev > o.max_dev.max(o.max_dev_ratio * best.1) {
+    let max_dev = if short { SHORT_MAX_DEV } else { o.max_dev.max(o.max_dev_ratio * best.1) };
+    if agree < o.min_agree || dev > max_dev {
         return None;
     }
     st.lines += st_local.lines;
@@ -689,6 +696,32 @@ mod tests {
         let prm = Params { tol: 1.0, corner_deg: 50.0 };
         let (strokes, rest) = extract(&mask, w as usize, h as usize, &prm, &StrokeOpts::default(), &mut Stats::default());
         assert!(!strokes.is_empty() && !rest.iter().any(|&v| v), "{strokes:?}");
+    }
+
+    /// 両端が丸い短い線 (長さが太さほど) は線になり、同じくらいの大きさの長方形・円は塗りのまま残る
+    #[test]
+    fn short_round_capped_lines_pass_but_small_boxes_stay_fills() {
+        let (w, h) = (40, 40);
+        let prm = Params { tol: 1.0, corner_deg: 50.0 };
+        let run = |body: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="#fff"/>{body}</svg>"##
+            );
+            let mask: Vec<bool> = crate::render(&svg, w, h).iter().map(|c| c[0] < 128).collect();
+            extract(&mask, w as usize, h as usize, &prm, &StrokeOpts::default(), &mut Stats::default()).0
+        };
+        for (d, sw) in [("M20 12v8", 8), ("M14 20h12", 6), ("M16 14l8 8", 8)] {
+            let s = run(&format!(r##"<path d="{d}" stroke="#000" stroke-width="{sw}" stroke-linecap="round"/>"##));
+            assert_eq!(s.len(), 1, "{d}");
+            assert!((s[0].width - sw as f64).abs() <= 0.75, "{d}: {}", s[0].width);
+        }
+        for body in [
+            r##"<rect x="16" y="10" width="8" height="18"/>"##,
+            r##"<rect x="12" y="16" width="16" height="8"/>"##,
+            r##"<circle cx="20" cy="20" r="6"/>"##,
+        ] {
+            assert!(run(body).is_empty(), "{body}");
+        }
     }
 
     /// 2.5〜4px の細い線は、縁のアンチエイリアスの拾い方 (マスクのしきい値) によらず線になる

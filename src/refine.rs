@@ -465,7 +465,7 @@ fn gradient(ctx: &Ctx, m: &Model, rend: &[[f32; 3]]) -> Vec<f64> {
 }
 
 /// 線 1 本の、制御点ごとの勾配。太さの勾配は gw に足す。
-/// 線の輪郭は中心線を左右に太さの半分ずらした 2 本と、両端の半円 (round cap)。
+/// 線の輪郭は中心線を左右に太さの半分ずらした 2 本と、両端の半円 (round cap)、区間の継ぎ目で向きが変わる所の円弧 (round join)。
 /// 中心線の点を δ 動かすと輪郭も δ 動き、太さを δ 増やすと輪郭は外向きに δ/2 動く
 fn stroke_gradient(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], s: &Stroke, gw: &mut f64) -> Vec<P> {
     let cps = stroke_cps(s);
@@ -475,6 +475,7 @@ fn stroke_gradient(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], s: &Stroke, gw: 
     let mut w = [0.0; 4];
     let mut a = 0; // 区間の始点の番号
     let (mut t0, mut t1) = (None, None); // 始点・終点での進行方向
+    let mut joints: Vec<(usize, P, P)> = Vec::new(); // 継ぎ目 (制御点の番号, 入る向き, 出る向き)
     for sg in &s.segs {
         let k = match sg {
             Seg::Line(_) => 1,
@@ -488,6 +489,9 @@ fn stroke_gradient(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], s: &Stroke, gw: 
             let d = bezier(&cp, t, &mut [0.0; 4]).1;
             if d.len() > 1e-9 { d.norm() } else { (cp[k] - cp[0]).norm() }
         };
+        if let Some(prev) = t1 {
+            joints.push((idx[0], prev, tan(0.0)));
+        }
         t0.get_or_insert_with(|| tan(0.0));
         t1 = Some(tan(1.0));
         let len: f64 = cp.windows(2).map(|a| (a[1] - a[0]).len()).sum();
@@ -510,6 +514,27 @@ fn stroke_gradient(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], s: &Stroke, gw: 
             }
             for (j, &pi) in idx.iter().enumerate() {
                 gp[pi] = gp[pi] + f * w[j];
+            }
+        }
+    }
+    // 継ぎ目の円弧: 向きが θ 変わる所では、外側の輪郭は継ぎ目を中心とする半径 hw、角 θ の円弧。
+    // 継ぎ目の点を δ 動かすと円弧も δ 動く。内側の円弧は線の中に隠れて勾配 0 なので、両側とも足してよい
+    for &(pi, ta, tb) in &joints {
+        let (na, nb) = (p(ta.y, -ta.x), p(tb.y, -tb.x));
+        let th = na.cross(nb).atan2(na.dot(nb));
+        if th.abs() < 0.05 {
+            continue;
+        }
+        let ns = ((th.abs() * hw / STEP).ceil() as usize).max(2);
+        let dphi = th / ns as f64;
+        for side in [1.0, -1.0] {
+            for j in 0..ns {
+                let (c, sn) = (((j as f64 + 0.5) * dphi).cos(), ((j as f64 + 0.5) * dphi).sin());
+                let n = p(na.x * c - na.y * sn, na.x * sn + na.y * c) * side;
+                if let Some(e) = edge_term_in(ctx, rend, col, cps[pi] + n * hw, n, ein) {
+                    gp[pi] = gp[pi] + n * (e * hw * dphi.abs());
+                    *gw += 0.5 * e * hw * dphi.abs();
+                }
             }
         }
     }
@@ -725,26 +750,92 @@ fn merge_stroke_at(s: &Stroke, j: usize) -> Option<(Stroke, f64)> {
 }
 
 /// 線の区間 j を、t = 1/2 で 2 つに分けた線 (de Casteljau。形は変わらない)
-fn split_stroke_at(s: &Stroke, j: usize) -> Stroke {
-    let cp = stroke_seg_cp(s, j);
-    let mid = |a: P, b: P| (a + b) * 0.5;
-    let halves = match *cp.as_slice() {
-        [a, b] => [Seg::Line(mid(a, b)), Seg::Line(b)],
+/// 区間 (制御点の列) を t で 2 つに分ける (de Casteljau)。前半の区間 (始点は元の始点) と、後半の制御点の列
+fn cut_seg(cp: &[P], t: f64) -> (Seg, Vec<P>) {
+    let lerp = |a: P, b: P| a + (b - a) * t;
+    match *cp {
+        [a, b] => {
+            let m = lerp(a, b);
+            (Seg::Line(m), vec![m, b])
+        }
         [a, c, b] => {
-            let (ac, cb) = (mid(a, c), mid(c, b));
-            [Seg::Quad(ac, mid(ac, cb)), Seg::Quad(cb, b)]
+            let (ac, cb) = (lerp(a, c), lerp(c, b));
+            let m = lerp(ac, cb);
+            (Seg::Quad(ac, m), vec![m, cb, b])
         }
         [a, c1, c2, b] => {
-            let (p01, p12, p23) = (mid(a, c1), mid(c1, c2), mid(c2, b));
-            let (p012, p123) = (mid(p01, p12), mid(p12, p23));
-            let m = mid(p012, p123);
-            [Seg::Cubic(p01, p012, m), Seg::Cubic(p123, p23, b)]
+            let (p01, p12, p23) = (lerp(a, c1), lerp(c1, c2), lerp(c2, b));
+            let (p012, p123) = (lerp(p01, p12), lerp(p12, p23));
+            let m = lerp(p012, p123);
+            (Seg::Cubic(p01, p012, m), vec![m, p123, p23, b])
         }
         _ => unreachable!(),
-    };
+    }
+}
+
+/// 制御点の列 (始点を除く) を区間にする
+fn seg_of(cp: &[P]) -> Seg {
+    match *cp {
+        [_, b] => Seg::Line(b),
+        [_, c, b] => Seg::Quad(c, b),
+        [_, c1, c2, b] => Seg::Cubic(c1, c2, b),
+        _ => unreachable!(),
+    }
+}
+
+fn split_stroke_at(s: &Stroke, j: usize, parts: usize) -> Stroke {
+    let mut cp = stroke_seg_cp(s, j);
+    let mut out = Vec::with_capacity(parts);
+    for k in 0..parts - 1 {
+        let (seg, rest) = cut_seg(&cp, 1.0 / (parts - k) as f64);
+        out.push(seg);
+        cp = rest;
+    }
+    out.push(seg_of(&cp));
     let mut segs = s.segs.clone();
-    segs.splice(j..=j, halves);
+    segs.splice(j..=j, out);
     Stroke { segs, ..s.clone() }
+}
+
+/// 区間の上で、点 v からの距離が d になる媒介変数 (v は区間の端。from_end なら終点)。端から単調に離れるとみなして二分法で探す
+fn param_at_dist(cp: &[P], d: f64, from_end: bool) -> f64 {
+    let v = if from_end { cp[cp.len() - 1] } else { cp[0] };
+    let mut w = [0.0; 4];
+    let (mut near, mut far) = if from_end { (1.0, 0.0) } else { (0.0, 1.0) };
+    for _ in 0..30 {
+        let mid = (near + far) / 2.0;
+        if (bezier(cp, mid, &mut w).0 - v).len() < d {
+            near = mid;
+        } else {
+            far = mid;
+        }
+    }
+    (near + far) / 2.0
+}
+
+/// 線の区間 j-1 と j の継ぎ目 (向きが変わる角) を丸める: 両側を継ぎ目から d (太さの半分、短い区間ではその 0.4 倍まで) 手前で切り、
+/// 両側の向きに接する 3 次ベジェ (90° なら半径 d の 4 分円に近い) でつなぐ。継ぎ目が無ければ None
+fn fillet_stroke_at(s: &Stroke, j: usize) -> Option<Stroke> {
+    if j == 0 || j >= s.segs.len() {
+        return None;
+    }
+    let (ca, cb) = (stroke_seg_cp(s, j - 1), stroke_seg_cp(s, j));
+    let chord = |cp: &[P]| (cp[cp.len() - 1] - cp[0]).len();
+    let d = (s.width / 2.0).min(0.4 * chord(&ca)).min(0.4 * chord(&cb));
+    if d < 0.5 {
+        return None;
+    }
+    let (head, _) = cut_seg(&ca, param_at_dist(&ca, d, true));
+    let (_, tail) = cut_seg(&cb, param_at_dist(&cb, d, false));
+    let (a, b) = (seg_end(&head), tail[0]);
+    let (ta, tb) = (cp_tangent(&ca, true), cp_tangent(&cb, false));
+    let th = ta.dot(tb).clamp(-1.0, 1.0).acos();
+    // 角 th の円弧を 3 次ベジェで近似する制御点の長さ (半径 r = d / tan(th/2))
+    let k = 4.0 / 3.0 * (th / 4.0).tan() * d / (th / 2.0).tan().max(1e-6);
+    let mut segs = s.segs[..j - 1].to_vec();
+    segs.extend([head, Seg::Cubic(a + ta * k, b - tb * k, b), seg_of(&tail)]);
+    segs.extend_from_slice(&s.segs[j + 1..]);
+    Some(Stroke { segs, ..s.clone() })
 }
 
 fn stroke_is_integral(s: &Stroke) -> bool {
@@ -828,6 +919,8 @@ pub struct ReduceStats {
     pub curved: usize,
     /// 採用した線の候補 (統合・局所最適化・丸め)
     pub strokes: usize,
+    /// 輪郭に戻した楕円
+    pub unellipsed: usize,
 }
 
 /// 候補の採否をどう決めるか
@@ -1035,11 +1128,18 @@ enum Cand {
     StrokeMerge(usize),
     /// 線を局所最適化するだけ (目標を満たしていない間だけ。精度を上げて目標に近づける)
     StrokePolish,
-    /// 線の区間 j を中点で 2 つに分けてから局所最適化する (目標を満たしていない間だけ。
-    /// 分けた時点では形は変わらず、動かせる制御点が増える)
-    StrokeSplit(usize),
+    /// 線の区間 j を、媒介変数で等分して k 個 (2 か 3) に分けてから局所最適化する (目標を満たしていない間だけ。
+    /// 分けた時点では形は変わらず、動かせる制御点が増える)。
+    /// 3 つに分けるのは、角・直線・角を 1 本で表している区間 (角の丸い長方形の辺) を、角ごとに分けるため
+    StrokeSplit(usize, usize),
+    /// 線の区間 j-1 と j の継ぎ目の角を丸めてから局所最適化する (目標を満たしていない間だけ)。
+    /// 継ぎ目の角は局所最適化では丸まらない (角の丸い線画の角を、尖った継ぎ目と round join で表してしまう)
+    StrokeFillet(usize),
     /// 線の座標を整数に丸める
     StrokeRound,
+    /// 楕円を 3 次ベジェ 8 本の輪郭に戻してから局所最適化する (目標モードで目標を満たしていない間だけ)。
+    /// 当てはめでは、角の丸い長方形 (両端が半円の線など) も許容誤差内なら楕円になり、仕上げでは楕円のまま形を変えられない
+    Unellipse,
 }
 
 /// 予測した ΔJ が損益分岐点からどれだけ離れているか (asinh(ΔSSE) の空間)。負なら J が下がる見込み。
@@ -1075,7 +1175,11 @@ impl Cand {
     }
     /// 線の候補か (特徴量を作らず、予測で絞らず、学習データに記録しない)
     fn is_stroke(self) -> bool {
-        matches!(self, Cand::StrokeMerge(_) | Cand::StrokePolish | Cand::StrokeSplit(_) | Cand::StrokeRound)
+        matches!(self, Cand::StrokeMerge(_) | Cand::StrokePolish | Cand::StrokeSplit(..) | Cand::StrokeFillet(_) | Cand::StrokeRound)
+    }
+    /// 描画だけで確かめる候補か (特徴量を作らず、予測で絞らず、学習データに記録しない)。線の候補と楕円の戻し
+    fn render_only(self) -> bool {
+        self.is_stroke() || matches!(self, Cand::Unellipse)
     }
     /// 候補が書き換える部分。i は図形または線の番号
     fn part(self, li: usize, i: usize) -> Part {
@@ -1094,8 +1198,10 @@ impl Cand {
             Cand::Round => "round",
             Cand::StrokeMerge(_) => "stroke_merge",
             Cand::StrokePolish => "stroke_polish",
-            Cand::StrokeSplit(_) => "stroke_split",
+            Cand::StrokeSplit(..) => "stroke_split",
+            Cand::StrokeFillet(_) => "stroke_fillet",
             Cand::StrokeRound => "stroke_round",
+            Cand::Unellipse => "unellipse",
         }
     }
     fn id(self, li: usize, si: usize) -> String {
@@ -1106,8 +1212,10 @@ impl Cand {
             Cand::Round => format!("{li}/{si}/round"),
             Cand::StrokeMerge(j) => format!("{li}/s{si}/merge:{j}"),
             Cand::StrokePolish => format!("{li}/s{si}/polish"),
-            Cand::StrokeSplit(j) => format!("{li}/s{si}/split:{j}"),
+            Cand::StrokeSplit(j, k) => format!("{li}/s{si}/split:{j}/{k}"),
+            Cand::StrokeFillet(j) => format!("{li}/s{si}/fillet:{j}"),
             Cand::StrokeRound => format!("{li}/s{si}/round"),
+            Cand::Unellipse => format!("{li}/{si}/unellipse"),
         }
     }
 }
@@ -1210,8 +1318,8 @@ fn cand_features(ctx: &Ctx, rend: &[[f32; 3]], m: &Model, (li, si, kind): (usize
         Cand::Curve(_, k) => (k as f64, [0.0, 1.0, 0.0, 0.0]),
         Cand::Remove => (0.0, [0.0, 0.0, 1.0, 0.0]),
         Cand::Round => (0.0, [0.0, 0.0, 0.0, 1.0]),
-        Cand::StrokeMerge(_) | Cand::StrokePolish | Cand::StrokeSplit(_) | Cand::StrokeRound => {
-            unreachable!("線の候補には特徴量を作らない")
+        Cand::StrokeMerge(_) | Cand::StrokePolish | Cand::StrokeSplit(..) | Cand::StrokeFillet(_) | Cand::StrokeRound | Cand::Unellipse => {
+            unreachable!("描画だけで確かめる候補には特徴量を作らない")
         }
     };
     vec![
@@ -1243,17 +1351,34 @@ fn apply(m: &Model, li: usize, si: usize, kind: Cand) -> Option<Model> {
         Cand::Round => round_shape(&mut t.shapes[li][si]),
         Cand::StrokeMerge(j) => t.strokes[li][si] = merge_stroke_at(&m.strokes[li][si], j)?.0,
         Cand::StrokePolish => {}
-        Cand::StrokeSplit(j) => t.strokes[li][si] = split_stroke_at(&m.strokes[li][si], j),
+        Cand::StrokeSplit(j, k) => t.strokes[li][si] = split_stroke_at(&m.strokes[li][si], j, k),
+        Cand::StrokeFillet(j) => t.strokes[li][si] = fillet_stroke_at(&m.strokes[li][si], j)?,
         Cand::StrokeRound => round_stroke(&mut t.strokes[li][si]),
+        Cand::Unellipse => t.shapes[li][si] = ellipse_path(&m.shapes[li][si])?,
     }
     Some(t)
+}
+
+/// 楕円を、同じ向きに回る 3 次ベジェ 8 本の閉じた輪郭にする (楕円でなければ None)
+fn ellipse_path(sh: &MShape) -> Option<MShape> {
+    let MShape::Ellipse { v: [cx, cy, rx, ry, th], sweep } = *sh else { return None };
+    const N: usize = 8;
+    let (cs, sn) = (th.cos(), th.sin());
+    let rot = |q: P| p(q.x * cs - q.y * sn, q.x * sn + q.y * cs);
+    let dphi = if sweep { 1.0 } else { -1.0 } * std::f64::consts::TAU / N as f64;
+    let at = |k: usize| p(cx, cy) + rot(p(rx * (k as f64 * dphi).cos(), ry * (k as f64 * dphi).sin()));
+    let tangent = |k: usize| rot(p(-rx * (k as f64 * dphi).sin(), ry * (k as f64 * dphi).cos()));
+    // 角 Δ の弧を 3 次ベジェで近似するときの、接線方向の制御点の長さ
+    let kk = 4.0 / 3.0 * (dphi / 4.0).tan();
+    let segs = (0..N).map(|k| Seg::Cubic(at(k) + tangent(k) * kk, at(k + 1) - tangent(k + 1) * kk, at((k + 1) % N))).collect();
+    Some(to_mshape(&Shape::Path { start: at(0), segs }))
 }
 
 /// 候補 (区間の統合・曲線化、小さい図形の削除、座標の丸め) を、
 /// 目的関数 J = SSE + λ·bytes が下がる限り貪欲に採用する (Optimize & Reduce 風)。
 /// log を渡すと、描画で確かめた候補ごとに (特徴量, 実際の ΔSSE) を記録する (学習データ用)。
 pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec<Sample>>) -> ReduceStats {
-    let mut st = ReduceStats { tried: 0, predicted: 0, merged: 0, removed: 0, rounded: 0, curved: 0, strokes: 0 };
+    let mut st = ReduceStats { tried: 0, predicted: 0, merged: 0, removed: 0, rounded: 0, curved: 0, strokes: 0, unellipsed: 0 };
     let (mut j_cur, mut sse_cur, mut bytes_cur) = ctx.objective(m, o.lambda);
     // 目標モード: 今のモデルの目標の指標と、目標からのはみ出し。(はみ出し, bytes) の辞書式順で小さくなる変更を採用する
     let mut m_cur = o.goal.as_ref().map(|g| g.measure(ctx, m));
@@ -1297,6 +1422,9 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                 if !is_integral(sh) {
                     cand.push((0.5, li, si, Cand::Round));
                 }
+                if matches!(sh, MShape::Ellipse { .. }) && o.goal.is_some() && excess_cur > 0.0 && o.local_iters > 0 {
+                    cand.push((-0.75, li, si, Cand::Unellipse));
+                }
             }
         }
         // 線の候補 (目標モードだけ)。統合・丸めで小さくし、目標を満たしていない間は局所最適化で精度を上げる
@@ -1315,7 +1443,15 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                         // 局所最適化だけで足りなければ、区間を増やして動かす (長い区間から)
                         for j in 0..s.segs.len() {
                             let len: f64 = stroke_seg_cp(s, j).windows(2).map(|a| (a[1] - a[0]).len()).sum();
-                            cand.push((-0.5 - 1e-3 * len.min(400.0), li, k, Cand::StrokeSplit(j)));
+                            cand.push((-0.5 - 1e-3 * len.min(400.0), li, k, Cand::StrokeSplit(j, 2)));
+                            cand.push((-0.4 - 1e-3 * len.min(400.0), li, k, Cand::StrokeSplit(j, 3)));
+                        }
+                        // 角 (向きが SMOOTH_DEG 以上変わる継ぎ目) を丸める
+                        for j in 1..s.segs.len() {
+                            let (ta, tb) = (cp_tangent(&stroke_seg_cp(s, j - 1), true), cp_tangent(&stroke_seg_cp(s, j), false));
+                            if turn_deg(ta, tb) >= SMOOTH_DEG {
+                                cand.push((-0.6, li, k, Cand::StrokeFillet(j)));
+                            }
                         }
                     }
                     if !stroke_is_integral(s) {
@@ -1331,7 +1467,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
             let margin = if let Oracle::Filter(_, d) = o.oracle { d } else { 0.0 };
             let mut scored = Vec::new();
             for &(prio, li, si, kind) in &cand {
-                if kind.is_stroke() {
+                if kind.render_only() {
                     scored.push((prio, li, si, kind));
                     continue;
                 }
@@ -1351,7 +1487,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
             && excess_cur == 0.0
         {
             cand.retain(|&(_, li, si, kind)| {
-                if kind.is_stroke() {
+                if kind.render_only() {
                     return true;
                 }
                 let Some(trial) = apply(m, li, si, kind) else { return false };
@@ -1374,7 +1510,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
             let Some(mut trial) = apply(m, li, si, kind) else { continue };
             if let Oracle::Trust(net) = o.oracle
                 && accepted > 0
-                && !kind.is_stroke()
+                && !kind.render_only()
             {
                 // 同じ巡で先に採用した変更が、重なりやバイト数を変えているかもしれない。今のモデルで予測し直す
                 let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
@@ -1384,7 +1520,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                     continue;
                 }
             }
-            let feat = (log.is_some() && !kind.is_stroke()).then(|| {
+            let feat = (log.is_some() && !kind.render_only()).then(|| {
                 let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
                 cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes)
             });
@@ -1395,7 +1531,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                 }
             }
             // render / filter は描画で測った (J, SSE, bytes) を持つ。trust は測らない
-            let measured = if matches!(o.oracle, Oracle::Trust(_)) && o.goal.is_none() && !kind.is_stroke() {
+            let measured = if matches!(o.oracle, Oracle::Trust(_)) && o.goal.is_none() && !kind.render_only() {
                 None
             } else {
                 st.tried += 1;
@@ -1487,7 +1623,10 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                     st.removed += 1;
                     break; // インデックスがずれるので候補を作り直す
                 }
-                Cand::StrokeMerge(_) | Cand::StrokePolish | Cand::StrokeSplit(_) | Cand::StrokeRound => st.strokes += 1,
+                Cand::StrokeMerge(_) | Cand::StrokePolish | Cand::StrokeSplit(..) | Cand::StrokeFillet(_) | Cand::StrokeRound => {
+                    st.strokes += 1
+                }
+                Cand::Unellipse => st.unellipsed += 1,
             }
         }
         if accepted == 0 {
@@ -1566,8 +1705,16 @@ mod tests {
         let (m, dev) = merge_stroke_at(&arc, 1).unwrap();
         assert!(matches!(m.segs.as_slice(), [Seg::Cubic(..)]) && dev < 1.0, "{dev}");
         // 中点で分けても形は変わらず、分けてから統合すると元に戻る
-        let sp = split_stroke_at(&arc, 0);
+        let sp = split_stroke_at(&arc, 0, 2);
         assert_eq!(sp.segs.len(), 3);
+        // 3 つに分けても形は変わらない (分けた点が元の曲線の上にある)
+        let sp3 = split_stroke_at(&arc, 1, 3);
+        assert_eq!(sp3.segs.len(), 4);
+        let mut w = [0.0; 4];
+        for (t, q) in [(1.0 / 3.0, &sp3.segs[1]), (2.0 / 3.0, &sp3.segs[2])] {
+            let Seg::Cubic(_, _, e) = q else { panic!("{q:?}") };
+            assert!((bezier(&stroke_seg_cp(&arc, 1), t, &mut w).0 - *e).len() < 1e-9, "{t}");
+        }
         let pts = |s: &Stroke| (0..s.segs.len()).flat_map(|j| cp_points(&stroke_seg_cp(s, j))).collect::<Vec<P>>();
         let near = |q: P, s: &Stroke| pts(s).iter().map(|&r| (r - q).len()).fold(f64::INFINITY, f64::min);
         assert!(pts(&sp).iter().all(|&q| near(q, &arc) < 0.3));
@@ -1576,6 +1723,46 @@ mod tests {
         let mut r = arc.clone();
         round_stroke(&mut r);
         assert!(stroke_is_integral(&r) && !stroke_is_integral(&arc) && r.width == 3.0);
+    }
+
+    /// 直角の継ぎ目を丸めると、継ぎ目から太さの半分手前で切った 2 点を、両側に接する 3 次ベジェ (4 分円に近い) でつなぐ
+    #[test]
+    fn stroke_fillet_rounds_corner() {
+        let st = Stroke { start: p(0.0, 0.0), segs: vec![Seg::Line(p(20.0, 0.0)), Seg::Line(p(20.0, 20.0))], width: 8.0 };
+        let f = fillet_stroke_at(&st, 1).unwrap();
+        let [Seg::Line(a), Seg::Cubic(c1, c2, b), Seg::Line(e)] = f.segs.as_slice() else { panic!("{f:?}") };
+        assert!((*a - p(16.0, 0.0)).len() < 1e-6 && (*b - p(20.0, 4.0)).len() < 1e-6 && (*e - p(20.0, 20.0)).len() < 1e-6, "{f:?}");
+        // 接線は両側の直線と同じ向きで、中点は半径 4 の 4 分円の上
+        assert!(c1.y.abs() < 1e-9 && c1.x > a.x && (c2.x - 20.0).abs() < 1e-9 && c2.y < b.y);
+        let mut w = [0.0; 4];
+        let mid = bezier(&[*a, *c1, *c2, *b], 0.5, &mut w).0;
+        assert!(((mid - p(16.0, 4.0)).len() - 4.0).abs() < 0.01, "{mid:?}");
+        assert!(fillet_stroke_at(&st, 0).is_none() && fillet_stroke_at(&st, 2).is_none());
+    }
+
+    /// 楕円を輪郭に戻しても、形 (境界) と回る向きは変わらない
+    #[test]
+    fn ellipse_path_keeps_shape_and_orientation() {
+        for sweep in [true, false] {
+            let e = MShape::Ellipse { v: [16.0, 12.0, 8.0, 4.0, 0.4], sweep };
+            let path = ellipse_path(&e).unwrap();
+            let MShape::Path { segs, .. } = &path else { panic!() };
+            assert_eq!(segs.len(), 8);
+            let on_ellipse = |q: P| {
+                let d = q - p(16.0, 12.0);
+                let (c, s) = (0.4f64.cos(), 0.4f64.sin());
+                let u = p(d.x * c + d.y * s, -d.x * s + d.y * c);
+                ((u.x / 8.0).powi(2) + (u.y / 4.0).powi(2)).sqrt()
+            };
+            for (q, _, _) in boundary_samples(&path, None) {
+                assert!((on_ellipse(q) - 1.0).abs() < 2e-3, "{q:?}");
+            }
+            assert!((shape_area(&path) - shape_area(&e)).abs() < 0.05 * shape_area(&e));
+            // 向き: 法線が楕円の外と内のどちらを向くかが、楕円のときと同じ (塗りの勾配の符号と、穴かどうかが変わらない)
+            let outward = |sh: &MShape| boundary_samples(sh, None).iter().all(|&(q, n, _)| on_ellipse(q + n) > 1.0);
+            let inward = |sh: &MShape| boundary_samples(sh, None).iter().all(|&(q, n, _)| on_ellipse(q + n) < 1.0);
+            assert!((outward(&path) && outward(&e)) || (inward(&path) && inward(&e)), "{sweep}");
+        }
     }
 
     /// 図形 1 つの局所最適化 (簡約で使う) は、線の制御点も太さも変えない (太さをそろえるのは全体の仕上げだけ)
