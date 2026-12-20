@@ -235,7 +235,7 @@ enum Cmd {
         /// 目標のモデル (train-goal で作る)。あれば、目標モードの簡約を予測で絞った段階 (reduce 目標 予測) も並べる
         #[arg(long)]
         goal_model: Option<PathBuf>,
-        /// fit で、細長い領域 (線画) を中心線と太さ (SVG の stroke) で表す
+        /// 細長い領域 (線画) を中心線と太さ (SVG の stroke) で表した段階 (fit 線, refine 線, reduce 目標 線) も並べる
         #[arg(long)]
         strokes: bool,
         #[command(flatten)]
@@ -1332,12 +1332,13 @@ struct EvalSetOpts {
     tsv: Option<PathBuf>,
     out_dir: Option<PathBuf>,
     goal_net: Option<mlp::Mlp>,
-    /// fit で線画を stroke にする
+    /// 線画を stroke で表した段階 (名前の末尾が STROKE_SUFFIX) も並べる
     strokes: bool,
     goal: eval::Goal,
 }
 
 /// eval-set の 1 画像・1 段階の結果
+#[derive(Clone)]
 struct StageEval {
     stage: String,
     svg: String,
@@ -1366,18 +1367,51 @@ fn eval_image(orig: &[[u8; 3]], w: usize, h: usize, reference: Option<&str>, o: 
             svg,
         }
     };
-    let layers = fit_default(orig, w, h, o.strokes);
-    let mut res = vec![judge("fit".into(), to_svg(&layers, w, h, 1, 1.0))];
     let ctx = refine::Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
-    let mut m = refine::Model::from_layers(&layers);
-    refine::optimize(&ctx, &mut m, o.refine_iters, 0.1, true, false, None);
-    refine::snap_axis(&mut m);
-    res.push(judge("refine".into(), ctx.svg(&m, 1)));
     let goal = refine::GoalCheck { truth: orig, palette: &palette, goal: o.goal };
+    let fills = fit_default(orig, w, h, false);
+    let mut res = eval_stages(&ctx, &fills, &goal, &o.lambdas, o, "", &judge);
+    // --strokes: 線画を stroke で表した段階を、塗りの段階の後ろに並べる (重いので λ ごとの段階は省く)。
+    // 線画が見つからなければ塗りと同じ結果になるので、計算し直さずに名前だけ変える
+    if o.strokes {
+        let lines = fit_default(orig, w, h, true);
+        let stages = if lines.iter().all(|l| l.strokes.is_empty()) {
+            res.iter()
+                .filter(|s| !s.stage.starts_with("reduce λ="))
+                .map(|s| StageEval { stage: format!("{} {STROKE_SUFFIX}", s.stage), ..s.clone() })
+                .collect()
+        } else {
+            eval_stages(&ctx, &lines, &goal, &[], o, STROKE_SUFFIX, &judge)
+        };
+        res.extend(stages);
+    }
+    res
+}
+
+/// 線画を stroke で表した段階 (eval-set --strokes) の名前の末尾
+const STROKE_SUFFIX: &str = "線";
+
+/// fit → refine → λ ごとの簡約 → 目標モードの簡約を進めて、段階ごとに採点する。suffix は段階の名前の末尾
+fn eval_stages(
+    ctx: &refine::Ctx,
+    layers: &[Layer],
+    goal: &refine::GoalCheck,
+    lambdas: &[f64],
+    o: &EvalSetOpts,
+    suffix: &str,
+    judge: &dyn Fn(String, String) -> StageEval,
+) -> Vec<StageEval> {
+    let name = |s: &str| if suffix.is_empty() { s.to_string() } else { format!("{s} {suffix}") };
+    let (w, h) = (ctx.w, ctx.h);
+    let mut res = vec![judge(name("fit"), to_svg(layers, w, h, 1, 1.0))];
+    let mut m = refine::Model::from_layers(layers);
+    refine::optimize(ctx, &mut m, o.refine_iters, 0.1, true, false, None);
+    refine::snap_axis(&mut m);
+    res.push(judge(name("refine"), ctx.svg(&m, 1)));
     // 目標モードの出発点: refine と λ ごとの結果のうち、(目標からのはみ出し, bytes) が最も小さいもの
-    let key = |m: &refine::Model| (goal.excess(&ctx, m), ctx.svg(m, 1).len());
+    let key = |m: &refine::Model| (goal.excess(ctx, m), ctx.svg(m, 1).len());
     let mut start = (key(&m), m.clone());
-    for &lambda in &o.lambdas {
+    for &lambda in lambdas {
         let mut mr = m.clone();
         let opts = refine::ReduceOpts {
             lambda,
@@ -1388,9 +1422,9 @@ fn eval_image(orig: &[[u8; 3]], w: usize, h: usize, reference: Option<&str>, o: 
             bytes: refine::ByteSource::Est,
             goal: None,
         };
-        refine::reduce(&ctx, &mut mr, &opts, None);
+        refine::reduce(ctx, &mut mr, &opts, None);
         refine::snap_axis(&mut mr);
-        res.push(judge(format!("reduce λ={lambda}"), ctx.svg(&mr, 1)));
+        res.push(judge(name(&format!("reduce λ={lambda}")), ctx.svg(&mr, 1)));
         let k = key(&mr);
         if k < start.0 {
             start = (k, mr);
@@ -1409,11 +1443,11 @@ fn eval_image(orig: &[[u8; 3]], w: usize, h: usize, reference: Option<&str>, o: 
             lr: 0.1,
             oracle,
             bytes: refine::ByteSource::Est,
-            goal: Some(goal),
+            goal: Some(*goal),
         };
-        refine::reduce(&ctx, &mut m, &opts, None);
-        goal.snap_axis(&ctx, &mut m);
-        res.push(judge(stage.into(), ctx.svg(&m, 1)));
+        refine::reduce(ctx, &mut m, &opts, None);
+        goal.snap_axis(ctx, &mut m);
+        res.push(judge(name(stage), ctx.svg(&m, 1)));
     }
     res
 }
@@ -1500,8 +1534,8 @@ fn eval_set(o: &EvalSetOpts) {
             let rs: Vec<(&StageEval, Option<usize>)> = (0..o.n).map(|i| (&res[i][st], ref_bytes[i])).collect();
             row(&first.stage, &rs);
         }
-        // 最後の段階で、再現度が低い画像 (どこで崩れるかを見るため)
-        let last = nstage - 1;
+        // 塗りの最後の段階で、再現度が低い画像 (どこで崩れるかを見るため)
+        let last = res[0].iter().rposition(|s| !s.stage.ends_with(STROKE_SUFFIX)).unwrap_or(nstage - 1);
         let mut worst: Vec<usize> = (0..o.n).collect();
         worst.sort_by(|&a, &b| res[a][last].m1.repro.partial_cmp(&res[b][last].m1.repro).unwrap());
         let names: Vec<String> = worst.iter().take(3).map(|&i| format!("{} ({:.2}%)", items[i].0, 100.0 * res[i][last].m1.repro)).collect();
@@ -1545,7 +1579,11 @@ fn eval_set(o: &EvalSetOpts) {
             o.extra.len(),
             o.lambdas,
             if o.goal_net.is_some() { format!("、目標のモデルの余裕幅 {GOAL_MARGIN}") } else { String::new() }
-        ) + if o.strokes { "、線画は stroke" } else { "" };
+        ) + if o.strokes {
+            "。「線」の付いた段階は、線画を stroke で表したもの (λ ごとの段階は省く)"
+        } else {
+            ""
+        };
         write_eval_dir(dir, &items, &res, &o.goal, &config);
     }
     if let Some(path) = &o.tsv {
@@ -1638,7 +1676,10 @@ fn write_eval_dir(dir: &std::path::Path, items: &[EvalItem], res: &[Vec<StageEva
             entry.reference = Some(panel(REFERENCE, rel, r, px, *w, *h, &m));
         }
         for s in &res[i] {
-            let rel = format!("{}/{base}.svg", slug(&s.stage.replace("λ=", "l").replace("目標", "goal").replace("予測", "pred")));
+            let rel = format!(
+                "{}/{base}.svg",
+                slug(&s.stage.replace("λ=", "l").replace("目標", "goal").replace("予測", "pred").replace(STROKE_SUFFIX, "line"))
+            );
             write(&rel, s.svg.as_bytes());
             entry.outputs.push(panel(&s.stage, rel.clone(), &s.svg, px, *w, *h, &s.m1));
             manifest += &format!("{}\t{img}\t{rel}\n", s.stage);
@@ -1982,6 +2023,42 @@ mod tests {
     }
 
     /// 目標モードの簡約は線も扱う: 目標から離れていれば線の局所最適化で近づけ、はみ出しを増やさない
+    /// eval-set --strokes は、塗りの段階の後ろに線の段階 (λ ごとの段階を除く) を並べる。
+    /// 線が無い画像では、塗りの段階と同じ結果を名前だけ変えて並べる
+    #[test]
+    fn eval_set_adds_stroke_stages() {
+        let o = EvalSetOpts {
+            n: 0,
+            seed: 0,
+            size: 0,
+            refine_iters: 5,
+            lambdas: vec![0.05],
+            scale: 2,
+            threads: 1,
+            extra: vec![],
+            tsv: None,
+            out_dir: None,
+            goal_net: None,
+            strokes: true,
+            goal: eval::Goal::default(),
+        };
+        let line = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><rect width="64" height="48" fill="#fff"/><path d="M8 36C20 4 44 4 56 36" fill="none" stroke="#000" stroke-width="5" stroke-linecap="round"/></svg>"##;
+        let blob = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><rect width="64" height="48" fill="#fff"/><circle cx="32" cy="24" r="14" fill="#c33"/></svg>"##;
+        let names = |rs: &[StageEval]| rs.iter().map(|s| s.stage.clone()).collect::<Vec<_>>();
+        let want = ["fit", "refine", "reduce λ=0.05", GOAL_STAGE, "fit 線", "refine 線", "reduce 目標 線"];
+        for svg in [line, blob] {
+            let px = render(svg, 64, 48);
+            let rs = eval_image(&px, 64, 48, Some(svg), &o);
+            assert_eq!(names(&rs), want);
+            let (fill, stroke) = (&rs[3].svg, &rs[6].svg);
+            if svg == line {
+                assert!(stroke.contains("stroke-width") && !fill.contains("stroke-width"), "{stroke}");
+            } else {
+                assert_eq!(fill, stroke);
+            }
+        }
+    }
+
     #[test]
     fn goal_reduce_handles_strokes() {
         let (w, h) = (96, 64);

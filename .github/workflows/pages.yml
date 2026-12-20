@@ -25,8 +25,9 @@ jobs:
       - name: デモを作る
         run: >-
           ./target/release/vecfit eval-set
-          --extra samples/icon.png=samples/src/icon.svg,samples/ui.png=samples/src/ui.svg
+          --extra samples/icon.png=samples/src/icon.svg,samples/ui.png=samples/src/ui.svg,samples/lineart.png=samples/src/lineart.svg
           --goal-model models/goal.model
+          --strokes
           --threads 4
           --out-dir site
       - if: github.event_name == 'pull_request'

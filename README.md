@@ -3,7 +3,7 @@
 純 Rust で書いた試作です（依存は `image`, `resvg`, `clap`, `flate2` だけ）。
 OpenCV 相当の処理（k-means、輪郭追跡、Douglas–Peucker、直線・楕円・ベジェの当てはめ）は、勉強のためにすべて自前で実装しています。
 
-**デモ**：<https://mizchi.github.io/vecfit/> — 合成画像 24 枚とサンプル 2 枚を各段階（fit / refine / reduce）で変換した SVG を、入力画像・誤差の分布と並べて目視で確かめられる（後述の「デモ」）。
+**デモ**：<https://mizchi.github.io/vecfit/> — 合成画像 24 枚とサンプル 3 枚を各段階（fit / refine / reduce、線画を stroke で表した「線」の段階も）で変換した SVG を、入力画像・誤差の分布と並べて目視で確かめられる（後述の「デモ」）。
 
 ```bash
 cargo build --release
@@ -457,7 +457,7 @@ vtracer 探索は 23/26 で 1.29×、vtracer 既定は 22/26 で 3.71×、reduce
 **結果**：2D イラスト 6 枚（Twemoji の cat・fox・artist（CC-BY 4.0）、OpenMoji の cat（CC BY-SA 4.0）の線画 256px と 512px、cat に影とグラデーションを足したもの）。
 画像はリポジトリには入れていない。`vectorize --refine 100`、元画像と 1× で比べる。
 
-`eval-set --strokes` の段階ごとの出力を、`--strokes` なしと比べた（bytes / 再現度 / 輪郭のずれの平均）。
+`eval-set --strokes` で、塗りの段階と「線」の段階（線画を stroke で表したもの）を比べた（bytes / 再現度 / 輪郭のずれの平均）。
 目標モードは目標のモデルで候補を絞ったもの（reduce 目標 予測）で、括弧内は再現度 / はっきり違う画素。
 
 | 画像 | refine：塗り | refine：線 | 線/塗り | 目標モード：塗り | 目標モード：線 |
@@ -489,10 +489,14 @@ vtracer 探索は 23/26 で 1.29×、vtracer 既定は 22/26 で 3.71×、reduce
   - 表示の切り替え：出力（画像に触れると入力に切り替わる）、誤差の分布（ΔE00 が大きい画素ほど赤い）、入力と交互（0.7 秒ごとに切り替わる）。
   - 拡大：320px に合わせる / 1〜6×。SVG はベクタのまま拡大し、入力と誤差の分布は画素のまま拡大する。
   - 絞り込み（未達がある画像だけ、実画像だけ）と並べ替え（最後の段階の再現度・bytes）、段階の表示・非表示。
+- **線画の段階**（`--strokes`）：塗りの段階の後ろに、細長い成分を中心線と太さ（stroke）で表した「fit 線」「refine 線」「reduce 目標 線」「reduce 目標 予測 線」を並べる。
+  重いので λ ごとの段階は省く。線になる成分が無い画像では、塗りの段階と同じ結果になる（計算し直さない）。
+  サンプルの線画（`samples/src/lineart.svg`、自作）は、湯気 2 本・下の線・丸は線になり、残りの湯気 1 本とカップの輪郭・取っ手・葉は塗りのまま残る（つながった線や閉じた線は、まだ線にならない）。
+  丸の金色は 8 色の量子化でコーヒーの色にまとめられてしまい、これが目標に届かない主な理由になっている。
 - PR では同じものを作り、Actions の成果物 `demo-site` に添付する。手元で作るなら：
 
 ```bash
-./target/release/vecfit eval-set --extra samples/icon.png=samples/src/icon.svg,samples/ui.png=samples/src/ui.svg --goal-model models/goal.model --out-dir /tmp/site
+./target/release/vecfit eval-set --extra samples/icon.png=samples/src/icon.svg,samples/ui.png=samples/src/ui.svg,samples/lineart.png=samples/src/lineart.svg --goal-model models/goal.model --strokes --out-dir /tmp/site
 # /tmp/site/index.html をブラウザで開く
 ```
 
