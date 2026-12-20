@@ -571,6 +571,21 @@ pub struct ReduceOpts<'a> {
     pub max_dev: f64,
     pub lr: f64,
     pub oracle: Oracle<'a>,
+    /// 予測で採否を決めるとき、局所最適化する候補 (統合・曲線化) の ΔJ を何で見積もるか
+    pub bytes: ByteSource,
+}
+
+/// 局所最適化する候補 (統合・曲線化) の予測 ΔJ の作り方。最適化しない候補 (丸め・削除) は常に Est と同じ
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ByteSource {
+    /// ΔSSE は予測、Δbytes は最適化前の見積もり
+    Est,
+    /// ΔSSE と、局所最適化後の実測 Δbytes (1 手先) を予測する。
+    /// 最適化で座標が整数から外れて増えたバイト数は、後で丸めを採用すると取り戻せるので、貪欲法の結果には合わないことがある
+    Pred,
+    /// 最適化して丸めた後の ΔSSE と Δbytes を予測する (比べる相手は、今の図形を丸めたもの)。
+    /// 「後で丸める」ことを織り込んだ、候補そのものの損得
+    Rnd,
 }
 
 /// 学習データの 1 行 = 描画で確かめた候補 1 件の試行 (粒度と単位は docs/dataset.md)
@@ -587,6 +602,10 @@ pub struct Sample {
     pub dsse: f64,
     /// 実際の Δbytes (局所最適化後、列名 dbytes_obs)。特徴量の dbytes は最適化前の値
     pub dbytes: i64,
+    /// 局所最適化した図形を丸めたときの ΔSSE と Δbytes。基準は今の図形を丸めたもの (列名 dsse_rnd, dbytes_rnd)。
+    /// 局所最適化しない候補 (丸め・削除) では dsse, dbytes と同じ
+    pub dsse_rnd: f64,
+    pub dbytes_rnd: i64,
     /// render 方式で採用されたか (ΔJ < 0)
     pub accepted: bool,
 }
@@ -619,7 +638,42 @@ enum Cand {
     Round,
 }
 
+/// 予測した ΔJ が損益分岐点からどれだけ離れているか (asinh(ΔSSE) の空間)。負なら J が下がる見込み。
+/// 採用の条件 ΔSSE < −λ·Δbytes を、予測した ΔSSE と Δbytes で比べる。
+/// src は ByteSource (Est では最適化前の見積もり dbytes_est を使う)。
+/// 局所最適化をしない候補には Est を渡す (見積もりがそのまま実測になる)
+pub fn predicted_gap(net: &crate::mlp::Mlp, x: &[f64], dbytes_est: f64, src: ByteSource, lambda: f64) -> f64 {
+    use crate::mlp::{OUT_DBYTES, OUT_DBYTES_RND, OUT_DSSE, OUT_DSSE_RND, y_fwd, y_inv};
+    let p = net.predict(x);
+    let (dsse, dbytes) = match src {
+        ByteSource::Est => (p[OUT_DSSE], dbytes_est),
+        ByteSource::Pred => (p[OUT_DSSE], y_inv(p[OUT_DBYTES])),
+        ByteSource::Rnd => (p[OUT_DSSE_RND], y_inv(p[OUT_DBYTES_RND])),
+    };
+    dsse - y_fwd(-lambda * dbytes)
+}
+
+/// 図形 (li, si) を丸めたときの (SSE, bytes)。もう整数なら描画せずに now を返す
+fn rounded(ctx: &Ctx, m: &Model, (li, si): (usize, usize), lambda: f64, now: (f64, usize)) -> (f64, usize) {
+    if is_integral(&m.shapes[li][si]) {
+        return now;
+    }
+    let mut r = m.clone();
+    round_shape(&mut r.shapes[li][si]);
+    let (_, sse, bytes) = ctx.objective(&r, lambda);
+    (sse, bytes)
+}
+
 impl Cand {
+    /// 採否の前に局所最適化するか。丸めは最適化するとまた端数が出るので、削除は動かす図形が無いので、しない
+    fn optimized(self, local_iters: usize) -> bool {
+        local_iters > 0 && !matches!(self, Cand::Round | Cand::Remove)
+    }
+
+    /// 予測 ΔJ の作り方。最適化しない候補は常に見積もり
+    fn source(self, o: &ReduceOpts) -> ByteSource {
+        if self.optimized(o.local_iters) { o.bytes } else { ByteSource::Est }
+    }
     fn kind(self) -> &'static str {
         match self {
             Cand::Merge(_) => "merge",
@@ -776,6 +830,8 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
     let (mut j_cur, mut sse_cur, mut bytes_cur) = ctx.objective(m, o.lambda);
     let need_feat = log.is_some() || !matches!(o.oracle, Oracle::Render);
     let debug = std::env::var("VECFIT_DEBUG_REDUCE").is_ok();
+    // 学習データ用: 図形ごとの「今の形を丸めたとき」の (SSE, bytes)。採用でモデルが変わったら捨てる
+    let mut rnd_base: std::collections::HashMap<(usize, usize), (f64, usize)> = std::collections::HashMap::new();
     for round in 0..20 {
         // 候補: (優先度, レイヤ, 図形, 種類)。優先度が小さいものから試す
         let mut cand: Vec<(f64, usize, usize, Cand)> = Vec::new();
@@ -819,8 +875,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                 let Some(trial) = apply(m, li, si, kind) else { continue };
                 let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
                 let x = cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes);
-                // 採用されるには ΔSSE < -λ·Δbytes が必要。asinh 空間で損益分岐点と比べる
-                let gap = net.predict(&x) - crate::mlp::y_fwd(-o.lambda * dbytes);
+                let gap = predicted_gap(net, &x, dbytes, kind.source(o), o.lambda);
                 st.predicted += 1;
                 if gap < margin {
                     scored.push((gap, li, si, kind));
@@ -844,7 +899,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                 let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
                 let x = cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes);
                 st.predicted += 1;
-                if net.predict(&x) - crate::mlp::y_fwd(-o.lambda * dbytes) >= 0.0 {
+                if predicted_gap(net, &x, dbytes, kind.source(o), o.lambda) >= 0.0 {
                     continue;
                 }
             }
@@ -852,8 +907,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                 let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
                 cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes)
             });
-            // 丸めは最適化するとまた端数が出るので、そのまま評価する
-            if o.local_iters > 0 && kind != Cand::Round && kind != Cand::Remove {
+            if kind.optimized(o.local_iters) {
                 optimize(ctx, &mut trial, o.local_iters, o.lr * 0.5, false, false, Some((li, si)));
             }
             // render / filter は描画で測った (J, SSE, bytes) を持つ。trust は測らない
@@ -871,6 +925,14 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                     );
                 }
                 if let (Some(log), Some(x)) = (log.as_deref_mut(), feat) {
+                    // 丸めた後の損得: 最適化した図形を丸めたものと、今の図形を丸めたものを比べる
+                    let (dsse_rnd, dbytes_rnd) = if kind.optimized(o.local_iters) {
+                        let base = *rnd_base.entry((li, si)).or_insert_with(|| rounded(ctx, m, (li, si), o.lambda, (sse_cur, bytes_cur)));
+                        let after = rounded(ctx, &trial, (li, si), o.lambda, (sse_new, bytes_new));
+                        (after.0 - base.0, after.1 as i64 - base.1 as i64)
+                    } else {
+                        (sse_new - sse_cur, bytes_new as i64 - bytes_cur as i64)
+                    };
                     log.push(Sample {
                         round,
                         cand: kind.id(li, si),
@@ -878,6 +940,8 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                         x,
                         dsse: sse_new - sse_cur,
                         dbytes: bytes_new as i64 - bytes_cur as i64,
+                        dsse_rnd,
+                        dbytes_rnd,
                         accepted: j_new < j_cur,
                     });
                 }
@@ -887,6 +951,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                 Some((j_new, sse_new, bytes_new))
             };
             *m = trial;
+            rnd_base.clear();
             match measured {
                 // 測った値をそのまま引き継ぐ (同じモデルを描き直さない)
                 Some(t) => (j_cur, sse_cur, bytes_cur) = t,
@@ -945,5 +1010,58 @@ pub fn snap_axis(m: &mut Model) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 入力によらず、TARGETS の順に (0.5, asinh(10), −2, asinh(−30)) を出すモデル
+    fn constant_model() -> crate::mlp::Mlp {
+        let n = FEATURE_NAMES.len();
+        let k = crate::mlp::TARGETS.len();
+        let rep = |v: &str, c: usize| vec![v; c].join(" ");
+        let text = format!(
+            "{}\nfeatures\t{}\ntarget\t{}\n---\n{n} {k}\n{}\n{}\n{}\n0.5 {:e} -2 {:e}\n",
+            crate::mlp::FORMAT,
+            FEATURE_NAMES.join(","),
+            crate::mlp::TARGETS.join(","),
+            rep("0", n),
+            rep("1", n),
+            rep("0", k * n),
+            10f64.asinh(),
+            (-30f64).asinh()
+        );
+        crate::mlp::Mlp::load(&text).unwrap()
+    }
+
+    /// 予測 ΔJ は ByteSource に応じて、見積もり・1 手先の予測・丸め後の予測を使い分ける
+    #[test]
+    fn predicted_gap_chooses_bytes_source() {
+        let net = constant_model();
+        let x = vec![0.0; FEATURE_NAMES.len()];
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        // 見積もり −5 bytes、λ = 0.1: 損益分岐点は ΔSSE = 0.5
+        close(predicted_gap(&net, &x, -5.0, ByteSource::Est, 0.1), 0.5 - 0.5f64.asinh());
+        // 予測 +10 bytes: 損益分岐点は ΔSSE = −1
+        close(predicted_gap(&net, &x, -5.0, ByteSource::Pred, 0.1), 0.5 + 1f64.asinh());
+        // 丸め後: ΔSSE は −2 (asinh 空間)、−30 bytes で損益分岐点は ΔSSE = 3
+        close(predicted_gap(&net, &x, -5.0, ByteSource::Rnd, 0.1), -2.0 - 3f64.asinh());
+    }
+
+    /// 局所最適化するのは統合と曲線化だけ。反復 0 なら何もしない
+    #[test]
+    fn only_merge_and_curve_are_optimized() {
+        assert!(Cand::Merge(0).optimized(30));
+        assert!(Cand::Curve(0, 2).optimized(30));
+        assert!(!Cand::Round.optimized(30));
+        assert!(!Cand::Remove.optimized(30));
+        assert!(!Cand::Merge(0).optimized(0));
+        // 最適化しない候補は、指定によらず見積もりを使う
+        let opts = |bytes| ReduceOpts { lambda: 0.1, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle: Oracle::Render, bytes };
+        assert_eq!(Cand::Merge(0).source(&opts(ByteSource::Rnd)), ByteSource::Rnd);
+        assert_eq!(Cand::Round.source(&opts(ByteSource::Rnd)), ByteSource::Est);
+        assert_eq!(Cand::Remove.source(&opts(ByteSource::Pred)), ByteSource::Est);
     }
 }

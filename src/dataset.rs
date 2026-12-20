@@ -7,9 +7,9 @@
 use crate::refine::{FEATURE_NAMES, Sample};
 use std::collections::HashSet;
 
-pub const SCHEMA: &str = "vecfit-reduce-trials/2";
+pub const SCHEMA: &str = "vecfit-reduce-trials/3";
 const KEYS: [&str; 5] = ["seed", "lambda", "round", "cand", "kind"];
-const MEASURES: [&str; 3] = ["dsse", "dbytes_obs", "accepted"];
+const MEASURES: [&str; 5] = ["dsse", "dbytes_obs", "dsse_rnd", "dbytes_rnd", "accepted"];
 
 /// 読み込んだ 1 行
 #[derive(Debug, Clone, PartialEq)]
@@ -22,6 +22,8 @@ pub struct Row {
     pub x: Vec<f64>,
     pub dsse: f64,
     pub dbytes: i64,
+    pub dsse_rnd: f64,
+    pub dbytes_rnd: i64,
     pub accepted: bool,
 }
 
@@ -33,13 +35,15 @@ pub fn header() -> String {
 pub fn format_row(seed: u64, lambda: f64, s: &Sample) -> String {
     let xs: Vec<String> = s.x.iter().map(|v| format!("{v:.6}")).collect();
     format!(
-        "{seed}\t{lambda}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}",
+        "{seed}\t{lambda}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{:.6}\t{}\t{}",
         s.round,
         s.cand,
         s.kind,
         xs.join("\t"),
         s.dsse,
         s.dbytes,
+        s.dsse_rnd,
+        s.dbytes_rnd,
         u8::from(s.accepted)
     )
 }
@@ -59,7 +63,7 @@ pub fn parse(text: &str) -> Result<Vec<Row>, String> {
     let col = |name: &str| head.iter().position(|h| *h == name).unwrap();
     let feat_cols: Vec<usize> = FEATURE_NAMES.iter().map(|n| col(n)).collect();
     let [c_seed, c_lambda, c_round, c_cand, c_kind] = KEYS.map(col);
-    let [c_dsse, c_dbytes, c_acc] = MEASURES.map(col);
+    let [c_dsse, c_dbytes, c_dsse_rnd, c_dbytes_rnd, c_acc] = MEASURES.map(col);
 
     let mut rows = Vec::new();
     let mut keys = HashSet::new();
@@ -79,14 +83,17 @@ pub fn parse(text: &str) -> Result<Vec<Row>, String> {
             x: feat_cols.iter().map(|&c| num(c)).collect::<Result<_, _>>()?,
             dsse: num(c_dsse)?,
             dbytes: v[c_dbytes].parse().map_err(|e| at(format!("dbytes_obs: {e}")))?,
+            dsse_rnd: num(c_dsse_rnd)?,
+            dbytes_rnd: v[c_dbytes_rnd].parse().map_err(|e| at(format!("dbytes_rnd: {e}")))?,
             accepted: match v[c_acc] {
                 "0" => false,
                 "1" => true,
                 a => return Err(at(format!("accepted は 0 か 1: {a:?}"))),
             },
         };
-        let finite =
-            [("lambda", row.lambda), ("dsse", row.dsse)].into_iter().chain(FEATURE_NAMES.iter().copied().zip(row.x.iter().copied()));
+        let finite = [("lambda", row.lambda), ("dsse", row.dsse), ("dsse_rnd", row.dsse_rnd)]
+            .into_iter()
+            .chain(FEATURE_NAMES.iter().copied().zip(row.x.iter().copied()));
         if let Some((name, v)) = finite.into_iter().find(|(_, v)| !v.is_finite()) {
             return Err(at(format!("{name} が有限でない: {v}")));
         }
@@ -142,6 +149,8 @@ mod tests {
             x: (0..FEATURE_NAMES.len()).map(|i| i as f64 * 0.5).collect(),
             dsse: -1.25,
             dbytes: -7,
+            dsse_rnd: 0.5,
+            dbytes_rnd: -20,
             accepted: true,
         }
     }
@@ -159,6 +168,7 @@ mod tests {
         assert_eq!(rows[0].seed, 3);
         assert_eq!(rows[0].x, sample(0, "").x);
         assert_eq!((rows[1].round, rows[1].dsse, rows[1].dbytes, rows[1].accepted), (1, -1.25, -7, true));
+        assert_eq!((rows[1].dsse_rnd, rows[1].dbytes_rnd), (0.5, -20));
     }
 
     #[test]

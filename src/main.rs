@@ -72,11 +72,14 @@ enum Cmd {
         /// filter の余裕幅 (asinh(ΔSSE) の空間)
         #[arg(long, default_value_t = 1.0)]
         ml_margin: f64,
+        /// 統合・曲線化の Δbytes に何を使うか (filter / trust のみ)
+        #[arg(long, value_enum, default_value_t = BytesKind::Rnd)]
+        ml_bytes: BytesKind,
         /// tol を振ってレート歪み表を出す (SVG は最後の値で出力)
         #[arg(long, value_delimiter = ',')]
         sweep: Vec<f64>,
     },
-    /// 合成画像で簡約を実行し、候補ごとの (特徴量, 実際の ΔSSE) を TSV に書き出す
+    /// 合成画像で簡約を実行し、候補ごとの (特徴量, 実際の ΔSSE と Δbytes) を TSV に書き出す
     GenData {
         out: PathBuf,
         #[arg(long, default_value_t = 300)]
@@ -90,7 +93,7 @@ enum Cmd {
         #[arg(long, default_value_t = 4, value_parser = positive)]
         threads: usize,
     },
-    /// gen-data の TSV から ΔSSE を予測する MLP を学習する
+    /// gen-data の TSV から ΔSSE と Δbytes (局所最適化の直後と丸めた後) を予測する MLP を学習する
     Train {
         data: PathBuf,
         #[arg(short, long)]
@@ -280,6 +283,26 @@ enum OracleKind {
     Trust,
 }
 
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum BytesKind {
+    /// ΔSSE は予測、Δbytes は最適化前の見積もり
+    Est,
+    /// 局所最適化の直後 (1 手先) の ΔSSE と Δbytes の予測
+    Pred,
+    /// 局所最適化して丸めた後の ΔSSE と Δbytes の予測
+    Rnd,
+}
+
+impl BytesKind {
+    fn source(self) -> refine::ByteSource {
+        match self {
+            BytesKind::Est => refine::ByteSource::Est,
+            BytesKind::Pred => refine::ByteSource::Pred,
+            BytesKind::Rnd => refine::ByteSource::Rnd,
+        }
+    }
+}
+
 fn positive(s: &str) -> Result<usize, String> {
     match s.parse::<usize>() {
         Ok(n) if n > 0 => Ok(n),
@@ -356,6 +379,7 @@ fn main() {
             model,
             oracle,
             ml_margin,
+            ml_bytes,
             debug,
             sweep,
         } => {
@@ -427,7 +451,7 @@ fn main() {
                             (Some(n), OracleKind::Trust) => refine::Oracle::Trust(n),
                             (Some(n), OracleKind::Filter) => refine::Oracle::Filter(n, ml_margin),
                         };
-                        let opts = refine::ReduceOpts { lambda, local_iters, max_dev: 4.0, lr, oracle };
+                        let opts = refine::ReduceOpts { lambda, local_iters, max_dev: 4.0, lr, oracle, bytes: ml_bytes.source() };
                         let rs = refine::reduce(&ctx, &mut m, &opts, None);
                         refine::snap_axis(&mut m);
                         layers = m.to_layers();
@@ -488,7 +512,14 @@ fn gen_rows(seed: u64, n: usize, size: usize, refine_iters: usize, threads: usiz
         let ctx = refine::Ctx { w: size, h: size, target: &target, prec: 1, tol: 1.0 };
         // 画像ごとに λ を変えて、いろいろな状態の候補を集める
         let lambda = LAMBDAS[i % LAMBDAS.len()];
-        let opts = refine::ReduceOpts { lambda, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle: refine::Oracle::Render };
+        let opts = refine::ReduceOpts {
+            lambda,
+            local_iters: 30,
+            max_dev: 4.0,
+            lr: 0.1,
+            oracle: refine::Oracle::Render,
+            bytes: refine::ByteSource::Est,
+        };
         let mut log = Vec::new();
         refine::reduce(&ctx, &mut m, &opts, Some(&mut log));
         let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -517,7 +548,12 @@ fn gen_data(out: &std::path::Path, n: usize, seed: u64, size: usize, refine_iter
         ("schema", dataset::SCHEMA.to_string()),
         ("grain", "描画で確かめた簡約候補 1 件の試行".into()),
         ("key", "seed,lambda,round,cand".into()),
-        ("source", format!("synth::scene(seed, {size}) → fit → refine {refine_iters} 反復 → reduce (oracle=render, local_iters=30)")),
+        (
+            "source",
+            format!(
+                "synth::scene(seed, {size}) → fit → refine {refine_iters} 反復 → reduce (oracle=render, local_iters=30。統合・曲線化は丸めた後も測る)"
+            ),
+        ),
         ("seeds", format!("{seed}..{}", seed + n as u64)),
         ("size", size.to_string()),
         ("refine_iters", refine_iters.to_string()),
@@ -600,26 +636,57 @@ fn train(data: &std::path::Path, out: &std::path::Path, epochs: usize, lr: f64, 
         eprintln!("学習と検証の両方に 1 枚以上の画像が要る ({SPLIT})。seeds の範囲を広げて gen-data し直す");
         std::process::exit(1);
     }
-    let (xs, ys): (Vec<Vec<f64>>, Vec<f64>) = tr.iter().map(|r| (r.x.clone(), mlp::y_fwd(r.dsse))).unzip();
-    let (vx, vy): (Vec<Vec<f64>>, Vec<f64>) = va.iter().map(|r| (r.x.clone(), mlp::y_fwd(r.dsse))).unzip();
+    // 目的変数は mlp::TARGETS の順: 1 手先の (ΔSSE, Δbytes) と、丸めた後の (ΔSSE, Δbytes)
+    let target = |r: &dataset::Row| [r.dsse, r.dbytes as f64, r.dsse_rnd, r.dbytes_rnd as f64].map(mlp::y_fwd).to_vec();
+    let (xs, ys): (Vec<Vec<f64>>, Vec<Vec<f64>>) = tr.iter().map(|r| (r.x.clone(), target(r))).unzip();
+    let (vx, vy): (Vec<Vec<f64>>, Vec<Vec<f64>>) = va.iter().map(|r| (r.x.clone(), target(r))).unzip();
     let train_seed = 7;
     let mut net = mlp::train(&xs, &ys, (&vx, &vy), hidden, epochs, lr, train_seed).unwrap_or_else(|e| {
         eprintln!("学習に失敗したのでモデルを書かない: {e}");
         std::process::exit(1)
     });
 
-    // 評価: 目的変数の決定係数と、λ ごとの採否判定の正しさ
-    let var = {
-        let m = vy.iter().sum::<f64>() / vy.len() as f64;
-        vy.iter().map(|y| (y - m).powi(2)).sum::<f64>() / vy.len() as f64
-    };
-    let base = mlp::mse(&net, &vx, &vy);
-    let r2 = 1.0 - base / var;
-    println!("\n検証: MSE {base:.4}, R² {r2:.3} (asinh(ΔSSE) に対して)");
-    // 正解は実測の ΔSSE と Δbytes、予測は描画前に分かる特徴量 (最適化前の dbytes) だけを使う
+    // 評価 1: 目的変数ごとの決定係数
+    let each = mlp::mse_each(&net, &vx, &vy);
+    let r2: Vec<f64> = (0..each.len())
+        .map(|j| {
+            let m = vy.iter().map(|y| y[j]).sum::<f64>() / vy.len() as f64;
+            1.0 - each[j] / (vy.iter().map(|y| (y[j] - m).powi(2)).sum::<f64>() / vy.len() as f64)
+        })
+        .collect();
+    let base: f64 = each.iter().sum();
+    println!();
+    for (j, name) in mlp::TARGETS.iter().enumerate() {
+        println!("検証: {name:>18}  MSE {:.4}  R² {:.3}", each[j], r2[j]);
+    }
+
+    // 評価 2: 局所最適化する候補 (統合・曲線化) の Δbytes の誤差。
+    // 最適化前の見積もりと 2 つの予測を、1 手先の実測と丸めた後の実測それぞれと比べる
     let ib = refine::FEATURE_NAMES.iter().position(|&n| n == "dbytes").unwrap();
-    println!("\n{:>8} {:>8} {:>8} {:>8} {:>8}  (採用 = ΔJ < 0)", "λ", "正解率", "適合率", "再現率", "採用率");
-    let conf = |label: String, truth_pred: &dyn Fn(&dataset::Row) -> (bool, bool)| {
+    let optimized = |r: &dataset::Row| r.kind == "merge" || r.kind == "curve";
+    let opt_rows: Vec<&&dataset::Row> = va.iter().filter(|r| optimized(r)).collect();
+    let k = opt_rows.len().max(1) as f64;
+    println!("\n統合・曲線化 {} 件の Δbytes の誤差 (平均絶対誤差 / 偏り)", opt_rows.len());
+    println!("{:>16} {:>18} {:>18}", "", "1 手先の実測と", "丸めた後と");
+    type RowFn<'a> = &'a dyn Fn(&dataset::Row) -> f64;
+    let estimates: [(&str, RowFn); 3] = [
+        ("最適化前の見積もり", &|r| r.x[ib]),
+        ("予測 (1 手先)", &|r| mlp::y_inv(net.predict(&r.x)[mlp::OUT_DBYTES])),
+        ("予測 (丸めた後)", &|r| mlp::y_inv(net.predict(&r.x)[mlp::OUT_DBYTES_RND])),
+    ];
+    for (name, f) in estimates {
+        let err = |truth: &dyn Fn(&dataset::Row) -> f64| {
+            let d: Vec<f64> = opt_rows.iter().map(|r| f(r) - truth(r)).collect();
+            format!("{:6.2} / {:+6.2}", d.iter().map(|v| v.abs()).sum::<f64>() / k, d.iter().sum::<f64>() / k)
+        };
+        println!("{name:>16} {:>18} {:>18}", err(&|r| r.dbytes as f64), err(&|r| r.dbytes_rnd as f64));
+    }
+
+    // 評価 3: λ ごとの採否判定。正解は 2 通り: 1 手先の実測 (dsse, dbytes_obs) と、丸めた後の実測 (dsse_rnd, dbytes_rnd)。
+    // 判定は ByteSource の 3 通り (見積もり / 1 手先の予測 / 丸めた後の予測)
+    println!("\n採否の判定 (採用 = ΔJ < 0)。正解率 / 適合率 / 再現率");
+    println!("{:>8} {:>8} {:>22} {:>22}", "λ", "判定", "正解 = 1 手先", "正解 = 丸めた後");
+    let score = |truth_pred: &dyn Fn(&dataset::Row) -> (bool, bool)| {
         let (mut tp, mut fp, mut fneg, mut tn) = (0, 0, 0, 0);
         for r in &va {
             match truth_pred(r) {
@@ -630,19 +697,28 @@ fn train(data: &std::path::Path, out: &std::path::Path, epochs: usize, lr: f64, 
             }
         }
         let n = (tp + fp + fneg + tn) as f64;
-        println!(
-            "{label:>8} {:>8.3} {:>8.3} {:>8.3} {:>8.3}",
-            (tp + tn) as f64 / n,
-            tp as f64 / (tp + fp).max(1) as f64,
-            tp as f64 / (tp + fneg).max(1) as f64,
-            (tp + fneg) as f64 / n
-        );
+        format!("{:.3} / {:.3} / {:.3}", (tp + tn) as f64 / n, tp as f64 / (tp + fp).max(1) as f64, tp as f64 / (tp + fneg).max(1) as f64)
+    };
+    use refine::ByteSource;
+    let sources = [("見積もり", ByteSource::Est), ("1 手先", ByteSource::Pred), ("丸め後", ByteSource::Rnd)];
+    let gap = |r: &dataset::Row, src: ByteSource, lambda: f64| {
+        refine::predicted_gap(&net, &r.x, r.x[ib], if optimized(r) { src } else { ByteSource::Est }, lambda)
     };
     for lambda in [0.01, 0.05, 0.2] {
-        conf(lambda.to_string(), &|r| (r.dsse + lambda * (r.dbytes as f64) < 0.0, mlp::y_inv(net.predict(&r.x)) + lambda * r.x[ib] < 0.0));
+        let obs = |r: &dataset::Row| r.dsse + lambda * (r.dbytes as f64) < 0.0;
+        let rnd = |r: &dataset::Row| r.dsse_rnd + lambda * (r.dbytes_rnd as f64) < 0.0;
+        for (i, &(name, src)) in sources.iter().enumerate() {
+            let pred = |r: &dataset::Row| gap(r, src, lambda) < 0.0;
+            let label = if i == 0 { lambda.to_string() } else { String::new() };
+            println!("{label:>8} {name:>8} {:>22} {:>22}", score(&|r| (obs(r), pred(r))), score(&|r| (rnd(r), pred(r))));
+        }
     }
-    // 記録したときの λ での実際の採否 (accepted 列) との一致
-    conf("記録時".into(), &|r| (r.accepted, mlp::y_inv(net.predict(&r.x)) + r.lambda * r.x[ib] < 0.0));
+    // 統合・曲線化で、1 手先と丸めた後とで正解が入れ替わる割合 (記録時の λ)
+    let flips = opt_rows
+        .iter()
+        .filter(|r| (r.dsse + r.lambda * (r.dbytes as f64) < 0.0) != (r.dsse_rnd + r.lambda * (r.dbytes_rnd as f64) < 0.0))
+        .count();
+    println!("統合・曲線化で 1 手先と丸めた後の正解が入れ替わる行: {flips} / {} (記録時の λ)", opt_rows.len());
 
     // 特徴量の重要度 (並べ替え重要度): 1 列だけ検証データ内でずらしたとき MSE がどれだけ悪化するか
     println!("\n特徴量の重要度 (列をずらしたときの検証 MSE の増加)");
@@ -691,7 +767,7 @@ fn train(data: &std::path::Path, out: &std::path::Path, epochs: usize, lr: f64, 
         ("train_seed".into(), train_seed.to_string()),
         ("val_rows".into(), va.len().to_string()),
         ("val_mse".into(), format!("{base:.4}")),
-        ("val_r2".into(), format!("{r2:.3}")),
+        ("val_r2".into(), r2.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(",")),
     ];
     std::fs::write(out, net.save()).unwrap();
     println!("-> {}", out.display());
@@ -723,7 +799,19 @@ fn bench(model: &std::path::Path, n: usize, seed: u64, size: usize, lambda: f64,
         Some(_) => {}
         None => println!("注意: モデルに train_seeds が無いので、学習データとの重なりを確かめられない"),
     }
-    let names = ["render", "filter δ=0", "filter δ=1", "trust"];
+    // 方式と、統合・曲線化の予測 ΔJ の作り方 (見積もり / 1 手先の予測 / 丸めた後の予測)
+    use refine::ByteSource::{Est, Pred, Rnd};
+    let modes = [
+        ("render", None, Est),
+        ("filter δ=0", Some(0.0), Est),
+        ("filter δ=1", Some(1.0), Est),
+        ("trust", None, Est),
+        ("filter δ=1 1手先", Some(1.0), Pred),
+        ("trust 1手先", None, Pred),
+        ("filter δ=1 丸め後", Some(1.0), Rnd),
+        ("trust 丸め後", None, Rnd),
+    ];
+    let names: Vec<&str> = modes.iter().map(|m| m.0).collect();
     // 各画像: 方式ごとに (J, SSE, bytes, 秒, 描画確認数, 予測数)
     let total = n + extra.len();
     let res = par_map(total, threads, |i| {
@@ -734,13 +822,13 @@ fn bench(model: &std::path::Path, n: usize, seed: u64, size: usize, lambda: f64,
         let j0 = ctx.objective(&m0, lambda);
         let rows: Vec<Run> = (0..names.len())
             .map(|mode| {
-                let oracle = match mode {
-                    0 => refine::Oracle::Render,
-                    1 => refine::Oracle::Filter(&net, 0.0),
-                    2 => refine::Oracle::Filter(&net, 1.0),
-                    _ => refine::Oracle::Trust(&net),
+                let (name, margin, bytes) = modes[mode];
+                let oracle = match margin {
+                    _ if name == "render" => refine::Oracle::Render,
+                    Some(d) => refine::Oracle::Filter(&net, d),
+                    None => refine::Oracle::Trust(&net),
                 };
-                let opts = refine::ReduceOpts { lambda, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle };
+                let opts = refine::ReduceOpts { lambda, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle, bytes };
                 let mut m = m0.clone();
                 let t0 = std::time::Instant::now();
                 let st = refine::reduce(&ctx, &mut m, &opts, None);
@@ -755,16 +843,16 @@ fn bench(model: &std::path::Path, n: usize, seed: u64, size: usize, lambda: f64,
     let psnr_of = |sse: f64, npx: f64| 10.0 * (npx * 3.0 / sse.max(1e-12)).log10();
     let report = |label: &str, idx: &[usize]| {
         println!("\n{label} ({} 枚, λ={lambda})", idx.len());
-        println!("{:>11} {:>10} {:>9} {:>9} {:>8} {:>9} {:>7}", "方式", "J 平均", "bytes", "PSNR", "秒", "描画確認", "予測");
+        println!("{:>16} {:>10} {:>9} {:>9} {:>8} {:>9} {:>7}", "方式", "J 平均", "bytes", "PSNR", "秒", "描画確認", "予測");
         let base = idx.iter().map(|&i| res[i].0.0).sum::<f64>() / idx.len() as f64;
         let bbytes = idx.iter().map(|&i| res[i].0.2 as f64).sum::<f64>() / idx.len() as f64;
         let bpsnr = idx.iter().map(|&i| psnr_of(res[i].0.1, res[i].1)).sum::<f64>() / idx.len() as f64;
-        println!("{:>11} {:>10.2} {:>9.1} {:>9.2} {:>8} {:>9} {:>7}", "(簡約前)", base, bbytes, bpsnr, "-", "-", "-");
+        println!("{:>16} {:>10.2} {:>9.1} {:>9.2} {:>8} {:>9} {:>7}", "(簡約前)", base, bbytes, bpsnr, "-", "-", "-");
         for (mode, name) in names.iter().enumerate() {
             let k = idx.len() as f64;
             let avg = |f: &dyn Fn(&Run, f64) -> f64| idx.iter().map(|&i| f(&res[i].2[mode], res[i].1)).sum::<f64>() / k;
             println!(
-                "{:>11} {:>10.2} {:>9.1} {:>9.2} {:>8.2} {:>9.1} {:>7.1}",
+                "{:>16} {:>10.2} {:>9.1} {:>9.2} {:>8.2} {:>9.1} {:>7.1}",
                 name,
                 avg(&|r, _| r.j),
                 avg(&|r, _| r.bytes as f64),
@@ -813,6 +901,9 @@ mod tests {
         let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("vecfit").chain(args.iter().copied()));
         assert!(parse(&["vectorize", "a.png", "--oracle", "truts"]).is_err());
         assert!(parse(&["vectorize", "a.png", "--oracle", "trust"]).is_ok());
+        assert!(parse(&["vectorize", "a.png", "--ml-bytes", "pred"]).is_ok());
+        assert!(parse(&["vectorize", "a.png", "--ml-bytes", "rnd"]).is_ok());
+        assert!(parse(&["vectorize", "a.png", "--ml-bytes", "obs"]).is_err());
         assert!(parse(&["gen-data", "o.tsv", "--threads", "0"]).is_err());
         assert!(parse(&["bench", "m", "--threads", "0"]).is_err());
         assert!(parse(&["train", "d.tsv", "-o", "m", "--epochs", "0"]).is_err());
