@@ -7,8 +7,10 @@
 //! 1. 距離変換で太さの上限を確かめる (太い塊は塗りのまま)
 //! 2. Zhang–Suen の細線化で骨格を作り、8 近傍で最小の骨格に整える
 //! 3. 骨格をグラフにする (端点・分岐点の間の画素列が辺)。短いひげ (spur) を刈り、分岐が消えた点で辺をつなぐ
-//! 4. 辺ごとに中心線を開いた曲線として当てはめる (fit::fit_open)
-//! 5. 太さを振って描画し、元の成分との IoU が最大の太さを選ぶ。IoU が足りなければ塗りのまま
+//! 4. 細線化で縮んだ所を戻す: 面取りされた角を 2 直線の交点に戻し (sharpen)、
+//!    行き止まりと分岐点で止まった端を延ばす (extend_ends)。閉じた線は角から始まるように回す
+//! 5. 辺ごとに中心線を開いた曲線として当てはめる (fit::fit_open)
+//! 6. 太さを振って描画し、元の成分との IoU が最大の太さを選ぶ。IoU が足りなければ塗りのまま
 //!
 //! 太さは成分ごとに 1 つ (入り抜きのある線は平均の太さになる)。
 
@@ -58,6 +60,17 @@ impl Grid {
     }
     fn neighbors(&self, m: &[bool], x: i32, y: i32) -> [bool; 8] {
         NB.map(|(dx, dy)| self.at(m, x + dx, y + dy))
+    }
+    /// 画像の座標 q での値 (画素の中心の値を双線形に補間する。格子の外は 0)
+    fn value_at(&self, v: &[f64], q: P) -> f64 {
+        let (fx, fy) = (q.x - self.x0 as f64 - 0.5, q.y - self.y0 as f64 - 0.5);
+        let (x, y) = (fx.floor(), fy.floor());
+        let (tx, ty) = (fx - x, fy - y);
+        let at = |x: f64, y: f64| {
+            let (x, y) = (x as i32, y as i32);
+            if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h { v[y as usize * self.w + x as usize] } else { 0.0 }
+        };
+        (at(x, y) * (1.0 - tx) + at(x + 1.0, y) * tx) * (1.0 - ty) + (at(x, y + 1.0) * (1.0 - tx) + at(x + 1.0, y + 1.0) * tx) * ty
     }
 }
 
@@ -199,15 +212,26 @@ fn edges(m: &[bool], g: &Grid) -> Vec<Edge> {
     out
 }
 
-/// 短いひげを刈り、分岐が 2 本だけになった点で辺をつなぐ
-fn prune(mut es: Vec<Edge>, spur: f64) -> Vec<Edge> {
-    let ends = |es: &[Edge], q: (i32, i32)| es.iter().filter(|e| e.px[0] == q || *e.px.last().unwrap() == q).count();
+/// 短いひげを刈り、分岐が 2 本だけになった点で辺をつなぐ。dt は成分の内側から外までの距離
+fn prune(mut es: Vec<Edge>, spur: f64, dt: &[f64], g: &Grid) -> Vec<Edge> {
+    // 点 q に接する辺の端の数 (始点に戻る輪は 2 と数える)
+    let ends =
+        |es: &[Edge], q: (i32, i32)| es.iter().map(|e| (e.px[0] == q) as usize + (*e.px.last().unwrap() == q) as usize).sum::<usize>();
+    let r = |q: (i32, i32)| dt[q.1 as usize * g.w + q.0 as usize];
+    // 先端の円が分岐点の円にほぼ収まる (刈っても覆う範囲が変わらない) ひげだけを刈る。
+    // 別の線の脇から突き出た短い線 (枝の丸い端など) は残す
+    let covered = |tip: (i32, i32), node: (i32, i32)| {
+        let d = (((tip.0 - node.0).pow(2) + (tip.1 - node.1).pow(2)) as f64).sqrt();
+        d + r(tip) <= r(node) + 1.0
+    };
     loop {
         // ひげ: 片端が行き止まり (その点に他の辺が無い)、もう片端が分岐点で、短い
         let spur_at = (0..es.len()).find(|&i| {
             let e = &es[i];
             let (a, b) = (e.px[0], *e.px.last().unwrap());
-            a != b && (e.px.len() as f64) < spur && ((ends(&es, a) == 1 && ends(&es, b) >= 3) || (ends(&es, b) == 1 && ends(&es, a) >= 3))
+            a != b
+                && (e.px.len() as f64) < spur
+                && ((ends(&es, a) == 1 && ends(&es, b) >= 3 && covered(a, b)) || (ends(&es, b) == 1 && ends(&es, a) >= 3 && covered(b, a)))
         });
         let Some(i) = spur_at else { break };
         es.remove(i);
@@ -263,6 +287,156 @@ fn smooth(px: &[(i32, i32)], g: &Grid) -> Vec<P> {
             pts[i - r..=i + r].iter().fold(p(0.0, 0.0), |s, &q| s + q) * (1.0 / (2 * r + 1) as f64)
         })
         .collect()
+}
+
+/// 角の候補: (点の位置, 交点, 前の直線, 後の直線)。直線は (通る点, 向き)
+type Corner = (isize, P, (P, P), (P, P));
+
+/// 細線化で削られた角を戻す。
+///
+/// 細線化は角の内側を削るので、骨格は角を面取りした形になり、丸い継ぎ目で描いても角が欠ける。
+/// 面取りの前後の画素列がまっすぐなら、2 直線の交点を角とし、面取りの点を交点 1 つに置き換える。
+/// 交点は丸い継ぎ目の円の中心にあたり、外までの距離が面取りの点以上 (面取りの点は角の内側に寄る) のものだけにする。
+/// 曲がり (円弧) では、交点が円弧から外側にずれた分だけ外までの距離が縮むので、角にしない
+/// (ずれが 0.75px 以下の緩い曲がりは角にしても見た目がほぼ変わらない)。
+/// 閉じた線 (先頭と末尾が同じ点) は巡回で調べ、角があれば角から始まるように回す
+fn sharpen(pts: Vec<P>, w0: f64, dt: &[f64], g: &Grid, corner_deg: f64) -> Vec<P> {
+    let closed = pts.len() > 4 && pts[0] == pts[pts.len() - 1];
+    let n = if closed { pts.len() - 1 } else { pts.len() };
+    let r = (w0.ceil() as usize).max(2); // 面取りの半分の長さの上限 (点の数)
+    let k = ((1.5 * w0).ceil() as usize).max(5); // 角の前後で直線を当てる点の数
+    if n < 2 * (r + k) + 1 {
+        return pts;
+    }
+    let at = |i: isize| pts[i.rem_euclid(n as isize) as usize];
+    let run = |a: isize, b: isize| (a..=b).map(at).collect::<Vec<P>>();
+    let mut cand: Vec<Corner> = Vec::new();
+    let range = if closed { 0..n as isize } else { (r + k) as isize..(n - r - k) as isize };
+    for i in range {
+        let (ri, ki) = (r as isize, k as isize);
+        let (Some(l1), Some(l2)) = (fit::fit_line(&run(i - ri - ki, i - ri), 0.75), fit::fit_line(&run(i + ri, i + ri + ki), 0.75)) else {
+            continue;
+        };
+        let (c1, d1) = l1;
+        let (c2, d2) = l2;
+        let d1 = if d1.dot(at(i - ri) - at(i - ri - ki)) < 0.0 { d1 * -1.0 } else { d1 };
+        let d2 = if d2.dot(at(i + ri + ki) - at(i + ri)) < 0.0 { d2 * -1.0 } else { d2 };
+        let den = d1.cross(d2);
+        let turn = d1.dot(d2).clamp(-1.0, 1.0).acos();
+        if den.abs() < 1e-6 || turn.to_degrees() <= corner_deg {
+            continue;
+        }
+        let x = c1 + d1 * ((c2 - c1).cross(d2) / den);
+        // 交点は前後の直線の先 (面取りの側) にあり、丸い継ぎ目の中心にあたる。
+        // 面取りの深さは、太さの半分 R・角の内角 θ で R (1/sin(θ/2) - 1) ほどなので、それより遠い交点は角にしない
+        let ri = g.value_at(dt, at(i));
+        let depth = ri * (1.0 / ((std::f64::consts::PI - turn) / 2.0).sin().max(0.05) - 0.5) + 1.5;
+        if (x - c1).dot(d1) <= 0.0
+            || (x - c2).dot(d2) >= 0.0
+            || (x - at(i)).len() > depth.min(2.0 * r as f64)
+            || g.value_at(dt, x) < (ri - 0.75).max(1.0)
+        {
+            continue;
+        }
+        cand.push((i, x, (c1, d1), (c2, d2)));
+    }
+    // 同じ角の候補は、交点に最も近い点 (面取りの中ほど) のものだけ残す
+    cand.sort_by(|a, b| (a.1 - at(a.0)).len().total_cmp(&(b.1 - at(b.0)).len()));
+    let mut corners: Vec<Corner> = Vec::new();
+    for c in cand {
+        if corners.iter().all(|d| (d.1 - c.1).len() > r as f64) {
+            corners.push(c);
+        }
+    }
+    if corners.is_empty() {
+        return pts;
+    }
+    // 面取りの点 (どちらの直線からも離れた点) を消し、角の位置に交点を置く
+    let off = |q: P, (c, d): (P, P)| (q - c).cross(d).abs() > 0.5;
+    let mut val: Vec<Option<P>> = (0..n).map(|i| Some(pts[i])).collect();
+    let idx = |i: isize| i.rem_euclid(n as isize) as usize;
+    for &(i, x, l1, l2) in &corners {
+        let lim = 2 * r as isize;
+        let mut a = i;
+        while i - a < lim && off(at(a - 1), l1) {
+            a -= 1;
+        }
+        let mut b = i;
+        while b - i < lim && off(at(b + 1), l2) {
+            b += 1;
+        }
+        for j in a..=b {
+            val[idx(j)] = None;
+        }
+        val[idx(i)] = Some(x);
+    }
+    if !closed {
+        return val.into_iter().flatten().collect();
+    }
+    let s = idx(corners[0].0);
+    let mut out: Vec<P> = (0..n).filter_map(|t| val[(s + t) % n]).collect();
+    out.push(out[0]);
+    out
+}
+
+/// 開いた線の端を、細線化で縮んだ分だけ延ばす。
+///
+/// 骨格の端は、行き止まりでは丸い端の中心より手前で止まり、分岐点では他の線の中心へ曲がり込む
+/// (枝の丸い端が他の線の脇から突き出ていても、その手前で止まる)。
+/// 分岐点の側は、分岐点の円とこの線の太さの半分を合わせた距離より内の点 (分岐に引かれて曲がった所) を除いてから、
+/// 端の向きにまっすぐ、外までの距離が太さの半分ほどある間だけ延ばす (丸い端の中心まで)
+fn extend_ends(mut pts: Vec<P>, junction: [bool; 2], dt: &[f64], g: &Grid) -> Vec<P> {
+    if pts.len() < 4 || pts[0] == pts[pts.len() - 1] {
+        return pts;
+    }
+    let mut ds: Vec<f64> = pts.iter().map(|&q| g.value_at(dt, q)).collect();
+    ds.sort_by(f64::total_cmp);
+    let r = ds[ds.len() / 2];
+    // 端 pts[0] を向き (pts[k] → pts[0]) にまっすぐ延ばした先。外までの距離が太さの半分ほどある間だけ進む
+    let reach = |pts: &[P], extra: f64| {
+        let k = (r.ceil() as usize + 1).min(pts.len() - 1).max(1);
+        let t = (pts[0] - pts[k]).norm();
+        let mut tip = pts[0];
+        let mut s = 0.5;
+        while s <= 2.0 * r + 1.0 + extra {
+            let q = pts[0] + t * s;
+            if g.value_at(dt, q) < r - 0.25 {
+                break;
+            }
+            tip = q;
+            s += 0.5;
+        }
+        tip
+    };
+    for (end, &junc) in junction.iter().enumerate() {
+        if end == 1 {
+            pts.reverse();
+        }
+        let q0 = pts[0];
+        let mut tip = reach(&pts, 0.0);
+        if junc {
+            let rad = g.value_at(dt, q0) + r;
+            let keep = pts.len().div_ceil(2);
+            let cut = pts.iter().take(pts.len() - keep).take_while(|&&q| (q - q0).len() < rad).count();
+            if cut > 0 {
+                // 曲がり込みを除いて延ばし、元の端より先まで届いたときだけ置き換える
+                let rest = &pts[cut..];
+                let t2 = reach(rest, rad);
+                let dir = (t2 - rest[0]).norm();
+                if (t2 - rest[0]).dot(dir) >= (q0 - rest[0]).dot(dir) + 0.5 {
+                    pts.drain(..cut);
+                    tip = t2;
+                }
+            }
+        }
+        if tip != pts[0] {
+            pts.insert(0, tip);
+        }
+        if end == 1 {
+            pts.reverse();
+        }
+    }
+    pts
 }
 
 /// 線を局所格子で描き、塗られた画素 (輝度 < 0.5) のマスクを返す
@@ -326,13 +500,17 @@ fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut 
     if (dts.len() as f64) < 3.0 * w0 {
         return None;
     }
-    let es = prune(edges(&sk, &g), w0.max(3.0));
+    let es = prune(edges(&sk, &g), w0.max(3.0), &dt, &g);
+    // 辺の端が分岐点か: 近く (2 画素以内) にある辺の端の数。分岐点は隣り合う数画素に分かれることがある
+    let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs().max((a.1 - b.1).abs()) <= 2;
+    let node_deg = |q: (i32, i32)| es.iter().map(|e| near(e.px[0], q) as usize + near(*e.px.last().unwrap(), q) as usize).sum::<usize>();
     let mut st_local = Stats::default();
     let strokes: Vec<Stroke> = es
         .iter()
         .filter(|e| e.px.len() >= 2)
         .map(|e| {
-            let pts = smooth(&e.px, &g);
+            let pts = sharpen(smooth(&e.px, &g), w0, &dt, &g, prm.corner_deg);
+            let pts = extend_ends(pts, [e.px[0], *e.px.last().unwrap()].map(|q| node_deg(q) >= 3), &dt, &g);
             let (start, segs) = fit::fit_open(&pts, prm, &mut st_local);
             Stroke { start, segs, width: w0 }
         })
@@ -352,11 +530,52 @@ fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut 
             best = (v, wd);
         }
     }
+    let drawn = rasterize(&strokes, best.1, &g);
+    let md = max_dev(&drawn, &local, g.w, g.h);
+    if std::env::var("SDBG").is_ok() {
+        if let (Some(da), Some(db)) = (crate::eval::distance_to(&drawn, g.w, g.h), crate::eval::distance_to(&local, g.w, g.h)) {
+            let mut v: Vec<(f64, usize, bool)> =
+                (0..local.len()).filter(|&i| local[i] != drawn[i]).map(|i| (if drawn[i] { db[i] } else { da[i] }, i, drawn[i])).collect();
+            v.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (d, i, extra) in v.iter().take(3) {
+                eprintln!(
+                    "  dev {d:.2} at ({},{}) {}",
+                    i % g.w + g.x0 as usize,
+                    i / g.w + g.y0 as usize,
+                    if *extra { "extra" } else { "missing" }
+                );
+            }
+        }
+        eprintln!(
+            "comp bbox=({},{} {}x{}) px={} w0={w0:.2} edges={} best={:.3}@{:.2} dev={md:.2} segs={:?}",
+            g.x0,
+            g.y0,
+            g.w,
+            g.h,
+            px.len(),
+            strokes.len(),
+            best.0,
+            best.1,
+            strokes.iter().map(|s| s.segs.len()).collect::<Vec<_>>()
+        );
+        if std::env::var("SDBG").unwrap() == "img" {
+            let mut img = image::RgbImage::new(g.w as u32, g.h as u32);
+            for i in 0..local.len() {
+                let c = match (local[i], drawn[i]) {
+                    (true, true) => [0, 0, 0],
+                    (true, false) => [255, 0, 0],
+                    (false, true) => [0, 180, 0],
+                    _ => [255, 255, 255],
+                };
+                img.put_pixel((i % g.w) as u32, (i / g.w) as u32, image::Rgb(c));
+            }
+            img.save(format!("/tmp/claude-0/s/619792037314/scratchpad/dbg_{}_{}.png", g.x0, g.y0)).unwrap();
+        }
+    }
     if best.0 < o.min_iou {
         return None;
     }
-    let drawn = rasterize(&strokes, best.1, &g);
-    if max_dev(&drawn, &local, g.w, g.h) > o.max_dev.max(o.max_dev_ratio * best.1) {
+    if md > o.max_dev.max(o.max_dev_ratio * best.1) {
         return None;
     }
     st.lines += st_local.lines;
@@ -435,6 +654,47 @@ mod tests {
         let (strokes, rest) = extract(&mask, w as usize, h as usize, &prm, &StrokeOpts::default(), &mut Stats::default());
         assert!(strokes.is_empty());
         assert_eq!(rest, mask);
+    }
+
+    /// 閉じた線 (角のある多角形・円) は 1 本の線になる。細線化で削られた角は戻り、
+    /// 多角形の頂点の近くに区間の端 (角) がくる
+    #[test]
+    fn extracts_closed_lines_with_corners() {
+        let shapes: [(&str, &[(f64, f64)]); 3] = [
+            (r##"<rect x="12" y="12" width="56" height="40"/>"##, &[(12.0, 12.0), (68.0, 12.0), (68.0, 52.0), (12.0, 52.0)]),
+            (r##"<path d="M10 10L70 10L40 56Z"/>"##, &[(10.0, 10.0), (70.0, 10.0), (40.0, 56.0)]),
+            (r##"<circle cx="40" cy="32" r="20"/>"##, &[]),
+        ];
+        for (shape, corners) in shapes {
+            let (w, h) = (80, 64);
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 64"><rect width="80" height="64" fill="#fff"/><g fill="none" stroke="#000" stroke-width="5" stroke-linejoin="round">{shape}</g></svg>"##
+            );
+            let mask: Vec<bool> = crate::render(&svg, w, h).iter().map(|c| c[0] < 128).collect();
+            let prm = Params { tol: 1.0, corner_deg: 50.0 };
+            let (strokes, rest) = extract(&mask, w as usize, h as usize, &prm, &StrokeOpts::default(), &mut Stats::default());
+            assert!(!strokes.is_empty() && !rest.iter().any(|&v| v), "{shape}: {strokes:?}");
+            assert!((strokes[0].width - 5.0).abs() <= 0.75, "{shape}: {}", strokes[0].width);
+            let mut ends = vec![strokes[0].start];
+            ends.extend(strokes[0].segs.iter().map(|sg| match sg {
+                Seg::Line(e) | Seg::Quad(_, e) | Seg::Cubic(_, _, e) => *e,
+            }));
+            for &(x, y) in corners {
+                let d = ends.iter().map(|&q| (q - p(x, y)).len()).fold(f64::INFINITY, f64::min);
+                assert!(d < 1.5, "{shape}: 角 ({x},{y}) から {d:.2}px ({ends:?})");
+            }
+        }
+    }
+
+    /// 枝の丸い端が、つながる線の脇から突き出ていても (分岐の先で止まる骨格を延ばして) 線になる
+    #[test]
+    fn extracts_branch_ending_past_junction() {
+        let (w, h) = (70, 60);
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 70 60"><rect width="70" height="60" fill="#fff"/><path d="M20 54C20 34 34 18 58 6M28 34C12 30 8 20 12 10" fill="none" stroke="#000" stroke-width="5" stroke-linecap="round"/></svg>"##;
+        let mask: Vec<bool> = crate::render(svg, w, h).iter().map(|c| c[0] < 128).collect();
+        let prm = Params { tol: 1.0, corner_deg: 50.0 };
+        let (strokes, rest) = extract(&mask, w as usize, h as usize, &prm, &StrokeOpts::default(), &mut Stats::default());
+        assert!(!strokes.is_empty() && !rest.iter().any(|&v| v), "{strokes:?}");
     }
 
     /// T 字は、ひげを刈ったうえで 2 本 (または 3 本) の線になり、成分全体を覆う

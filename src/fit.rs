@@ -515,7 +515,7 @@ fn tls(pc: &[P]) -> (P, P) {
 }
 
 /// 全最小二乗 (TLS) で直線を当て、最大距離が tol 未満なら (重心, 方向) を返す
-fn fit_line(pc: &[P], tol: f64) -> Option<(P, P)> {
+pub(crate) fn fit_line(pc: &[P], tol: f64) -> Option<(P, P)> {
     let n = pc.len() as f64;
     let c = pc.iter().fold(p(0.0, 0.0), |s, &q| s + q) * (1.0 / n);
     let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
