@@ -26,8 +26,8 @@ fn goal_opts<'a>(oracle: refine::Oracle<'a>, check: refine::GoalCheck<'a>) -> re
 }
 
 /// 合成画像 seed..seed+n を refine まで進め、目標モードで簡約して、描画で確かめた候補を行にする。
-/// スレッド数によらず同じ行が同じ順で出る
-pub fn gen_goal_rows(seed: u64, n: usize, size: usize, refine_iters: usize, goal: eval::Goal, threads: usize) -> Vec<String> {
+/// スレッド数によらず同じ行が同じ順で出る。2 つ目の値は、指標が有限でないので除いた試行の数
+pub fn gen_goal_rows(seed: u64, n: usize, size: usize, refine_iters: usize, goal: eval::Goal, threads: usize) -> (Vec<String>, usize) {
     let t0 = std::time::Instant::now();
     let done = std::sync::atomic::AtomicUsize::new(0);
     let rows = par_map(n, threads, |i| {
@@ -44,13 +44,29 @@ pub fn gen_goal_rows(seed: u64, n: usize, size: usize, refine_iters: usize, goal
         if k.is_multiple_of(20) {
             eprintln!("  {k}/{n} 枚 ({:.0}s)", t0.elapsed().as_secs_f64());
         }
-        log.iter().filter_map(|r| dataset::format_goal_row(s, r)).collect::<Vec<_>>()
+        let rows: Vec<String> = log.iter().filter_map(|r| dataset::format_goal_row(s, r)).collect();
+        let excluded = log.iter().filter(|r| r.goal.is_some()).count() - rows.len();
+        (rows, excluded)
     });
-    rows.into_iter().flatten().collect()
+    let excluded = rows.iter().map(|r| r.1).sum();
+    (rows.into_iter().flat_map(|r| r.0).collect(), excluded)
 }
 
+/// .meta の goal の書式 (parse_goal_text で読み戻せる)
 fn goal_text_short(g: &eval::Goal) -> String {
     format!("min_repro={},max_bad={},max_dist={},max_edge={}", g.min_repro, g.max_bad, g.max_dist, g.max_edge)
+}
+
+/// goal_text_short の逆。4 つの上限がそろっていなければ None
+pub fn parse_goal_text(s: &str) -> Option<eval::Goal> {
+    let mut v = [None; 4];
+    for kv in s.split(',') {
+        let (k, x) = kv.split_once('=')?;
+        let i = ["min_repro", "max_bad", "max_dist", "max_edge"].iter().position(|n| *n == k)?;
+        v[i] = Some(x.parse::<f64>().ok().filter(|x| !x.is_nan())?);
+    }
+    let [min_repro, max_bad, max_dist, max_edge] = v;
+    Some(eval::Goal { min_repro: min_repro?, max_bad: max_bad?, max_dist: max_dist?, max_edge: max_edge? })
 }
 
 pub struct GenGoalOpts {
@@ -64,7 +80,7 @@ pub struct GenGoalOpts {
 
 pub fn gen_goal_data(out: &std::path::Path, o: &GenGoalOpts) {
     let t0 = std::time::Instant::now();
-    let rows = gen_goal_rows(o.seed, o.n, o.size, o.refine_iters, o.goal, o.threads);
+    let (rows, excluded) = gen_goal_rows(o.seed, o.n, o.size, o.refine_iters, o.goal, o.threads);
     let mut text = dataset::goal_header() + "\n";
     for r in &rows {
         text += r;
@@ -93,6 +109,7 @@ pub fn gen_goal_data(out: &std::path::Path, o: &GenGoalOpts) {
         ("goal", goal_text_short(&o.goal)),
         ("features", refine::FEATURE_NAMES.join(",")),
         ("rows", parsed.len().to_string()),
+        ("excluded_nonfinite", excluded.to_string()),
         ("images_with_rows", images.to_string()),
         ("accepted", accepted.to_string()),
         ("pass", pass.to_string()),
@@ -100,7 +117,8 @@ pub fn gen_goal_data(out: &std::path::Path, o: &GenGoalOpts) {
         ("generator", format!("vecfit {}", env!("CARGO_PKG_VERSION"))),
     ];
     let mp = meta_path(out);
-    std::fs::write(&mp, meta.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect::<String>()).unwrap();
+    write_atomic(&mp, meta.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect::<String>())
+        .unwrap_or_else(|e| panic!("{}: {e}", mp.display()));
     println!(
         "seeds {}..{} の {} 枚 ({images} 枚に候補あり) から {} 件 (目標を満たす {pass}, 採用 {accepted}) -> {} ({:.0}s)",
         o.seed,
@@ -141,9 +159,20 @@ pub fn train_goal(data: &std::path::Path, out: &std::path::Path, epochs: usize, 
     let get = |k: &str| dataset::meta_get(&dmeta, k).unwrap_or("?").to_string();
     println!("データ {} ({}, seeds {}, size {}, 目標 {})", data.display(), get("schema"), get("seeds"), get("size"), get("goal"));
     println!("  {} 件 / fnv1a64 {hash}", rows.len());
+    // 食い違う .meta の出どころ (seeds, 目標) をモデルに書き写さない
     if !dmeta.is_empty() && (get("rows") != rows.len().to_string() || get("fnv1a64") != hash) {
-        eprintln!("警告: .meta の件数またはハッシュがデータと一致しない (meta: {} 件, {})", get("rows"), get("fnv1a64"));
+        eprintln!(
+            ".meta の件数またはハッシュがデータと一致しない (meta: {} 件, {})。gen-data --goal で作り直す",
+            get("rows"),
+            get("fnv1a64")
+        );
+        std::process::exit(1);
     }
+    // 採否 (accepted) はデータを作ったときの目標での記録なので、絞り込みの判定も同じ目標で測る
+    let goal = dataset::meta_get(&dmeta, "goal").and_then(parse_goal_text).unwrap_or_else(|| {
+        println!("注意: .meta に目標が無いので、絞り込みの判定は既定の目標で測る");
+        eval::Goal::default()
+    });
     // 画像単位で分ける (同じ画像の候補が両方に入ると検証が甘くなる)
     let (va, tr): (Vec<&dataset::GoalRow>, Vec<&dataset::GoalRow>) = rows.iter().partition(|r| r.seed % 5 == 0);
     let imgs = |v: &[&dataset::GoalRow]| v.iter().map(|r| r.seed).collect::<std::collections::HashSet<_>>().len();
@@ -175,10 +204,12 @@ pub fn train_goal(data: &std::path::Path, out: &std::path::Path, epochs: usize, 
 
     // 評価 2: 絞り込みの判定。目標を満たしている状態の候補で、残す割合 (描画の手間) と、
     // 実際に採用された候補 (目標を満たしたままバイト数が減る) のうち残る割合 (取りこぼしの少なさ)
-    let goal = eval::Goal::default();
     let live: Vec<&&dataset::GoalRow> = va.iter().filter(|r| goal.passes(&r.trial.cur_metrics())).collect();
     let good = live.iter().filter(|r| r.accepted).count();
-    println!("\n絞り込みの判定 (検証のうち、目標を満たしている状態の候補 {} 件、採用 {good} 件。目標は既定値)", live.len());
+    println!(
+        "\n絞り込みの判定 (検証のうち、目標を満たしている状態の候補 {} 件、採用 {good} 件。目標はデータを作ったときのもの)",
+        live.len()
+    );
     println!("{:>8} {:>12} {:>16} {:>12}", "余裕幅", "残す割合", "採用のうち残す", "残す中の採用");
     let mut keep_stats = Vec::new();
     for margin in MARGINS {

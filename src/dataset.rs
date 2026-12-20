@@ -139,11 +139,15 @@ pub fn goal_header() -> String {
     cols.join("\t")
 }
 
-/// 目標モードで記録した試行を 1 行にする (目標の指標の無い試行は None)
+/// 目標モードで記録した試行を 1 行にする。目標の指標の無い試行と、指標が有限でない試行
+/// (輪郭が片方にしか無いと輪郭のずれは無限大になる) は None
 pub fn format_goal_row(seed: u64, s: &Sample) -> Option<String> {
     let g = s.goal?;
-    let xs: Vec<String> = s.x.iter().map(|v| format!("{v:.6}")).collect();
     let d = g.delta;
+    if !g.cur.iter().chain([d.nonrepro_px, d.bad_px, d.dist_mpx, d.edge_max].iter()).all(|v| v.is_finite()) {
+        return None;
+    }
+    let xs: Vec<String> = s.x.iter().map(|v| format!("{v:.6}")).collect();
     let [repro, bad, dist, edge] = g.cur;
     Some(format!(
         "{seed}\t{}\t{}\t{}\t{}\t{repro:.8}\t{bad:.8}\t{dist:.6}\t{edge:.6}\t{}\t{}\t{:.3}\t{:.3}\t{:.6}\t{:.6}\t{}\t{}",
@@ -277,6 +281,10 @@ mod tests {
     fn goal_roundtrip_and_checks() {
         // 目標の指標の無い試行は行にならない
         assert!(format_goal_row(3, &sample(0, "1/2/merge:3")).is_none());
+        // 輪郭が消えて輪郭のずれが無限大になった試行も行にならない
+        let mut inf = goal_sample(0, "1/2/remove");
+        inf.goal.as_mut().unwrap().delta.dist_mpx = f64::INFINITY;
+        assert!(format_goal_row(3, &inf).is_none());
         let r0 = format_goal_row(3, &goal_sample(0, "1/2/merge:3")).unwrap();
         let r1 = format_goal_row(3, &goal_sample(1, "1/2/merge:3")).unwrap();
         let rows = parse_goal(&format!("{}\n{r0}\n{r1}\n", goal_header())).unwrap();

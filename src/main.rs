@@ -1731,8 +1731,8 @@ mod tests {
     #[test]
     fn gen_goal_rows_is_reproducible() {
         let goal = eval::Goal::default();
-        let a = goalml::gen_goal_rows(11, 2, 64, 10, goal, 1);
-        let b = goalml::gen_goal_rows(11, 2, 64, 10, goal, 2);
+        let (a, _) = goalml::gen_goal_rows(11, 2, 64, 10, goal, 1);
+        let (b, _) = goalml::gen_goal_rows(11, 2, 64, 10, goal, 2);
         assert!(!a.is_empty());
         assert_eq!(a, b);
         let text = dataset::goal_header() + "\n" + &a.join("\n") + "\n";
@@ -1740,6 +1740,17 @@ mod tests {
         assert!(rows.iter().all(|r| (11..13).contains(&r.seed) && r.trial.npx == 64.0 * 64.0));
         // 採用されたのは、目標を満たしたままバイト数が減る (か、はみ出しが減る) 候補だけ
         assert!(rows.iter().filter(|r| r.accepted && goal.passes(&r.trial.cur_metrics())).all(|r| r.trial.pass && r.dbytes < 0));
+    }
+
+    /// .meta の目標は読み戻せる。欠けや不明なキーは None
+    #[test]
+    fn goal_text_roundtrip() {
+        let g = eval::Goal { min_repro: 0.95, max_bad: 0.02, max_dist: 0.3, max_edge: 4.0 };
+        assert_eq!(goalml::parse_goal_text("min_repro=0.95,max_bad=0.02,max_dist=0.3,max_edge=4"), Some(g));
+        assert_eq!(goalml::parse_goal_text("min_repro=0.95,max_bad=0.02,max_dist=0.3"), None);
+        assert_eq!(goalml::parse_goal_text("min_repro=0.95,max_bad=0.02,max_dist=0.3,max_edge=4,x=1"), None);
+        assert_eq!(goalml::parse_goal_text("min_repro=NaN,max_bad=0.02,max_dist=0.3,max_edge=4"), None);
+        assert_eq!(goalml::parse_goal_text("?"), None);
     }
 
     #[test]
