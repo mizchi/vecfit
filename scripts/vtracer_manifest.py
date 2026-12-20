@@ -23,7 +23,13 @@ GRID = list(itertools.product(["spline", "polygon"], [1, 4], [6, 8], [8, 16], [0
 
 def main(d: str) -> None:
     rows = []
-    images = sorted(f for f in os.listdir(os.path.join(d, "images")) if f.endswith(".png"))
+    with open(os.path.join(d, "manifest.tsv"), encoding="utf-8") as fh:
+        base = fh.read()
+    if base and not base.endswith("\n"):
+        base += "\n"
+    # 入力は今の manifest に載っている画像だけ (ディレクトリに前の実行の画像が残っていても拾わない)
+    listed = [line.split("\t")[1] for line in base.splitlines()[1:] if line and not line.startswith("#")]
+    images = sorted({os.path.basename(p) for p in listed if p.startswith("images/")})
 
     def convert(src: str, rel: str, cfg) -> None:
         os.makedirs(os.path.join(d, os.path.dirname(rel)), exist_ok=True)
@@ -39,13 +45,10 @@ def main(d: str) -> None:
         rel = f"vtracer/default/{stem}.svg"
         convert(f, rel, None)
         rows.append(("vtracer 既定", f"images/{f}", rel))
-    with open(os.path.join(d, "manifest.tsv"), encoding="utf-8") as fh:
-        base = fh.read()
-    if base and not base.endswith("\n"):
-        base += "\n"
     out = os.path.join(d, "manifest_vt.tsv")
-    with open(out, "w", encoding="utf-8") as fh:
+    with open(out + ".tmp", "w", encoding="utf-8") as fh:
         fh.write(base + "".join("\t".join(r) + "\n" for r in rows))
+    os.replace(out + ".tmp", out)
     print(f"-> {out} ({len(rows)} 行を追加)")
 
 

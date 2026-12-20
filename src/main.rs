@@ -1388,6 +1388,12 @@ fn write_eval_dir(dir: &std::path::Path, items: &[EvalItem], res: &[Vec<StageEva
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, bytes).unwrap();
     };
+    // 使い回したディレクトリで途中で止まっても、古い manifest が新旧の混ざったファイルを指さないよう、先に消す
+    let path = dir.join("manifest.tsv");
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{}: {e}", path.display()),
+        _ => {}
+    }
     let mut manifest = String::from("method\timage\tsvg\n");
     let mut used = std::collections::HashSet::new();
     for (i, (name, px, w, h, reference)) in items.iter().enumerate() {
@@ -1414,8 +1420,11 @@ fn write_eval_dir(dir: &std::path::Path, items: &[EvalItem], res: &[Vec<StageEva
             }
         }
     }
-    std::fs::write(dir.join("manifest.tsv"), manifest).unwrap();
-    println!("-> {} (vecfit score {} で採点し直せる)", dir.display(), dir.join("manifest.tsv").display());
+    // 書きかけの manifest を読まれないよう、別名で書いてから置き換える
+    let tmp = dir.join("manifest.tsv.tmp");
+    std::fs::write(&tmp, manifest).unwrap();
+    std::fs::rename(&tmp, &path).unwrap();
+    println!("-> {} (vecfit score {} で採点し直せる)", dir.display(), path.display());
 }
 
 /// 採点する出力 1 つ。m は元画像と 1× で比べた結果 (SVG が読めなければ None)
