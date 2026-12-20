@@ -10,7 +10,8 @@
 //! 4. 細線化で縮んだ所を戻す: 面取りされた角を 2 直線の交点に戻し (sharpen)、
 //!    行き止まりと分岐点で止まった端を延ばす (extend_ends)。閉じた線は角から始まるように回す
 //! 5. 辺ごとに中心線を開いた曲線として当てはめる (fit::fit_open)
-//! 6. 太さを振って描画し、元の成分との IoU が最大の太さを選ぶ。IoU が足りなければ塗りのまま
+//! 6. 太さを振って描画し、元の成分との IoU が最大の太さを選ぶ。一致度 (隣の画素までの食い違いを数えない IoU) が
+//!    足りない、ずれが大きい、細い線に尖った先がある、のどれかなら塗りのまま
 //!
 //! 太さは成分ごとに 1 つ (入り抜きのある線は平均の太さになる)。
 
@@ -28,8 +29,8 @@ pub struct Stroke {
 pub struct StrokeOpts {
     /// これより太い成分は線にしない [px]
     pub max_width: f64,
-    /// 線にした描画と元の成分の IoU の下限
-    pub min_iou: f64,
+    /// 線にした描画と元の成分の一致度 (agreement: 隣の画素までの食い違いを一致と数えた IoU) の下限
+    pub min_agree: f64,
     /// 線にした描画と元の成分の、はみ出し・欠けの最大の幅の上限は max(max_dev [px], max_dev_ratio × 太さ)。
     /// 先が尖った線や、別の色の下にもぐる線の端 (丸い端では表せず、太さの半分ほどずれる) を塗りのまま残す。
     /// 曲がり角の丸めなど、太さに比例して仕上げで詰められるずれは通す
@@ -39,7 +40,7 @@ pub struct StrokeOpts {
 
 impl Default for StrokeOpts {
     fn default() -> Self {
-        StrokeOpts { max_width: 32.0, min_iou: 0.8, max_dev: 2.5, max_dev_ratio: 0.35 }
+        StrokeOpts { max_width: 32.0, min_agree: 0.95, max_dev: 2.5, max_dev_ratio: 0.35 }
     }
 }
 
@@ -452,10 +453,31 @@ fn rasterize(strokes: &[Stroke], width: f64, g: &Grid) -> Vec<bool> {
     crate::render(&svg, g.w as u32, g.h as u32).iter().map(|c| (c[0] as u32 + c[1] as u32 + c[2] as u32) < 384).collect()
 }
 
-/// a と b の食い違う画素の、相手の形からの距離の最大
-fn max_dev(a: &[bool], b: &[bool], w: usize, h: usize) -> f64 {
-    let (Some(da), Some(db)) = (crate::eval::distance_to(a, w, h), crate::eval::distance_to(b, w, h)) else { return f64::INFINITY };
-    (0..a.len()).filter(|&i| a[i] != b[i]).map(|i| if a[i] { db[i] } else { da[i] }).fold(0.0, f64::max)
+/// 食い違いを数えない距離: 相手の形の隣の画素 (斜めを含む) まで
+const NEAR: f64 = 1.5;
+
+/// a と b の一致度と、食い違う画素の相手の形からの距離の最大。
+/// 一致度は IoU の、相手の形の隣の画素までの食い違い (縁のアンチエイリアスや 1px の位置ずれ) を一致と数えたもの:
+/// (共通 + 近い食い違い) / 和集合。細い線ほど縁の画素の割合が大きく、IoU が下がるのを避ける
+fn agreement(a: &[bool], b: &[bool], w: usize, h: usize) -> (f64, f64) {
+    let (Some(da), Some(db)) = (crate::eval::distance_to(a, w, h), crate::eval::distance_to(b, w, h)) else { return (0.0, f64::INFINITY) };
+    let (mut ok, mut u, mut dev) = (0usize, 0usize, 0.0f64);
+    for i in 0..a.len() {
+        if !(a[i] || b[i]) {
+            continue;
+        }
+        u += 1;
+        let d = if a[i] == b[i] {
+            0.0
+        } else if a[i] {
+            db[i]
+        } else {
+            da[i]
+        };
+        ok += (d < NEAR) as usize;
+        dev = dev.max(d);
+    }
+    (ok as f64 / u as f64, dev)
 }
 
 fn iou(a: &[bool], b: &[bool]) -> f64 {
@@ -467,7 +489,7 @@ fn iou(a: &[bool], b: &[bool]) -> f64 {
     if u == 0 { 0.0 } else { i as f64 / u as f64 }
 }
 
-/// 成分 1 つを線にしてみる。線にできれば (線, 太さ, IoU)
+/// 成分 1 つを線にしてみる。線にできれば (線, IoU)
 fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut Stats) -> Option<(Vec<Stroke>, f64)> {
     let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
     for &i in px {
@@ -504,6 +526,22 @@ fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut 
     // 辺の端が分岐点か: 近く (2 画素以内) にある辺の端の数。分岐点は隣り合う数画素に分かれることがある
     let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs().max((a.1 - b.1).abs()) <= 2;
     let node_deg = |q: (i32, i32)| es.iter().map(|e| near(e.px[0], q) as usize + near(*e.px.last().unwrap(), q) as usize).sum::<usize>();
+    // 尖った先: 行き止まりの骨格の端が、外までの距離が線の中ほどの 0.6 倍に満たない所 (先へ向かって細くなる) にあるもの。
+    // 丸い端なら、骨格は端の円の中心のあたりで止まり、外までの距離は線の中ほどより 1px ほど小さいだけ。
+    // 一致度は隣の画素までの食い違いを数えないので、細い線では先の丸め (2px ほど) が見えず、小さい星や三角形も通してしまう。
+    // そこで、ずれの上限が床 (max_dev) で決まる細い線 (太さ 7px ほどまで) だけ、ここで落とす。太い線の尖りは、ずれの上限 (太さに比例) が見る。
+    // 太さほどの長さもない辺 (留め継ぎの角から出る短い枝) は見ない
+    let r_mid = dts[dts.len() / 2];
+    let pointed = o.max_dev_ratio * w0 < o.max_dev
+        && es.iter().any(|e| {
+            let long = e.px.len() as f64 >= 2.0 * r_mid;
+            long && [e.px[0], *e.px.last().unwrap()]
+                .iter()
+                .any(|&q| node_deg(q) == 1 && dt[q.1 as usize * g.w + q.0 as usize] < 0.6 * r_mid)
+        });
+    if pointed {
+        return None;
+    }
     let mut st_local = Stats::default();
     let strokes: Vec<Stroke> = es
         .iter()
@@ -530,11 +568,8 @@ fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut 
             best = (v, wd);
         }
     }
-    if best.0 < o.min_iou {
-        return None;
-    }
-    let drawn = rasterize(&strokes, best.1, &g);
-    if max_dev(&drawn, &local, g.w, g.h) > o.max_dev.max(o.max_dev_ratio * best.1) {
+    let (agree, dev) = agreement(&rasterize(&strokes, best.1, &g), &local, g.w, g.h);
+    if agree < o.min_agree || dev > o.max_dev.max(o.max_dev_ratio * best.1) {
         return None;
     }
     st.lines += st_local.lines;
@@ -654,6 +689,38 @@ mod tests {
         let prm = Params { tol: 1.0, corner_deg: 50.0 };
         let (strokes, rest) = extract(&mask, w as usize, h as usize, &prm, &StrokeOpts::default(), &mut Stats::default());
         assert!(!strokes.is_empty() && !rest.iter().any(|&v| v), "{strokes:?}");
+    }
+
+    /// 2.5〜4px の細い線は、縁のアンチエイリアスの拾い方 (マスクのしきい値) によらず線になる
+    /// (IoU では、縁の画素の割合が大きく 0.8 をまたいで揺れていた)。同じくらいの太さの小さい星 (尖った先) は塗りのまま残る
+    #[test]
+    fn thin_lines_pass_but_small_stars_stay_fills() {
+        let (w, h) = (48, 60);
+        let mask = |body: &str, th: u8| -> Vec<bool> {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 60"><rect width="48" height="60" fill="#fff"/>{body}</svg>"##
+            );
+            crate::render(&svg, w, h).iter().map(|c| c[0] < th).collect()
+        };
+        let prm = Params { tol: 1.0, corner_deg: 50.0 };
+        let o = StrokeOpts::default();
+        for sw in ["2.5", "3", "3.5", "4"] {
+            for th in [128, 200, 240] {
+                let line = mask(
+                    &format!(
+                        r##"<path d="M14 6C2 22 30 34 18 54" fill="none" stroke="#000" stroke-width="{sw}" stroke-linecap="round"/>"##
+                    ),
+                    th,
+                );
+                let (strokes, rest) = extract(&line, w as usize, h as usize, &prm, &o, &mut Stats::default());
+                assert_eq!(strokes.len(), 1, "太さ {sw}、しきい値 {th}");
+                assert!(!rest.iter().any(|&v| v));
+            }
+        }
+        let star = mask(r##"<path d="M24 16L27 25L36 25L29 31L32 40L24 34L16 40L19 31L12 25L21 25Z"/>"##, 200);
+        let (strokes, rest) = extract(&star, w as usize, h as usize, &prm, &o, &mut Stats::default());
+        assert!(strokes.is_empty(), "{strokes:?}");
+        assert_eq!(rest, star);
     }
 
     /// T 字は、ひげを刈ったうえで 2 本 (または 3 本) の線になり、成分全体を覆う
