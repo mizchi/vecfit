@@ -3,6 +3,8 @@
 純 Rust で書いた試作です（依存は `image`, `resvg`, `clap`, `flate2` だけ）。
 OpenCV 相当の処理（k-means、輪郭追跡、Douglas–Peucker、直線・楕円・ベジェの当てはめ）は、勉強のためにすべて自前で実装しています。
 
+**デモ**：<https://mizchi.github.io/vecfit/> — 合成画像 24 枚とサンプル 2 枚を各段階（fit / refine / reduce）で変換した SVG を、入力画像・誤差の分布と並べて目視で確かめられる（後述の「デモ」）。
+
 ```bash
 cargo build --release
 # PNG → SVG（tol を振ってレート歪み表を出す。SVG は最後の tol で出力）
@@ -406,6 +408,22 @@ vtracer 探索は 23/26 で 1.29×、vtracer 既定は 22/26 で 3.71×、reduce
 - 指標ごとの R² は 0.5〜0.6 と高くない。それでも絞り込みに使えるのは、判定が「目標の上限を超えるか」の粗い区別で済むためだと考えている。
   上限から遠い候補（大きく崩す統合や削除）は、変化の大きさが多少ずれても判定が変わらない。
 - 余裕幅を小さくすると速いが、採用されるはずの候補の取りこぼしが増え、バイト数が増える（δ=0 で 6%）。
+
+## デモ（GitHub Pages）
+
+<https://mizchi.github.io/vecfit/> に、main の最新のコードで `eval-set --out-dir` を実行した結果を置いている（`.github/workflows/pages.yml`）。
+
+- **段階ごとの集計**：段階ごとに、目標を満たした画像の数、bytes の平均、基準との比、再現度、輪郭のずれ。
+- **画像ごとの一覧**：入力・元の SVG・各段階の出力 SVG を横に並べ、bytes、目標の判定（未達なら理由）、指標を添える。
+  - 表示の切り替え：出力（画像に触れると入力に切り替わる）、誤差の分布（ΔE00 が大きい画素ほど赤い）、入力と交互（0.7 秒ごとに切り替わる）。
+  - 拡大：320px に合わせる / 1〜6×。SVG はベクタのまま拡大し、入力と誤差の分布は画素のまま拡大する。
+  - 絞り込み（未達がある画像だけ、実画像だけ）と並べ替え（最後の段階の再現度・bytes）、段階の表示・非表示。
+- PR では同じものを作り、Actions の成果物 `demo-site` に添付する。手元で作るなら：
+
+```bash
+./target/release/vecfit eval-set --extra samples/icon.png=samples/src/icon.svg,samples/ui.png=samples/src/ui.svg --goal-model models/goal.model --out-dir /tmp/site
+# /tmp/site/index.html をブラウザで開く
+```
 
 ## 結果（`samples/`）
 

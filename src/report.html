@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vecfit デモ: 画像 → 小さな SVG</title>
+<style>
+  :root {
+    --bg: #fafaf9; --fg: #1c1917; --muted: #6b6560; --line: #e2dfdb; --card: #ffffff;
+    --ok: #1f7a3a; --ng: #b42318; --accent: #2f5fb3; --chip: #f1efec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161514; --fg: #ecebe9; --muted: #a39e98; --line: #34312e; --card: #1e1c1b;
+            --ok: #5cc27a; --ng: #f2766b; --accent: #7ea6f0; --chip: #2a2826; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 14px/1.6 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+  header, main { max-width: 1400px; margin: 0 auto; padding: 0 20px; }
+  header { padding-top: 24px; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  h2 { font-size: 16px; margin: 28px 0 8px; }
+  .sub { color: var(--muted); margin: 2px 0; }
+  a { color: var(--accent); }
+  table { border-collapse: collapse; background: var(--card); border: 1px solid var(--line); }
+  th, td { padding: 6px 10px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { font-weight: 600; color: var(--muted); font-size: 12px; }
+  td.best { font-weight: 700; }
+  .scroll { overflow-x: auto; }
+  .bar { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line);
+         padding: 10px 0; margin-top: 20px; display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; }
+  .bar label { white-space: nowrap; }
+  .bar .group { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .bar .title { color: var(--muted); font-size: 12px; }
+  .stages label { background: var(--chip); padding: 2px 8px; border-radius: 4px; }
+  select { font: inherit; }
+  .img { background: var(--card); border: 1px solid var(--line); border-radius: 6px; margin: 14px 0; padding: 10px 12px; }
+  .img h3 { font-size: 14px; margin: 0 0 8px; }
+  .row { display: flex; gap: 14px; overflow-x: auto; padding-bottom: 6px; }
+  figure { margin: 0; flex: none; }
+  .frame { position: relative; border: 1px solid var(--line); background: #fff; }
+  .frame img { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .frame img.px { image-rendering: pixelated; }
+  .frame .inp, .frame .heat { opacity: 0; }
+  body.mode-heat .frame .heat { opacity: 1; }
+  body.mode-out .frame:hover .inp, body.mode-blink.blink-on .frame .inp { opacity: 1; }
+  .frame .tag { position: absolute; left: 4px; top: 4px; font-size: 11px; padding: 0 5px; border-radius: 3px;
+                background: rgba(0,0,0,.6); color: #fff; opacity: 0; pointer-events: none; }
+  body.mode-out .frame:hover .tag, body.mode-blink.blink-on .frame .tag { opacity: 1; }
+  figcaption { font-size: 12px; margin-top: 4px; max-width: 100%; }
+  figcaption .name { font-weight: 600; }
+  figcaption .m { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .ok { color: var(--ok); font-weight: 600; }
+  .ng { color: var(--ng); font-weight: 600; }
+  .why { color: var(--ng); font-size: 11px; }
+  .legend { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+  .heatkey { display: inline-block; width: 90px; height: 10px; vertical-align: middle;
+             background: linear-gradient(90deg, #ddd, #f0b400, #e00000); border: 1px solid var(--line); }
+  footer { color: var(--muted); font-size: 12px; padding: 30px 20px; text-align: center; }
+</style>
+</head>
+<body class="mode-out">
+<header>
+  <h1>vecfit デモ: 画像 → 小さな SVG</h1>
+  <p class="sub" id="goal"></p>
+  <p class="sub" id="config"></p>
+  <p class="sub">各段階の出力 SVG を、入力画像と並べて目視で確かめるページ。数値は入力の画素と 1× で比べたもの（定義は <a href="https://github.com/mizchi/vecfit/blob/main/docs/eval.md">docs/eval.md</a>）。</p>
+</header>
+<main>
+  <h2>段階ごとの集計</h2>
+  <div class="scroll"><table id="summary"></table></div>
+  <p class="legend">bytes（達成）は目標を満たした画像だけの平均。対基準は、基準の段階と両方が目標を満たした画像での bytes の合計の比。</p>
+
+  <div class="bar" id="bar">
+    <div class="group"><span class="title">拡大</span>
+      <select id="zoom"><option value="fit" selected>320px に合わせる</option><option value="1">1×</option><option value="2">2×</option><option value="3">3×</option><option value="4">4×</option><option value="6">6×</option></select>
+    </div>
+    <div class="group"><span class="title">表示</span>
+      <label><input type="radio" name="mode" value="out" checked> 出力（触れると入力）</label>
+      <label><input type="radio" name="mode" value="heat"> 誤差の分布</label>
+      <label><input type="radio" name="mode" value="blink"> 入力と交互</label>
+    </div>
+    <div class="group"><span class="title">絞り込み</span>
+      <select id="filter">
+        <option value="all">すべての画像</option>
+        <option value="anyfail">どれかの段階が未達</option>
+        <option value="lastfail">最後の段階が未達</option>
+        <option value="real">実画像だけ</option>
+      </select>
+    </div>
+    <div class="group"><span class="title">並べ替え</span>
+      <select id="sort">
+        <option value="input">入力の順</option>
+        <option value="repro">最後の段階の再現度が低い順</option>
+        <option value="bytes">最後の段階の bytes が大きい順</option>
+      </select>
+    </div>
+    <div class="group stages" id="stages"><span class="title">段階</span></div>
+  </div>
+  <p class="legend">誤差の分布：元画像との色差 ΔE00 が大きい画素ほど赤い <span class="heatkey"></span>（目に見えない差は灰色）。<span id="count"></span></p>
+  <div id="images"></div>
+</main>
+<footer>vecfit <span id="version"></span> · <a href="https://github.com/mizchi/vecfit">github.com/mizchi/vecfit</a></footer>
+<script>
+const DATA = /*DATA*/null;
+const $ = (id) => document.getElementById(id);
+const pct = (v, d = 2) => v == null ? "-" : (100 * v).toFixed(d) + "%";
+const px = (v, d = 3) => v == null ? "-" : v.toFixed(d) + "px";
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+$("goal").textContent = "目標：" + DATA.goal;
+$("config").textContent = "評価：" + DATA.config;
+$("version").textContent = DATA.version;
+
+const REF = "元の SVG";
+const stageNames = [];
+for (const im of DATA.images) {
+  for (const p of [im.reference, ...im.outputs]) if (p && !stageNames.includes(p.stage)) stageNames.push(p.stage);
+}
+const panelsOf = (im) => [im.reference, ...im.outputs].filter(Boolean);
+const panelOf = (im, stage) => panelsOf(im).find((p) => p.stage === stage);
+const lastStage = (im) => im.outputs[im.outputs.length - 1];
+
+// 集計: 基準は目標を満たした画像が最も多い段階 (同数なら bytes の平均が小さい方)
+function summary() {
+  const rows = stageNames.map((stage) => {
+    const ps = DATA.images.map((im) => panelOf(im, stage));
+    const have = ps.filter(Boolean);
+    const ok = have.filter((p) => p.pass);
+    const mean = (a, f) => a.length ? a.reduce((s, p) => s + f(p), 0) / a.length : null;
+    return { stage, ps, n: have.length, ok: ok.length, bytesOk: mean(ok, (p) => p.bytes), bytes: mean(have, (p) => p.bytes),
+             repro: mean(have, (p) => p.repro), dist: mean(have, (p) => p.edge_dist) };
+  });
+  const lead = [...rows].sort((a, b) => b.ok - a.ok || (a.bytesOk ?? 1e18) - (b.bytesOk ?? 1e18))[0];
+  let h = "<tr><th>段階</th><th>達成</th><th>bytes（達成）</th><th>bytes（全画像）</th><th>対基準</th><th>再現度</th><th>輪郭のずれ</th></tr>";
+  for (const r of rows) {
+    let a = 0, b = 0, k = 0;
+    r.ps.forEach((p, i) => { const q = lead.ps[i]; if (p && q && p.pass && q.pass) { a += p.bytes; b += q.bytes; k++; } });
+    const vs = r === lead ? "基準" : (b ? (a / b).toFixed(2) + "×（" + k + "）" : "-");
+    h += `<tr><td>${esc(r.stage)}</td><td class="${r.ok === r.n ? "ok" : ""}">${r.ok}/${r.n}</td>` +
+         `<td class="${r === lead ? "best" : ""}">${r.bytesOk == null ? "-" : r.bytesOk.toFixed(0)}</td>` +
+         `<td>${r.bytes == null ? "-" : r.bytes.toFixed(0)}</td><td>${vs}</td><td>${pct(r.repro)}</td><td>${px(r.dist)}</td></tr>`;
+  }
+  $("summary").innerHTML = h;
+}
+
+const hidden = new Set();
+function stageToggles() {
+  for (const s of stageNames) {
+    const l = document.createElement("label");
+    l.innerHTML = `<input type="checkbox" checked> ${esc(s)}`;
+    l.querySelector("input").addEventListener("change", (e) => { e.target.checked ? hidden.delete(s) : hidden.add(s); render(); });
+    $("stages").appendChild(l);
+  }
+}
+
+function figure(im, p, zoom) {
+  const z = zoom === "fit" ? 320 / Math.max(im.w, im.h) : +zoom;
+  const w = Math.round(im.w * z), h = Math.round(im.h * z);
+  const fw = Math.max(w, 250);
+  const inp = `<img class="inp px" src="${esc(im.input)}" alt=""><span class="tag">入力</span>`;
+  if (!p) {
+    return `<figure style="width:${fw}px"><div class="frame" style="width:${w}px;height:${h}px"><img class="px" src="${esc(im.input)}" alt="入力"></div>` +
+           `<figcaption><span class="name">入力</span> <span class="m">${im.w}×${im.h}</span></figcaption></figure>`;
+  }
+  const verdict = p.pass ? '<span class="ok">✓ 達成</span>' : '<span class="ng">✗ 未達</span>';
+  const why = p.violations.length ? `<div class="why">${p.violations.map(esc).join("<br>")}</div>` : "";
+  return `<figure style="width:${fw}px"><div class="frame" style="width:${w}px;height:${h}px">` +
+         `<img src="${esc(p.svg)}" alt="${esc(p.stage)}"><img class="heat px" src="${esc(p.heat)}" alt="">${inp}</div>` +
+         `<figcaption><span class="name">${esc(p.stage)}</span> ${verdict} · <a href="${esc(p.svg)}">SVG</a><br>` +
+         `<span class="m">${p.bytes} B（gzip ${p.gzip}）· 再現度 ${pct(p.repro)} · はっきり違う ${pct(p.bad)}<br>` +
+         `輪郭のずれ 平均 ${px(p.edge_dist)}・最大 ${px(p.edge_max, 2)} · SSIM ${p.ssim == null ? "-" : p.ssim.toFixed(4)}</span>${why}</figcaption></figure>`;
+}
+
+function render() {
+  const z = $("zoom").value;
+  const f = $("filter").value, srt = $("sort").value;
+  let ims = DATA.images.map((im, i) => ({ im, i }));
+  if (f === "anyfail") ims = ims.filter(({ im }) => im.outputs.some((p) => !p.pass));
+  if (f === "lastfail") ims = ims.filter(({ im }) => !lastStage(im).pass);
+  if (f === "real") ims = ims.filter(({ im }) => !im.name.startsWith("synth:"));
+  if (srt === "repro") ims.sort((a, b) => lastStage(a.im).repro - lastStage(b.im).repro);
+  if (srt === "bytes") ims.sort((a, b) => lastStage(b.im).bytes - lastStage(a.im).bytes);
+  $("count").textContent = `表示中 ${ims.length} / ${DATA.images.length} 枚。`;
+  $("images").innerHTML = ims.map(({ im }) => {
+    const figs = [figure(im, null, z)].concat(panelsOf(im).filter((p) => !hidden.has(p.stage)).map((p) => figure(im, p, z)));
+    return `<section class="img"><h3>${esc(im.name)}</h3><div class="row">${figs.join("")}</div></section>`;
+  }).join("");
+}
+
+let blink = null;
+for (const r of document.querySelectorAll('input[name="mode"]')) {
+  r.addEventListener("change", () => {
+    document.body.className = "mode-" + r.value;
+    clearInterval(blink);
+    if (r.value === "blink") blink = setInterval(() => document.body.classList.toggle("blink-on"), 700);
+  });
+}
+for (const id of ["zoom", "filter", "sort"]) $(id).addEventListener("change", render);
+summary();
+stageToggles();
+render();
+</script>
+</body>
+</html>
