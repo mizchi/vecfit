@@ -23,6 +23,9 @@ pub struct Stroke {
     pub start: P,
     pub segs: Vec<Seg>,
     pub width: f64,
+    /// 閉じた線 (輪): 終点は始点と同じ点。仕上げ・簡約でも離さない
+    /// (離れると始点の近くで線が重なり、重なった区間はどちらを動かしても描画が変わりにくく、そこで止まる)
+    pub closed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -555,8 +558,12 @@ fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut 
         .map(|e| {
             let pts = sharpen(smooth(&e.px, &g), w0, &dt, &g, prm.corner_deg);
             let pts = extend_ends(pts, [e.px[0], *e.px.last().unwrap()].map(|q| node_deg(q) >= 3), &dt, &g);
-            let (start, segs) = fit::fit_open(&pts, prm, &mut st_local);
-            Stroke { start, segs, width: w0 }
+            let closed = e.px.len() > 4 && e.px[0] == *e.px.last().unwrap();
+            let (start, mut segs) = fit::fit_open(&pts, prm, &mut st_local);
+            if closed && let Some(Seg::Line(e) | Seg::Quad(_, e) | Seg::Cubic(_, _, e)) = segs.last_mut() {
+                *e = start;
+            }
+            Stroke { start, segs, width: w0, closed }
         })
         .collect();
     if strokes.is_empty() {
@@ -657,7 +664,7 @@ mod tests {
         assert_eq!(rest, mask);
     }
 
-    /// 閉じた線 (角のある多角形・円) は 1 本の線になる。細線化で削られた角は戻り、
+    /// 閉じた線 (角のある多角形・円) は始点と終点が同じ 1 本の線になる。細線化で削られた角は戻り、
     /// 多角形の頂点の近くに区間の端 (角) がくる
     #[test]
     fn extracts_closed_lines_with_corners() {
@@ -676,6 +683,14 @@ mod tests {
             let (strokes, rest) = extract(&mask, w as usize, h as usize, &prm, &StrokeOpts::default(), &mut Stats::default());
             assert!(!strokes.is_empty() && !rest.iter().any(|&v| v), "{shape}: {strokes:?}");
             assert!((strokes[0].width - 5.0).abs() <= 0.75, "{shape}: {}", strokes[0].width);
+            assert!(
+                strokes[0].closed
+                    && strokes[0]
+                        .segs
+                        .last()
+                        .is_some_and(|sg| matches!(sg, Seg::Line(e) | Seg::Quad(_, e) | Seg::Cubic(_, _, e) if *e == strokes[0].start)),
+                "{shape}: {strokes:?}"
+            );
             let mut ends = vec![strokes[0].start];
             ends.extend(strokes[0].segs.iter().map(|sg| match sg {
                 Seg::Line(e) | Seg::Quad(_, e) | Seg::Cubic(_, _, e) => *e,

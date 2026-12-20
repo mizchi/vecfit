@@ -2019,7 +2019,8 @@ mod tests {
     /// 同じ太さ (書き出しの桁で) の線は 1 つの <path> にまとまり、太さが 2 種類以上なら共通の属性を <g> にくくる
     #[test]
     fn stroke_paths_group_by_width() {
-        let line = |x: f64, width: f64| stroke::Stroke { start: fit::p(x, 0.0), segs: vec![fit::Seg::Line(fit::p(x, 9.0))], width };
+        let line =
+            |x: f64, width: f64| stroke::Stroke { start: fit::p(x, 0.0), segs: vec![fit::Seg::Line(fit::p(x, 9.0))], width, closed: false };
         assert_eq!(stroke_paths(&[], "#000", 1, 0.0), "");
         let one = stroke_paths(&[line(1.0, 2.04), line(3.0, 1.96)], "#000", 1, 0.0);
         assert_eq!(one.matches("<path").count(), 1, "{one}");

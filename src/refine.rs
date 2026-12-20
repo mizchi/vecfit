@@ -264,7 +264,17 @@ fn stroke_cps(s: &Stroke) -> Vec<P> {
     q
 }
 
+/// 制御点を置き直す。閉じた線では、始点と終点を 2 つの平均の 1 点にそろえる
 fn set_stroke_cps(s: &mut Stroke, q: &[P]) {
+    let q: Vec<P> = if s.closed && q.len() > 1 {
+        let m = (q[0] + q[q.len() - 1]) * 0.5;
+        let mut q = q.to_vec();
+        let last = q.len() - 1;
+        (q[0], q[last]) = (m, m);
+        q
+    } else {
+        q.to_vec()
+    };
     s.start = q[0];
     let mut k = 1;
     for sg in &mut s.segs {
@@ -1676,7 +1686,12 @@ mod tests {
     /// 太さの差が WIDTH_SNAP 以内の線は平均にそろい、離れた太さは残る。線の制御点は params を往復しても変わらない
     #[test]
     fn stroke_widths_snap_and_params_roundtrip() {
-        let line = |x: f64, width: f64| Stroke { start: p(x, 0.0), segs: vec![Seg::Cubic(p(x, 3.0), p(x + 1.0, 6.0), p(x, 9.0))], width };
+        let line = |x: f64, width: f64| Stroke {
+            start: p(x, 0.0),
+            segs: vec![Seg::Cubic(p(x, 3.0), p(x + 1.0, 6.0), p(x, 9.0))],
+            width,
+            closed: false,
+        };
         let mut m =
             Model { colors: vec![[0, 0, 0]], shapes: vec![vec![]], strokes: vec![vec![line(1.0, 14.1), line(3.0, 15.2), line(5.0, 14.3)]] };
         let (v, _) = m.params();
@@ -1693,7 +1708,7 @@ mod tests {
     /// 線の区間の統合: 一直線の 2 区間は直線 1 本に、なめらかな 2 区間は 3 次ベジェ 1 本になる。端の区間 (j = 0) は統合しない
     #[test]
     fn stroke_segments_merge() {
-        let st = |segs: Vec<Seg>| Stroke { start: p(0.0, 0.0), segs, width: 3.0 };
+        let st = |segs: Vec<Seg>| Stroke { start: p(0.0, 0.0), segs, width: 3.0, closed: false };
         let (m, dev) = merge_stroke_at(&st(vec![Seg::Line(p(5.0, 0.0)), Seg::Line(p(10.0, 0.0)), Seg::Line(p(10.0, 5.0))]), 1).unwrap();
         assert!(dev < 1e-9 && m.segs.len() == 2, "{m:?}");
         assert!(matches!(m.segs[0], Seg::Line(e) if (e - p(10.0, 0.0)).len() < 1e-9));
@@ -1728,7 +1743,7 @@ mod tests {
     /// 直角の継ぎ目を丸めると、継ぎ目から太さの半分手前で切った 2 点を、両側に接する 3 次ベジェ (4 分円に近い) でつなぐ
     #[test]
     fn stroke_fillet_rounds_corner() {
-        let st = Stroke { start: p(0.0, 0.0), segs: vec![Seg::Line(p(20.0, 0.0)), Seg::Line(p(20.0, 20.0))], width: 8.0 };
+        let st = Stroke { start: p(0.0, 0.0), segs: vec![Seg::Line(p(20.0, 0.0)), Seg::Line(p(20.0, 20.0))], width: 8.0, closed: false };
         let f = fillet_stroke_at(&st, 1).unwrap();
         let [Seg::Line(a), Seg::Cubic(c1, c2, b), Seg::Line(e)] = f.segs.as_slice() else { panic!("{f:?}") };
         assert!((*a - p(16.0, 0.0)).len() < 1e-6 && (*b - p(20.0, 4.0)).len() < 1e-6 && (*e - p(20.0, 20.0)).len() < 1e-6, "{f:?}");
@@ -1738,6 +1753,20 @@ mod tests {
         let mid = bezier(&[*a, *c1, *c2, *b], 0.5, &mut w).0;
         assert!(((mid - p(16.0, 4.0)).len() - 4.0).abs() < 0.01, "{mid:?}");
         assert!(fillet_stroke_at(&st, 0).is_none() && fillet_stroke_at(&st, 2).is_none());
+    }
+
+    /// 閉じた線は、制御点を置き直しても始点と終点が 1 点のまま (開いた線はそのまま置く)
+    #[test]
+    fn closed_stroke_keeps_start_and_end_together() {
+        let segs = vec![Seg::Line(p(20.0, 0.0)), Seg::Line(p(20.0, 20.0)), Seg::Line(p(0.0, 0.0))];
+        let q = [p(1.0, 0.0), p(20.0, 0.0), p(20.0, 20.0), p(-1.0, 2.0)];
+        let mut st = Stroke { start: p(0.0, 0.0), segs: segs.clone(), width: 4.0, closed: true };
+        set_stroke_cps(&mut st, &q);
+        assert_eq!(st.start, p(0.0, 1.0));
+        assert!(matches!(st.segs.last(), Some(Seg::Line(e)) if *e == st.start), "{st:?}");
+        let mut open = Stroke { start: p(0.0, 0.0), segs, width: 4.0, closed: false };
+        set_stroke_cps(&mut open, &q);
+        assert_eq!(stroke_cps(&open), q);
     }
 
     /// 楕円を輪郭に戻しても、形 (境界) と回る向きは変わらない
@@ -1771,7 +1800,7 @@ mod tests {
         let (w, h) = (32, 32);
         let target = vec![[1.0f32; 3]; w * h];
         let ctx = Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
-        let line = |x: f64, width: f64| Stroke { start: p(x, 2.0), segs: vec![Seg::Line(p(x, 30.0))], width };
+        let line = |x: f64, width: f64| Stroke { start: p(x, 2.0), segs: vec![Seg::Line(p(x, 30.0))], width, closed: false };
         let mut m = Model {
             colors: vec![[0, 0, 0]],
             shapes: vec![vec![MShape::Ellipse { v: [16.0, 16.0, 6.0, 4.0, 0.0], sweep: true }]],
