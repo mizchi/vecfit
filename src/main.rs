@@ -6,6 +6,7 @@ mod layers;
 mod mlp;
 mod quantize;
 mod refine;
+mod report;
 mod svgout;
 mod synth;
 mod trace;
@@ -224,9 +225,12 @@ enum Cmd {
         /// 画像・段階ごとの結果を TSV に書く
         #[arg(long)]
         tsv: Option<PathBuf>,
-        /// 入力画像・元の SVG・段階ごとの出力 SVG と、score 用の manifest.tsv を書き出すディレクトリ
+        /// 入力画像・元の SVG・段階ごとの出力 SVG・誤差の分布図と、score 用の manifest.tsv、目視用の index.html を書き出すディレクトリ
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// 目標のモデル (train-goal で作る)。あれば、目標モードの簡約を予測で絞った段階 (reduce 目標 予測) も並べる
+        #[arg(long)]
+        goal_model: Option<PathBuf>,
         #[command(flatten)]
         goal: GoalArgs,
     },
@@ -546,7 +550,7 @@ fn main() {
         Cmd::Eval { image, svg, reference, scale, heatmap, goal } => {
             eval_one(&image, &svg, reference.as_deref(), scale, heatmap.as_deref(), &goal.goal())
         }
-        Cmd::EvalSet { n, seed, size, refine, lambda, scale, threads, extra, tsv, out_dir, goal } => eval_set(&EvalSetOpts {
+        Cmd::EvalSet { n, seed, size, refine, lambda, scale, threads, extra, tsv, out_dir, goal_model, goal } => eval_set(&EvalSetOpts {
             n,
             seed,
             size,
@@ -557,6 +561,7 @@ fn main() {
             extra,
             tsv,
             out_dir,
+            goal_net: goal_model.as_deref().map(goalml::load_goal_model),
             goal: goal.goal(),
         }),
         Cmd::Score { manifest, goal, threads, tsv } => {
@@ -1253,6 +1258,7 @@ struct EvalSetOpts {
     extra: Vec<String>,
     tsv: Option<PathBuf>,
     out_dir: Option<PathBuf>,
+    goal_net: Option<mlp::Mlp>,
     goal: eval::Goal,
 }
 
@@ -1315,24 +1321,31 @@ fn eval_image(orig: &[[u8; 3]], w: usize, h: usize, reference: Option<&str>, o: 
             start = (k, mr);
         }
     }
-    // 目標モード: λ の代わりに、目標を満たしたままバイト数を減らす
-    let mut m = start.1;
-    let opts = refine::ReduceOpts {
-        lambda: 0.0,
-        local_iters: 30,
-        max_dev: 4.0,
-        lr: 0.1,
-        oracle: refine::Oracle::Render,
-        bytes: refine::ByteSource::Est,
-        goal: Some(goal),
-    };
-    refine::reduce(&ctx, &mut m, &opts, None);
-    goal.snap_axis(&ctx, &mut m);
-    res.push(judge(GOAL_STAGE.into(), ctx.svg(&m, 1)));
+    // 目標モード: λ の代わりに、目標を満たしたままバイト数を減らす。
+    // 目標のモデルがあれば、同じ出発点から予測で候補を絞ったものも並べる
+    let oracles = std::iter::once((GOAL_STAGE, refine::Oracle::Render))
+        .chain(o.goal_net.as_ref().map(|n| (GOAL_PRED_STAGE, refine::Oracle::Goal(n, GOAL_MARGIN))));
+    for (stage, oracle) in oracles {
+        let mut m = start.1.clone();
+        let opts = refine::ReduceOpts {
+            lambda: 0.0,
+            local_iters: 30,
+            max_dev: 4.0,
+            lr: 0.1,
+            oracle,
+            bytes: refine::ByteSource::Est,
+            goal: Some(goal),
+        };
+        refine::reduce(&ctx, &mut m, &opts, None);
+        goal.snap_axis(&ctx, &mut m);
+        res.push(judge(stage.into(), ctx.svg(&m, 1)));
+    }
     res
 }
 
 const GOAL_STAGE: &str = "reduce 目標";
+/// 目標モードの簡約を、目標のモデルの予測で絞ったもの (eval-set --goal-model)
+const GOAL_PRED_STAGE: &str = "reduce 目標 予測";
 /// λ ごとの出力から、画像ごとに目標を満たす最小のものを選ぶ手法 (λ を画像ごとに探したことに当たる)
 const LAMBDA_SEARCH: &str = "reduce λ 探索";
 
@@ -1448,7 +1461,17 @@ fn eval_set(o: &EvalSetOpts) {
     report_score(&entries, &o.goal);
 
     if let Some(dir) = &o.out_dir {
-        write_eval_dir(dir, &items, &res);
+        let config = format!(
+            "合成画像 seeds {}..{} (size {}, refine {}) と実画像 {} 枚。λ = {:?}{}",
+            o.seed,
+            o.seed + o.n as u64,
+            o.size,
+            o.refine_iters,
+            o.extra.len(),
+            o.lambdas,
+            if o.goal_net.is_some() { format!("、目標のモデルの余裕幅 {GOAL_MARGIN}") } else { String::new() }
+        );
+        write_eval_dir(dir, &items, &res, &o.goal, &config);
     }
     if let Some(path) = &o.tsv {
         let names: Vec<&str> = eval::Metrics::fields(&res[0][0].m1).iter().map(|f| f.0).collect();
@@ -1484,8 +1507,8 @@ fn eval_set(o: &EvalSetOpts) {
 /// 元の SVG (合成画像の正解) を手法として採点するときの名前
 const REFERENCE: &str = "元の SVG";
 
-/// 入力画像・元の SVG・段階ごとの出力 SVG と、score 用の manifest.tsv を書き出す
-fn write_eval_dir(dir: &std::path::Path, items: &[EvalItem], res: &[Vec<StageEval>]) {
+/// 入力画像・元の SVG・段階ごとの出力 SVG・誤差の分布図と、score 用の manifest.tsv、目視用の index.html を書き出す
+fn write_eval_dir(dir: &std::path::Path, items: &[EvalItem], res: &[Vec<StageEval>], goal: &eval::Goal, config: &str) {
     let slug = |s: &str| -> String {
         let t: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
         t.trim_matches('_').to_string()
@@ -1503,6 +1526,25 @@ fn write_eval_dir(dir: &std::path::Path, items: &[EvalItem], res: &[Vec<StageEva
     }
     let mut manifest = String::from("method\timage\tsvg\n");
     let mut used = std::collections::HashSet::new();
+    let mut shown = Vec::new();
+    // 誤差の分布図 (元画像と 1× で比べた ΔE00) を書き、目視用の 1 枚分にまとめる
+    let panel = |stage: &str, rel: String, svg: &str, px: &[[u8; 3]], w: usize, h: usize, m: &eval::Metrics| {
+        let out = render(svg, w as u32, h as u32);
+        let heat = format!("heat/{}", rel.replace(".svg", ".png"));
+        let hm = eval::heatmap(px, &eval::de_map(px, &out));
+        std::fs::create_dir_all(dir.join(&heat).parent().unwrap()).unwrap();
+        image::RgbImage::from_raw(w as u32, h as u32, hm.concat()).unwrap().save(dir.join(&heat)).unwrap();
+        report::Panel {
+            stage: stage.to_string(),
+            svg: rel,
+            heat,
+            bytes: svg.len(),
+            gzip: gzip_len(svg),
+            m: m.clone(),
+            pass: goal.passes(m),
+            violations: goal.violations(m),
+        }
+    };
     for (i, (name, px, w, h, reference)) in items.iter().enumerate() {
         let base = slug(std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name));
         let base = if base.is_empty() { format!("img{i}") } else { base };
@@ -1512,24 +1554,31 @@ fn write_eval_dir(dir: &std::path::Path, items: &[EvalItem], res: &[Vec<StageEva
         let img = format!("images/{base}.png");
         std::fs::create_dir_all(dir.join("images")).unwrap();
         image::RgbImage::from_raw(*w as u32, *h as u32, px.concat()).unwrap().save(dir.join(&img)).unwrap();
+        let mut entry = report::ImageEntry { name: name.clone(), input: img.clone(), w: *w, h: *h, reference: None, outputs: Vec::new() };
         if let Some(r) = reference {
             let rel = format!("reference/{base}.svg");
             write(&rel, r.as_bytes());
             manifest += &format!("{REFERENCE}\t{img}\t{rel}\n");
+            let m = eval::compare(px, &render(r, *w as u32, *h as u32), *w, *h, &eval_palette(px), 1);
+            entry.reference = Some(panel(REFERENCE, rel, r, px, *w, *h, &m));
         }
         for s in &res[i] {
-            let rel = format!("{}/{base}.svg", slug(&s.stage.replace("λ=", "l").replace("目標", "goal")));
+            let rel = format!("{}/{base}.svg", slug(&s.stage.replace("λ=", "l").replace("目標", "goal").replace("予測", "pred")));
             write(&rel, s.svg.as_bytes());
+            entry.outputs.push(panel(&s.stage, rel.clone(), &s.svg, px, *w, *h, &s.m1));
             manifest += &format!("{}\t{img}\t{rel}\n", s.stage);
             // λ 探索は、λ ごとの出力を 1 つの手法の候補としてまとめたもの
             if s.stage.starts_with("reduce λ=") {
                 manifest += &format!("{LAMBDA_SEARCH}\t{img}\t{rel}\n");
             }
         }
+        shown.push(entry);
     }
+    let html = report::index_html(&report::Report { goal: goal_text(goal), config: config.to_string(), images: shown });
+    write_atomic(&dir.join("index.html"), html).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     // 書きかけの manifest を読まれないよう、別名で書いてから置き換える
     write_atomic(&path, manifest).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    println!("-> {} (vecfit score {} で採点し直せる)", dir.display(), path.display());
+    println!("-> {} (vecfit score {} で採点し直せる。目視は {})", dir.display(), path.display(), dir.join("index.html").display());
 }
 
 /// 採点する出力 1 つ。m は元画像と 1× で比べた結果 (SVG が読めなければ None)
@@ -1781,6 +1830,7 @@ mod tests {
         assert!(parse(&["eval-set", "--lambda", "0.01,0.05", "--extra", "a.png=a.svg,b.png"]).is_ok());
         assert!(parse(&["eval-set", "--threads", "0"]).is_err());
         assert!(parse(&["eval-set", "--out-dir", "d", "--max-dist", "0.2"]).is_ok());
+        assert!(parse(&["eval-set", "--out-dir", "d", "--goal-model", "models/goal.model"]).is_ok());
         assert!(parse(&["vectorize", "a.png", "--refine", "100", "--goal", "--min-repro", "0.99"]).is_ok());
         assert!(parse(&["score", "m.tsv", "--max-edge", "3", "--tsv", "o.tsv"]).is_ok());
         assert!(parse(&["score", "m.tsv", "--threads", "0"]).is_err());

@@ -1,0 +1,54 @@
+name: pages
+
+# eval-set で目視用のデモ (index.html と各段階の SVG・誤差の分布図) を作る。
+# main では GitHub Pages に公開し、PR では成果物 (demo-site) として添付する
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo build --release --locked
+      - name: デモを作る
+        run: >-
+          ./target/release/vecfit eval-set
+          --extra samples/icon.png=samples/src/icon.svg,samples/ui.png=samples/src/ui.svg
+          --goal-model models/goal.model
+          --threads 4
+          --out-dir site
+      - if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-site
+          path: site
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

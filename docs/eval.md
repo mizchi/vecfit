@@ -143,7 +143,9 @@ vecfit	images/a.png	out/vecfit-l0.05/a.svg
 
 ### `eval-set --out-dir`
 
-`vecfit eval-set --out-dir DIR` は、入力画像（`DIR/images/`）、元の SVG（`DIR/reference/`）、段階ごとの出力 SVG と `DIR/manifest.tsv` を書く。
+`vecfit eval-set --out-dir DIR` は、入力画像（`DIR/images/`）、元の SVG（`DIR/reference/`）、段階ごとの出力 SVG、誤差の分布図（`DIR/heat/`）と `DIR/manifest.tsv`、目視用の `DIR/index.html` を書く。
+`--goal-model` を付けると、目標モードの簡約を目標のモデルで絞った段階（`reduce 目標 予測`）も並ぶ。
+`index.html` は外部のファイルを読まない 1 枚のページで、GitHub Pages のデモ（README の「デモ」）もこれを置いたもの。
 `vecfit score DIR/manifest.tsv` で同じ集計を出し直せる。eval-set の最後にも同じ表が出る。
 manifest には、段階のほかに 2 つの手法が入る：
 - `元の SVG`：正解の SVG そのもの。入力はこれを描画したものなので、目標は必ず満たす。サイズの目安になる。
