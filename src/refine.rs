@@ -585,7 +585,8 @@ pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, l
         }
         m.set_params(&v);
     }
-    if iters > 0 {
+    // 太さをそろえるのは全体の仕上げのときだけ。図形 1 つの局所最適化 (only) では、ほかのパラメータを変えない
+    if iters > 0 && only.is_none() {
         m.snap_widths();
     }
     sse
@@ -1371,6 +1372,26 @@ mod tests {
         m.snap_widths();
         let w: Vec<f64> = m.strokes[0].iter().map(|s| s.width).collect();
         assert!((w[0] - 14.2).abs() < 1e-9 && (w[2] - 14.2).abs() < 1e-9 && w[1] == 15.2, "{w:?}");
+    }
+
+    /// 図形 1 つの局所最適化 (簡約で使う) は、線の制御点も太さも変えない (太さをそろえるのは全体の仕上げだけ)
+    #[test]
+    fn local_optimize_keeps_strokes() {
+        let (w, h) = (32, 32);
+        let target = vec![[1.0f32; 3]; w * h];
+        let ctx = Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
+        let line = |x: f64, width: f64| Stroke { start: p(x, 2.0), segs: vec![Seg::Line(p(x, 30.0))], width };
+        let mut m = Model {
+            colors: vec![[0, 0, 0]],
+            shapes: vec![vec![MShape::Ellipse { v: [16.0, 16.0, 6.0, 4.0, 0.0], sweep: true }]],
+            strokes: vec![vec![line(4.0, 4.0), line(12.0, 4.25), line(20.0, 4.4)]],
+        };
+        let before = format!("{:?}", m.strokes);
+        optimize(&ctx, &mut m, 3, 0.1, false, false, Some((0, 0)));
+        assert_eq!(format!("{:?}", m.strokes), before);
+        optimize(&ctx, &mut m, 1, 0.0, false, false, None);
+        let w: Vec<f64> = m.strokes[0].iter().map(|s| s.width).collect();
+        assert!(w[0] == w[1] && w[2] == 4.4, "{w:?}");
     }
 
     /// 入力によらず、TARGETS の順に (0.5, asinh(10), −2, asinh(−30)) を出すモデル

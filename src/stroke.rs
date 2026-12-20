@@ -216,12 +216,13 @@ fn prune(mut es: Vec<Edge>, spur: f64) -> Vec<Edge> {
     loop {
         let mut joined = false;
         'outer: for i in 0..es.len() {
+            // 終点が、ちょうど 2 本の辺の端になっている辺だけを延ばす (辺ごとに 1 回だけ数える)
+            let q = *es[i].px.last().unwrap();
+            if q == es[i].px[0] || ends(&es, q) != 2 {
+                continue;
+            }
             for j in 0..es.len() {
                 if i == j {
-                    continue;
-                }
-                let q = *es[i].px.last().unwrap();
-                if q == es[i].px[0] || ends(&es, q) != 2 {
                     continue;
                 }
                 let (fj, lj) = (es[j].px[0], *es[j].px.last().unwrap());
