@@ -1,6 +1,7 @@
 mod dataset;
 mod eval;
 mod fit;
+mod goalml;
 mod layers;
 mod mlp;
 mod quantize;
@@ -84,6 +85,12 @@ enum Cmd {
         goal: bool,
         #[command(flatten)]
         goal_args: GoalArgs,
+        /// 目標モードで、候補を目標のモデル (train-goal で作る) で絞ってから描画で確かめる
+        #[arg(long)]
+        goal_model: Option<PathBuf>,
+        /// 目標のモデルの余裕幅: 予測したはみ出しと asinh(Δbytes) がこれ以下の候補を残す
+        #[arg(long, default_value_t = GOAL_MARGIN, value_parser = not_nan)]
+        goal_margin: f64,
     },
     /// 合成画像で簡約を実行し、候補ごとの (特徴量, 実際の ΔSSE と Δbytes) を TSV に書き出す
     GenData {
@@ -98,6 +105,11 @@ enum Cmd {
         refine: usize,
         #[arg(long, default_value_t = 4, value_parser = positive)]
         threads: usize,
+        /// λ の簡約の代わりに、目標モードの簡約の試行 (目標の指標の変化) を書き出す (train-goal 用)
+        #[arg(long)]
+        goal: bool,
+        #[command(flatten)]
+        goal_args: GoalArgs,
     },
     /// gen-data の TSV から ΔSSE と Δbytes (局所最適化の直後と丸めた後) を予測する MLP を学習する
     Train {
@@ -134,6 +146,41 @@ enum Cmd {
         /// 合成画像に加えて評価する画像 (カンマ区切り)
         #[arg(long, value_delimiter = ',')]
         extra: Vec<PathBuf>,
+    },
+    /// gen-data --goal の TSV から、目標の指標の変化と Δbytes を予測する MLP を学習する
+    TrainGoal {
+        data: PathBuf,
+        /// モデルの書き出し先。既にあるファイルは --force が無ければ上書きしない
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value_t = 300, value_parser = positive)]
+        epochs: usize,
+        #[arg(long, default_value_t = 1e-3, value_parser = positive_f64)]
+        lr: f64,
+        /// 隠れ層の幅 (カンマ区切り、各 1 以上)
+        #[arg(long, value_delimiter = ',', default_value = "32,32", value_parser = positive)]
+        hidden: Vec<usize>,
+    },
+    /// 学習に使っていない画像で、目標モードの簡約を描画だけと目標のモデルで絞る方式とで比べる
+    BenchGoal {
+        model: PathBuf,
+        #[arg(long, default_value_t = 24)]
+        n: usize,
+        #[arg(long, default_value_t = 100000)]
+        seed: u64,
+        #[arg(long, default_value_t = 160)]
+        size: usize,
+        #[arg(long, default_value_t = 100)]
+        refine: usize,
+        #[arg(long, default_value_t = 4, value_parser = positive)]
+        threads: usize,
+        /// 合成画像に加えて評価する画像 (カンマ区切り)
+        #[arg(long, value_delimiter = ',')]
+        extra: Vec<PathBuf>,
+        #[command(flatten)]
+        goal: GoalArgs,
     },
     /// 元画像と出力 SVG を比べ、再現度・色差・輪郭の一致・サイズを測る (指標は docs/eval.md)
     Eval {
@@ -468,7 +515,23 @@ fn read_image(path: &std::path::Path) -> (Vec<[u8; 3]>, usize, usize) {
 fn main() {
     match Cli::parse().cmd {
         Cmd::Synth { out, seed, size } => std::fs::write(out, synth::scene(seed, size)).unwrap(),
-        Cmd::GenData { out, n, seed, size, refine, threads } => gen_data(&out, n, seed, size, refine, threads),
+        Cmd::GenData { out, n, seed, size, refine, threads, goal, goal_args } => {
+            if goal {
+                goalml::gen_goal_data(&out, &goalml::GenGoalOpts { n, seed, size, refine_iters: refine, threads, goal: goal_args.goal() })
+            } else {
+                gen_data(&out, n, seed, size, refine, threads)
+            }
+        }
+        Cmd::TrainGoal { data, out, force, epochs, lr, hidden } => {
+            if let Err(e) = check_new_output(&out, force) {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+            goalml::train_goal(&data, &out, epochs, lr, &hidden)
+        }
+        Cmd::BenchGoal { model, n, seed, size, refine, threads, extra, goal } => {
+            goalml::bench_goal(&model, &goalml::BenchGoalOpts { n, seed, size, refine_iters: refine, threads, extra, goal: goal.goal() })
+        }
         Cmd::Train { data, out, epochs, lr, hidden, force } => {
             // 学習 (数十秒) の前に確かめる
             if let Err(e) = check_new_output(&out, force) {
@@ -530,7 +593,13 @@ fn main() {
             sweep,
             goal,
             goal_args,
+            goal_model,
+            goal_margin,
         } => {
+            if goal_model.is_some() && !goal {
+                eprintln!("--goal-model は --goal と一緒に使う");
+                std::process::exit(2);
+            }
             if goal && refine == 0 {
                 eprintln!("--goal は --refine N (N > 0) の後で簡約する。--refine を付けて");
                 std::process::exit(2);
@@ -539,6 +608,7 @@ fn main() {
             let (orig, w, h) = read_image(&input);
             let goal_args = goal_args.goal();
             let goal_pal = if goal { eval_palette(&orig) } else { Vec::new() };
+            let goal_net = goal_model.as_deref().map(goalml::load_goal_model);
             let mut q = quantize::kmeans(&orig, k, 30, 1);
             layers::background_first(&mut q, w, h);
             let nbad = layers::cleanup(&mut q.labels, &orig, &q.palette, w, h, min_area, thin);
@@ -625,14 +695,18 @@ fn main() {
                         }
                     }
                     if let Some(c) = check {
-                        // 目標モード: λ の代わりに、目標を満たしたままバイト数を減らす。描画で確かめるので常に render
+                        // 目標モード: λ の代わりに、目標を満たしたままバイト数を減らす。
+                        // 目標のモデルがあれば候補を絞るが、残した候補は描画で確かめる
                         let t0 = std::time::Instant::now();
                         let opts = refine::ReduceOpts {
                             lambda: 0.0,
                             local_iters,
                             max_dev: 4.0,
                             lr,
-                            oracle: refine::Oracle::Render,
+                            oracle: match &goal_net {
+                                Some(n) => refine::Oracle::Goal(n, goal_margin),
+                                None => refine::Oracle::Render,
+                            },
                             bytes: refine::ByteSource::Est,
                             goal: Some(c),
                         };
@@ -663,10 +737,13 @@ fn main() {
 
 const LAMBDAS: [f64; 4] = [0.01, 0.03, 0.1, 0.3];
 const SPLIT: &str = "val = seed % 5 == 0";
+/// 目標のモデルの余裕幅の既定値 (bench-goal で選ぶ)
+const GOAL_MARGIN: f64 = 2.0;
 
 fn load_model(path: &std::path::Path) -> mlp::Mlp {
     let net = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| mlp::Mlp::load(&t)).and_then(|n| {
         n.check_features(&refine::FEATURE_NAMES)?;
+        n.check_targets(&mlp::TARGETS)?;
         Ok(n)
     });
     net.unwrap_or_else(|e| {
@@ -837,7 +914,7 @@ fn train(data: &std::path::Path, out: &std::path::Path, epochs: usize, lr: f64, 
     let (xs, ys): (Vec<Vec<f64>>, Vec<Vec<f64>>) = tr.iter().map(|r| (r.x.clone(), target(r))).unzip();
     let (vx, vy): (Vec<Vec<f64>>, Vec<Vec<f64>>) = va.iter().map(|r| (r.x.clone(), target(r))).unzip();
     let train_seed = 7;
-    let mut net = mlp::train(&xs, &ys, (&vx, &vy), hidden, epochs, lr, train_seed).unwrap_or_else(|e| {
+    let mut net = mlp::train(&mlp::TARGETS, (&xs, &ys), (&vx, &vy), hidden, epochs, lr, train_seed).unwrap_or_else(|e| {
         eprintln!("学習に失敗したのでモデルを書かない: {e}");
         std::process::exit(1)
     });
@@ -1650,6 +1727,32 @@ mod tests {
         assert!(rows.iter().all(|r| (11..15).contains(&r.seed) && r.lambda == LAMBDAS[(r.seed - 11) as usize % 4]));
     }
 
+    /// 目標の学習データも、スレッド数によらず同じ行が同じ順で出て、契約どおりに読める
+    #[test]
+    fn gen_goal_rows_is_reproducible() {
+        let goal = eval::Goal::default();
+        let (a, _) = goalml::gen_goal_rows(11, 2, 64, 10, goal, 1);
+        let (b, _) = goalml::gen_goal_rows(11, 2, 64, 10, goal, 2);
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
+        let text = dataset::goal_header() + "\n" + &a.join("\n") + "\n";
+        let rows = dataset::parse_goal(&text).unwrap();
+        assert!(rows.iter().all(|r| (11..13).contains(&r.seed) && r.trial.npx == 64.0 * 64.0));
+        // 採用されたのは、目標を満たしたままバイト数が減る (か、はみ出しが減る) 候補だけ
+        assert!(rows.iter().filter(|r| r.accepted && goal.passes(&r.trial.cur_metrics())).all(|r| r.trial.pass && r.dbytes < 0));
+    }
+
+    /// .meta の目標は読み戻せる。欠けや不明なキーは None
+    #[test]
+    fn goal_text_roundtrip() {
+        let g = eval::Goal { min_repro: 0.95, max_bad: 0.02, max_dist: 0.3, max_edge: 4.0 };
+        assert_eq!(goalml::parse_goal_text("min_repro=0.95,max_bad=0.02,max_dist=0.3,max_edge=4"), Some(g));
+        assert_eq!(goalml::parse_goal_text("min_repro=0.95,max_bad=0.02,max_dist=0.3"), None);
+        assert_eq!(goalml::parse_goal_text("min_repro=0.95,max_bad=0.02,max_dist=0.3,max_edge=4,x=1"), None);
+        assert_eq!(goalml::parse_goal_text("min_repro=NaN,max_bad=0.02,max_dist=0.3,max_edge=4"), None);
+        assert_eq!(goalml::parse_goal_text("?"), None);
+    }
+
     #[test]
     fn seed_ranges_roundtrip() {
         let s = seed_ranges([7, 1, 2, 3, 9, 8, 20].into_iter());
@@ -1683,6 +1786,14 @@ mod tests {
         assert!(parse(&["score", "m.tsv", "--threads", "0"]).is_err());
         assert!(parse(&["score", "m.tsv", "--max-dist", "NaN"]).is_err());
         assert!(parse(&["score", "m.tsv", "--max-edge", "inf", "--min-repro=-inf"]).is_ok());
+        assert!(parse(&["gen-data", "o.tsv", "--goal", "--max-bad", "0.01"]).is_ok());
+        assert!(parse(&["train-goal", "d.tsv", "-o", "m", "--force", "--hidden", "16"]).is_ok());
+        assert!(parse(&["train-goal", "d.tsv"]).is_err());
+        assert!(parse(&["train-goal", "d.tsv", "-o", "m", "--epochs", "0"]).is_err());
+        assert!(parse(&["bench-goal", "m", "--extra", "a.png,b.png", "--max-edge", "3"]).is_ok());
+        assert!(parse(&["bench-goal", "m", "--threads", "0"]).is_err());
+        assert!(parse(&["vectorize", "a.png", "--refine", "100", "--goal", "--goal-model", "g.model", "--goal-margin", "0.5"]).is_ok());
+        assert!(parse(&["vectorize", "a.png", "--goal-margin", "NaN"]).is_err());
     }
 
     /// 既にあるモデルは --force が無ければ上書きしない。書き出しは置き換えで、一時ファイルを残さない

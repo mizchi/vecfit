@@ -563,6 +563,10 @@ pub enum Oracle<'a> {
     Filter(&'a crate::mlp::Mlp, f64),
     /// 予測を信じて、描画で確かめずに採用する (最も速い)
     Trust(&'a crate::mlp::Mlp),
+    /// 目標モード用: 目標のモデル (mlp::GOAL_TARGETS) で目標の指標とバイト数の変化を予測し、
+    /// 目標を満たしたままバイト数が減りそうな候補だけを描画で確かめる。2 つ目は余裕幅 (predicted_goal を参照)。
+    /// 目標を満たしていない間は絞り込まない
+    Goal(&'a crate::mlp::Mlp, f64),
 }
 
 pub struct ReduceOpts<'a> {
@@ -587,10 +591,15 @@ pub struct GoalCheck<'a> {
 }
 
 impl GoalCheck<'_> {
-    /// モデルを出力精度で描画し、目標からのはみ出しを測る (満たしていれば 0)
-    pub fn excess(&self, ctx: &Ctx, m: &Model) -> f64 {
+    /// モデルを出力精度で描画し、目標の指標を測る
+    pub fn measure(&self, ctx: &Ctx, m: &Model) -> crate::eval::Metrics {
         let out = crate::render(&ctx.svg(m, ctx.prec), ctx.w as u32, ctx.h as u32);
-        self.goal.excess(&crate::eval::compare(self.truth, &out, ctx.w, ctx.h, self.palette, 1))
+        crate::eval::compare(self.truth, &out, ctx.w, ctx.h, self.palette, 1)
+    }
+
+    /// 目標からのはみ出し (満たしていれば 0)
+    pub fn excess(&self, ctx: &Ctx, m: &Model) -> f64 {
+        self.goal.excess(&self.measure(ctx, m))
     }
 
     /// 軸に揃える (snap_axis)。目標の判定が悪くなるなら元に戻す
@@ -617,6 +626,84 @@ pub enum ByteSource {
     Rnd,
 }
 
+/// 目標の指標の変化。目標のモデルの目的変数と同じ単位 (画像の大きさによらないよう、割合は画素数にする)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GoalDelta {
+    /// 再現できない画素 (ΔE00 > 2) の数の増減
+    pub nonrepro_px: f64,
+    /// はっきり違う画素 (ΔE00 > 10) の数の増減
+    pub bad_px: f64,
+    /// 輪郭のずれの平均の増減 [1/1000 画素]
+    pub dist_mpx: f64,
+    /// 輪郭のずれの最大の増減 [画素]
+    pub edge_max: f64,
+}
+
+impl GoalDelta {
+    /// a から b への変化。npx は画素数
+    pub fn between(a: &crate::eval::Metrics, b: &crate::eval::Metrics, npx: f64) -> Self {
+        GoalDelta {
+            nonrepro_px: (a.repro - b.repro) * npx,
+            bad_px: (b.bad - a.bad) * npx,
+            dist_mpx: (b.edge_dist - a.edge_dist) * 1000.0,
+            edge_max: b.edge_max - a.edge_max,
+        }
+    }
+
+    /// a にこの変化を足した指標 (目標に使う 4 つだけ。ほかは a のまま)
+    pub fn apply(&self, a: &crate::eval::Metrics, npx: f64) -> crate::eval::Metrics {
+        crate::eval::Metrics {
+            repro: a.repro - self.nonrepro_px / npx,
+            bad: a.bad + self.bad_px / npx,
+            edge_dist: a.edge_dist + self.dist_mpx / 1000.0,
+            edge_max: a.edge_max + self.edge_max,
+            ..a.clone()
+        }
+    }
+}
+
+/// 目標モードで記録する、試した候補の目標の指標
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GoalTrial {
+    /// 今のモデルの目標の指標 (再現度, はっきり違う画素の割合, 輪郭のずれの平均, 最大)
+    pub cur: [f64; 4],
+    /// 画像の画素数 (GoalDelta の画素数を割合に戻すのに使う)
+    pub npx: f64,
+    /// 今のモデルから、候補を当てたモデルへの変化
+    pub delta: GoalDelta,
+    /// 候補を当てたモデルが目標を満たすか
+    pub pass: bool,
+}
+
+impl GoalTrial {
+    /// 今のモデルの指標 (目標に使う 4 つだけ。ほかは 0)
+    pub fn cur_metrics(&self) -> crate::eval::Metrics {
+        let [repro, bad, edge_dist, edge_max] = self.cur;
+        crate::eval::Metrics { repro, bad, edge_dist, edge_max, ..Default::default() }
+    }
+}
+
+/// 目標のモデルの予測: (候補を当てた後の目標からのはみ出し, Δbytes)。
+/// 局所最適化しない候補 (丸め・削除) の Δbytes は見積もりが実測と一致するので、見積もりを使う
+pub fn predicted_goal(
+    net: &crate::mlp::Mlp,
+    x: &[f64],
+    dbytes_est: f64,
+    optimized: bool,
+    (cur, goal, npx): (&crate::eval::Metrics, &crate::eval::Goal, f64),
+) -> (f64, f64) {
+    use crate::mlp::{OUT_G_BAD, OUT_G_DBYTES, OUT_G_DIST, OUT_G_EDGE, OUT_G_NONREPRO, y_inv};
+    let p = net.predict(x);
+    let d = GoalDelta {
+        nonrepro_px: y_inv(p[OUT_G_NONREPRO]),
+        bad_px: y_inv(p[OUT_G_BAD]),
+        dist_mpx: y_inv(p[OUT_G_DIST]),
+        edge_max: y_inv(p[OUT_G_EDGE]),
+    };
+    let dbytes = if optimized { y_inv(p[OUT_G_DBYTES]) } else { dbytes_est };
+    (goal.excess(&d.apply(cur, npx)), dbytes)
+}
+
 /// 学習データの 1 行 = 描画で確かめた候補 1 件の試行 (粒度と単位は docs/dataset.md)
 pub struct Sample {
     /// 簡約の何巡目か (0 始まり)
@@ -635,8 +722,10 @@ pub struct Sample {
     /// 局所最適化しない候補 (丸め・削除) では dsse, dbytes と同じ
     pub dsse_rnd: f64,
     pub dbytes_rnd: i64,
-    /// render 方式で採用されたか (ΔJ < 0)
+    /// 採用されたか (λ では ΔJ < 0、目標モードでは目標の規則)
     pub accepted: bool,
+    /// 目標モードでの目標の指標 (λ では None)
+    pub goal: Option<GoalTrial>,
 }
 
 pub const FEATURE_NAMES: [&str; 13] = [
@@ -857,9 +946,13 @@ fn apply(m: &Model, li: usize, si: usize, kind: Cand) -> Option<Model> {
 pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec<Sample>>) -> ReduceStats {
     let mut st = ReduceStats { tried: 0, predicted: 0, merged: 0, removed: 0, rounded: 0, curved: 0 };
     let (mut j_cur, mut sse_cur, mut bytes_cur) = ctx.objective(m, o.lambda);
-    // 目標モード: 今のモデルの目標からのはみ出し。(はみ出し, bytes) の辞書式順で小さくなる変更を採用する
-    let mut excess_cur = o.goal.as_ref().map_or(0.0, |g| g.excess(ctx, m));
-    let mut excess_new = 0.0;
+    // 目標モード: 今のモデルの目標の指標と、目標からのはみ出し。(はみ出し, bytes) の辞書式順で小さくなる変更を採用する
+    let mut m_cur = o.goal.as_ref().map(|g| g.measure(ctx, m));
+    let mut excess_cur = match (&o.goal, &m_cur) {
+        (Some(g), Some(mc)) => g.goal.excess(mc),
+        _ => 0.0,
+    };
+    let npx = (ctx.w * ctx.h) as f64;
     let need_feat = log.is_some() || !matches!(o.oracle, Oracle::Render);
     let debug = std::env::var("VECFIT_DEBUG_REDUCE").is_ok();
     // 学習データ用: 図形ごとの「今の形を丸めたとき」の (SSE, bytes)。採用でモデルが変わったら捨てる
@@ -915,6 +1008,19 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
             }
             cand = scored;
         }
+        // 目標のモデルがあれば、目標を満たしたままバイト数が減りそうな候補だけ残す (目標を満たしている間だけ)
+        if let (Oracle::Goal(net, margin), Some(g), Some(mc)) = (&o.oracle, &o.goal, &m_cur)
+            && excess_cur == 0.0
+        {
+            cand.retain(|&(_, li, si, kind)| {
+                let Some(trial) = apply(m, li, si, kind) else { return false };
+                let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
+                let x = cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes);
+                st.predicted += 1;
+                let (ex, db) = predicted_goal(net, &x, dbytes, kind.optimized(o.local_iters), (mc, &g.goal, npx));
+                ex <= *margin && crate::mlp::y_fwd(db) < *margin
+            });
+        }
         cand.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
 
         let mut touched = std::collections::HashSet::new();
@@ -956,9 +1062,34 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                         bytes_new as i64 - bytes_cur as i64
                     );
                 }
+                // 目標モード: 候補を当てたモデルの目標の指標。採否に要るとき (目標を満たしていないか、バイト数が減るとき) と、記録するときだけ測る
+                let m_new = match &o.goal {
+                    Some(g) if log.is_some() || excess_cur > 0.0 || bytes_new < bytes_cur => Some(g.measure(ctx, &trial)),
+                    _ => None,
+                };
+                let better = match (&o.goal, &m_new) {
+                    // 目標を満たしていれば、満たしたままバイト数が減るなら採用。
+                    // 満たしていなければ、はみ出しが減るなら採用 (先に目標を満たしにいく)。
+                    // はみ出しが同じならバイト数が減るものを採る ((はみ出し, bytes) の辞書式順)
+                    (Some(g), Some(mn)) => {
+                        let ex = g.goal.excess(mn);
+                        ex < excess_cur || (ex == excess_cur && bytes_new < bytes_cur)
+                    }
+                    (Some(_), None) => false,
+                    (None, _) => j_new < j_cur,
+                };
                 if let (Some(log), Some(x)) = (log.as_deref_mut(), feat) {
-                    // 丸めた後の損得: 最適化した図形を丸めたものと、今の図形を丸めたものを比べる
-                    let (dsse_rnd, dbytes_rnd) = if kind.optimized(o.local_iters) {
+                    let goal = match (&o.goal, &m_new, &m_cur) {
+                        (Some(g), Some(mn), Some(mc)) => Some(GoalTrial {
+                            cur: [mc.repro, mc.bad, mc.edge_dist, mc.edge_max],
+                            npx,
+                            delta: GoalDelta::between(mc, mn, npx),
+                            pass: g.goal.passes(mn),
+                        }),
+                        _ => None,
+                    };
+                    // 丸めた後の損得: 最適化した図形を丸めたものと、今の図形を丸めたものを比べる (目標モードの記録では測らない)
+                    let (dsse_rnd, dbytes_rnd) = if kind.optimized(o.local_iters) && o.goal.is_none() {
                         let base = *rnd_base.entry((li, si)).or_insert_with(|| rounded(ctx, m, (li, si), o.lambda, (sse_cur, bytes_cur)));
                         let after = rounded(ctx, &trial, (li, si), o.lambda, (sse_new, bytes_new));
                         (after.0 - base.0, after.1 as i64 - base.1 as i64)
@@ -974,32 +1105,26 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                         dbytes: bytes_new as i64 - bytes_cur as i64,
                         dsse_rnd,
                         dbytes_rnd,
-                        accepted: j_new < j_cur,
+                        accepted: better,
+                        goal,
                     });
                 }
-                let better = match &o.goal {
-                    // 目標モード: 目標を満たしていれば、満たしたままバイト数が減るなら採用。
-                    // 満たしていなければ、はみ出しが減るなら採用 (先に目標を満たしにいく)。
-                    // はみ出しが同じならバイト数が減るものを採る ((はみ出し, bytes) の辞書式順)
-                    Some(g) => {
-                        (excess_cur > 0.0 || bytes_new < bytes_cur) && {
-                            excess_new = g.excess(ctx, &trial);
-                            excess_new < excess_cur || (excess_new == excess_cur && bytes_new < bytes_cur)
-                        }
-                    }
-                    None => j_new < j_cur,
-                };
                 if !better {
                     continue;
                 }
-                Some((j_new, sse_new, bytes_new))
+                Some((j_new, sse_new, bytes_new, m_new))
             };
             *m = trial;
-            excess_cur = excess_new;
             rnd_base.clear();
             match measured {
                 // 測った値をそのまま引き継ぐ (同じモデルを描き直さない)
-                Some(t) => (j_cur, sse_cur, bytes_cur) = t,
+                Some((j, sse, bytes, mn)) => {
+                    (j_cur, sse_cur, bytes_cur) = (j, sse, bytes);
+                    if let (Some(g), Some(mn)) = (&o.goal, mn) {
+                        excess_cur = g.goal.excess(&mn);
+                        m_cur = Some(mn);
+                    }
+                }
                 // trust は j_cur, sse_cur を使わないので、特徴量に要るバイト数だけ更新する
                 None => bytes_cur = ctx.svg(m, ctx.prec).len(),
             }
@@ -1108,5 +1233,58 @@ mod tests {
         assert_eq!(Cand::Merge(0).source(&opts(ByteSource::Rnd)), ByteSource::Rnd);
         assert_eq!(Cand::Round.source(&opts(ByteSource::Rnd)), ByteSource::Est);
         assert_eq!(Cand::Remove.source(&opts(ByteSource::Pred)), ByteSource::Est);
+    }
+
+    /// 指標の変化は画素数と 1/1000 画素の単位で表し、足し戻すと元の指標になる
+    #[test]
+    fn goal_delta_roundtrip() {
+        let a = crate::eval::Metrics { repro: 0.99, bad: 0.001, edge_dist: 0.05, edge_max: 1.0, psnr: 30.0, ..Default::default() };
+        let b = crate::eval::Metrics { repro: 0.98, bad: 0.004, edge_dist: 0.08, edge_max: 1.5, ..Default::default() };
+        let d = GoalDelta::between(&a, &b, 1000.0);
+        let close = |x: f64, y: f64| assert!((x - y).abs() < 1e-9, "{x} vs {y}");
+        close(d.nonrepro_px, 10.0);
+        close(d.bad_px, 3.0);
+        close(d.dist_mpx, 30.0);
+        close(d.edge_max, 0.5);
+        let c = d.apply(&a, 1000.0);
+        close(c.repro, b.repro);
+        close(c.bad, b.bad);
+        close(c.edge_dist, b.edge_dist);
+        close(c.edge_max, b.edge_max);
+        // 目標に使わない指標は元のまま
+        close(c.psnr, 30.0);
+    }
+
+    /// 目標のモデルの予測: 変化を今の指標に足して目標と比べる。最適化しない候補の Δbytes は見積もり
+    #[test]
+    fn predicted_goal_applies_delta() {
+        let n = FEATURE_NAMES.len();
+        let k = crate::mlp::GOAL_TARGETS.len();
+        let rep = |v: &str, c: usize| vec![v; c].join(" ");
+        // 入力によらず、再現できない画素 +100、ほかの指標は変わらず、Δbytes −20 を出すモデル
+        let text = format!(
+            "{}\nfeatures\t{}\ntarget\t{}\n---\n{n} {k}\n{}\n{}\n{}\n{:e} 0 0 0 {:e}\n",
+            crate::mlp::FORMAT,
+            FEATURE_NAMES.join(","),
+            crate::mlp::GOAL_TARGETS.join(","),
+            rep("0", n),
+            rep("1", n),
+            rep("0", k * n),
+            100f64.asinh(),
+            (-20f64).asinh()
+        );
+        let net = crate::mlp::Mlp::load(&text).unwrap();
+        let x = vec![0.0; n];
+        let goal = crate::eval::Goal::default();
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} vs {b}");
+        let cur = crate::eval::Metrics { repro: 0.995, ..Default::default() };
+        // 10000 画素で 100 画素減ると再現度 0.985: 目標 0.98 を満たす
+        let (ex, db) = predicted_goal(&net, &x, 5.0, true, (&cur, &goal, 10000.0));
+        close(ex, 0.0);
+        close(db, -20.0);
+        // 1000 画素なら再現度 0.895: 非再現 0.105 は上限 0.02 の (0.105 − 0.02) / 0.02 = 4.25 はみ出す
+        let (ex, db) = predicted_goal(&net, &x, 5.0, false, (&cur, &goal, 1000.0));
+        close(ex, 4.25);
+        close(db, 5.0);
     }
 }

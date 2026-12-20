@@ -1,6 +1,7 @@
 //! 依存なしの小さな多層パーセプトロン (全結合 + ReLU) と、Adam による学習。
-//! 簡約候補の特徴量から ΔSSE (誤差の増減) と Δbytes (バイト数の増減) を、
-//! 局所最適化の直後と、さらに丸めた後の 2 通りで同時に回帰するのに使う。
+//! 簡約候補の特徴量から、候補を当てたときの変化を回帰するのに使う。モデルは 2 種類ある:
+//! - 簡約のモデル (TARGETS): ΔSSE と Δbytes を、局所最適化の直後と、さらに丸めた後の 2 通りで
+//! - 目標のモデル (GOAL_TARGETS): 目標の指標 (再現度・はっきり違う画素・輪郭のずれ) の変化と Δbytes
 
 use crate::quantize::Rng;
 
@@ -19,13 +20,23 @@ pub struct Mlp {
     layers: Vec<Dense>,
     /// 入力の特徴量名。読み込み時に、使う側の特徴量と一致するか確かめる
     pub features: Vec<String>,
+    /// 出力の目的変数名 (出力の並び)。使う側が、期待する並びと一致するか確かめる
+    pub targets: Vec<String>,
     /// 出どころ (学習データ、ハイパーパラメータ、検証の値) を `key<TAB>value` で持つ
     pub meta: Vec<(String, String)>,
 }
 
 pub const FORMAT: &str = "vecfit-mlp/4";
-/// 出力の並び。どれも y_fwd で変換した値を予測する
+/// 簡約のモデルの出力の並び。どれも y_fwd で変換した値を予測する
 pub const TARGETS: [&str; 4] = ["asinh(dsse)", "asinh(dbytes_obs)", "asinh(dsse_rnd)", "asinh(dbytes_rnd)"];
+/// 目標のモデルの出力の並び (単位は docs/dataset.md の「目標の学習データ」)
+pub const GOAL_TARGETS: [&str; 5] =
+    ["asinh(d_nonrepro_px)", "asinh(d_bad_px)", "asinh(d_dist_mpx)", "asinh(d_edge_max)", "asinh(dbytes_obs)"];
+pub const OUT_G_NONREPRO: usize = 0;
+pub const OUT_G_BAD: usize = 1;
+pub const OUT_G_DIST: usize = 2;
+pub const OUT_G_EDGE: usize = 3;
+pub const OUT_G_DBYTES: usize = 4;
 pub const OUT_DSSE: usize = 0;
 pub const OUT_DBYTES: usize = 1;
 pub const OUT_DSSE_RND: usize = 2;
@@ -50,7 +61,7 @@ impl Mlp {
                 Dense { nin, nout, w, b: vec![0.0; nout] }
             })
             .collect();
-        Mlp { mu: vec![0.0; sizes[0]], sd: vec![1.0; sizes[0]], layers, features: Vec::new(), meta: Vec::new() }
+        Mlp { mu: vec![0.0; sizes[0]], sd: vec![1.0; sizes[0]], layers, features: Vec::new(), targets: Vec::new(), meta: Vec::new() }
     }
 
     /// 各層の出力 (活性化後) を返す。最後の層は線形
@@ -70,7 +81,7 @@ impl Mlp {
         acts
     }
 
-    /// 出力 (TARGETS の順、y_fwd で変換した空間)
+    /// 出力 (targets の順、y_fwd で変換した空間)
     pub fn predict(&self, x: &[f64]) -> Vec<f64> {
         self.forward_all(x).pop().unwrap()
     }
@@ -111,8 +122,17 @@ impl Mlp {
         }
     }
 
+    /// 目的変数の並びが一致しなければ理由を返す (簡約のモデルと目標のモデルの取り違えを防ぐ)
+    pub fn check_targets(&self, names: &[&str]) -> Result<(), String> {
+        if self.targets.iter().map(String::as_str).eq(names.iter().copied()) {
+            Ok(())
+        } else {
+            Err(format!("目的変数が違う: [{}] ([{}] が必要。別の種類のモデルか、古いモデル)", self.targets.join(","), names.join(",")))
+        }
+    }
+
     pub fn save(&self) -> String {
-        let mut s = format!("{FORMAT}\nfeatures\t{}\ntarget\t{}\n", self.features.join(","), TARGETS.join(","));
+        let mut s = format!("{FORMAT}\nfeatures\t{}\ntarget\t{}\n", self.features.join(","), self.targets.join(","));
         for (k, v) in &self.meta {
             s += &format!("{k}\t{v}\n");
         }
@@ -145,18 +165,15 @@ impl Mlp {
             Ok(meta.remove(i).1)
         };
         let features: Vec<String> = take(&mut meta, "features")?.split(',').map(String::from).collect();
-        let target = take(&mut meta, "target")?;
-        if target != TARGETS.join(",") {
-            return Err(format!("目的変数が違う: {target} ({} が必要)", TARGETS.join(",")));
-        }
+        let targets: Vec<String> = take(&mut meta, "target")?.split(',').map(String::from).collect();
         let sizes: Vec<usize> = lines
             .next()
             .ok_or("層の大きさの行が無い")?
             .split(' ')
             .map(|t| t.parse::<usize>().ok().filter(|&n| n > 0).ok_or(format!("層の大きさが正の整数でない: {t}")))
             .collect::<Result<_, _>>()?;
-        if sizes.len() < 2 || *sizes.last().unwrap() != TARGETS.len() {
-            return Err(format!("層の大きさ {sizes:?}: 2 層以上で、出力は {} 次元である必要がある", TARGETS.len()));
+        if sizes.len() < 2 || *sizes.last().unwrap() != targets.len() {
+            return Err(format!("層の大きさ {sizes:?}: 2 層以上で、出力は目的変数の数 ({}) と同じ次元である必要がある", targets.len()));
         }
         let mut nums = |what: &str| -> Result<Vec<f64>, String> {
             let l = lines.next().ok_or(format!("{what} の行が足りない"))?;
@@ -183,16 +200,16 @@ impl Mlp {
             }
             layers.push(Dense { nin: s[0], nout: s[1], w, b });
         }
-        Ok(Mlp { mu, sd, layers, features, meta })
+        Ok(Mlp { mu, sd, layers, features, targets, meta })
     }
 }
 
-/// 回帰の学習。xs: 特徴量、ys: 変換済みの目的変数 (行ごとに同じ次元)。損失は全出力の二乗誤差の和。
+/// 回帰の学習。xs: 特徴量、ys: 変換済みの目的変数 (行ごとに targets と同じ次元)。損失は全出力の二乗誤差の和。
 /// 戻り値は学習済みモデル (検証誤差が最小だったエポックのもの)。
 /// 学習・検証のどちらかが空のときや、有限の検証誤差が一度も出なかったときはエラー
 pub fn train(
-    xs: &[Vec<f64>],
-    ys: &[Vec<f64>],
+    targets: &[&str],
+    (xs, ys): (&[Vec<f64>], &[Vec<f64>]),
     val: (&[Vec<f64>], &[Vec<f64>]),
     hidden: &[usize],
     epochs: usize,
@@ -210,11 +227,15 @@ pub fn train(
     if k == 0 || ys.len() != xs.len() || ys.iter().chain(val.1).any(|y| y.len() != k) || val.1.len() != val.0.len() {
         return Err("目的変数の行数か次元が揃っていない".into());
     }
+    if targets.len() != k {
+        return Err(format!("目的変数の名前 {} 個と次元 {k} が合わない", targets.len()));
+    }
     let mut rng = Rng(seed);
     let mut sizes = vec![d];
     sizes.extend(hidden);
     sizes.push(k);
     let mut net = Mlp::new(&sizes, &mut rng);
+    net.targets = targets.iter().map(|t| t.to_string()).collect();
     // 標準化
     for j in 0..d {
         let m = xs.iter().map(|x| x[j]).sum::<f64>() / xs.len() as f64;
@@ -327,7 +348,8 @@ mod tests {
     fn learns_nonlinear_function() {
         let (xs, ys) = toy(2000, 1);
         let (vx, vy) = toy(300, 2);
-        let net = train(&xs, &ys, (&vx, &vy), &[16, 16], 60, 3e-3, 7).unwrap();
+        let net = train(&["a", "b"], (&xs, &ys), (&vx, &vy), &[16, 16], 60, 3e-3, 7).unwrap();
+        assert_eq!(net.targets, ["a", "b"]);
         // 出力ごとに R² を見る (片方だけ学べていない、を見逃さない)
         for (j, e) in mse_each(&net, &vx, &vy).into_iter().enumerate() {
             let m = vy.iter().map(|y| y[j]).sum::<f64>() / vy.len() as f64;
@@ -340,6 +362,7 @@ mod tests {
     #[test]
     fn save_load_roundtrip() {
         let mut net = Mlp::new(&[3, 4, TARGETS.len()], &mut Rng(5));
+        net.targets = TARGETS.iter().map(|t| t.to_string()).collect();
         net.mu = vec![0.1, -0.2, 0.3];
         net.sd = vec![1.5, 2.0, 0.5];
         net.features = vec!["a".into(), "b".into(), "c".into()];
@@ -351,6 +374,8 @@ mod tests {
         assert_eq!(back.meta, net.meta);
         assert!(back.check_features(&["a", "b", "c"]).is_ok());
         assert!(back.check_features(&["a", "c", "b"]).is_err());
+        assert!(back.check_targets(&TARGETS).is_ok());
+        assert!(back.check_targets(&GOAL_TARGETS).is_err());
     }
 
     #[test]
@@ -383,14 +408,17 @@ mod tests {
 
     #[test]
     fn train_rejects_empty_or_invalid_settings() {
+        const T2: [&str; 2] = ["a", "b"];
         let (xs, ys) = toy(10, 1);
         let empty: (&[Vec<f64>], &[Vec<f64>]) = (&[], &[]);
-        assert!(train(&xs, &ys, empty, &[4], 1, 1e-3, 1).is_err());
-        assert!(train(&[], &[], (&xs, &ys), &[4], 1, 1e-3, 1).is_err());
-        assert!(train(&xs, &ys, (&xs, &ys), &[4], 0, 1e-3, 1).is_err());
-        assert!(train(&xs, &ys, (&xs, &ys), &[0], 1, 1e-3, 1).is_err());
-        assert!(train(&xs, &ys, (&xs, &ys), &[4], 1, f64::NAN, 1).is_err());
-        assert!(train(&xs, &ys, (&xs, &ys[..5]), &[4], 1, 1e-3, 1).is_err());
-        assert!(train(&xs, &ys, (&xs, &ys), &[4], 1, 1e-3, 1).is_ok());
+        assert!(train(&T2, (&xs, &ys), empty, &[4], 1, 1e-3, 1).is_err());
+        assert!(train(&T2, (&[], &[]), (&xs, &ys), &[4], 1, 1e-3, 1).is_err());
+        assert!(train(&T2, (&xs, &ys), (&xs, &ys), &[4], 0, 1e-3, 1).is_err());
+        assert!(train(&T2, (&xs, &ys), (&xs, &ys), &[0], 1, 1e-3, 1).is_err());
+        assert!(train(&T2, (&xs, &ys), (&xs, &ys), &[4], 1, f64::NAN, 1).is_err());
+        assert!(train(&T2, (&xs, &ys), (&xs, &ys[..5]), &[4], 1, 1e-3, 1).is_err());
+        // 目的変数の名前の数が出力の次元と合わない
+        assert!(train(&["a"], (&xs, &ys), (&xs, &ys), &[4], 1, 1e-3, 1).is_err());
+        assert!(train(&T2, (&xs, &ys), (&xs, &ys), &[4], 1, 1e-3, 1).is_ok());
     }
 }
