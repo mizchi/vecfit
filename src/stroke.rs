@@ -39,11 +39,14 @@ pub struct StrokeOpts {
     /// 曲がり角の丸めなど、太さに比例して仕上げで詰められるずれは通す
     pub max_dev: f64,
     pub max_dev_ratio: f64,
+    /// 覆えない画素が離れている成分も、線と塗りの残りに分ける (extract_parts の Partial)。
+    /// 成分ごと塗りに戻すのと比べるのは目標モードの簡約なので、目標モードのときだけ使う
+    pub partial: bool,
 }
 
 impl Default for StrokeOpts {
     fn default() -> Self {
-        StrokeOpts { max_width: 32.0, min_agree: 0.95, max_dev: 2.5, max_dev_ratio: 0.35 }
+        StrokeOpts { max_width: 32.0, min_agree: 0.95, max_dev: 2.5, max_dev_ratio: 0.35, partial: false }
     }
 }
 
@@ -462,12 +465,24 @@ fn rasterize(strokes: &[Stroke], width: f64, g: &Grid) -> Vec<bool> {
 /// 食い違いを数えない距離: 相手の形の隣の画素 (斜めを含む) まで
 const NEAR: f64 = 1.5;
 
-/// a と b の一致度と、食い違う画素の相手の形からの距離の最大。
-/// 一致度は IoU の、相手の形の隣の画素までの食い違い (縁のアンチエイリアスや 1px の位置ずれ) を一致と数えたもの:
-/// (共通 + 近い食い違い) / 和集合。細い線ほど縁の画素の割合が大きく、IoU が下がるのを避ける
-fn agreement(a: &[bool], b: &[bool], w: usize, h: usize) -> (f64, f64) {
-    let (Some(da), Some(db)) = (crate::eval::distance_to(a, w, h), crate::eval::distance_to(b, w, h)) else { return (0.0, f64::INFINITY) };
-    let (mut ok, mut u, mut dev) = (0usize, 0usize, 0.0f64);
+/// a と b の食い違い
+struct Agreement {
+    /// IoU の、相手の形の隣の画素までの食い違い (縁のアンチエイリアスや 1px の位置ずれ) を一致と数えたもの:
+    /// (共通 + 近い食い違い) / 和集合。細い線ほど縁の画素の割合が大きく、IoU が下がるのを避ける
+    agree: f64,
+    /// a だけにある画素の、b からの距離の最大 (線がはみ出す側)
+    dev_a: f64,
+    /// b だけにある画素の、a からの距離の最大 (線が覆えない側)
+    dev_b: f64,
+    /// b だけにあり、a の隣の画素より遠い画素 (線が覆えない画素)
+    uncovered: Vec<bool>,
+}
+
+fn agreement(a: &[bool], b: &[bool], w: usize, h: usize) -> Agreement {
+    let mut r = Agreement { agree: 0.0, dev_a: f64::INFINITY, dev_b: f64::INFINITY, uncovered: vec![false; a.len()] };
+    let (Some(da), Some(db)) = (crate::eval::distance_to(a, w, h), crate::eval::distance_to(b, w, h)) else { return r };
+    let (mut ok, mut u) = (0usize, 0usize);
+    (r.dev_a, r.dev_b) = (0.0, 0.0);
     for i in 0..a.len() {
         if !(a[i] || b[i]) {
             continue;
@@ -476,14 +491,17 @@ fn agreement(a: &[bool], b: &[bool], w: usize, h: usize) -> (f64, f64) {
         let d = if a[i] == b[i] {
             0.0
         } else if a[i] {
+            r.dev_a = r.dev_a.max(db[i]);
             db[i]
         } else {
+            r.dev_b = r.dev_b.max(da[i]);
+            r.uncovered[i] = da[i] >= NEAR;
             da[i]
         };
         ok += (d < NEAR) as usize;
-        dev = dev.max(d);
     }
-    (ok as f64 / u as f64, dev)
+    r.agree = ok as f64 / u as f64;
+    r
 }
 
 fn iou(a: &[bool], b: &[bool]) -> f64 {
@@ -495,8 +513,11 @@ fn iou(a: &[bool], b: &[bool]) -> f64 {
     if u == 0 { 0.0 } else { i as f64 / u as f64 }
 }
 
-/// 成分 1 つを線にしてみる。線にできれば (線, IoU)
-fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut Stats) -> Option<(Vec<Stroke>, f64)> {
+/// 成分 1 つを線にしてみる。線にできれば (線, 塗りで残す画素 (画像の添字))。
+/// 線が覆えない画素がずれの上限より遠くまであっても、線がはみ出していなければ線にし、
+/// 覆えない画素を 1px 広げて (線と重ねて継ぎ目を隠す) 塗りで残す。
+/// 手描きの線では、筆跡の端の短いかぎ (刈った枝) などが覆えず、それだけで成分ごと塗りに戻っていた
+fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut Stats) -> Option<(Vec<Stroke>, Vec<usize>)> {
     let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
     for &i in px {
         let (x, y) = (i % w, i / w);
@@ -581,22 +602,69 @@ fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut 
             best = (v, wd);
         }
     }
-    let (agree, dev) = agreement(&rasterize(&strokes, best.1, &g), &local, g.w, g.h);
+    let a = agreement(&rasterize(&strokes, best.1, &g), &local, g.w, g.h);
     let max_dev = if short { SHORT_MAX_DEV } else { o.max_dev.max(o.max_dev_ratio * best.1) };
-    if agree < o.min_agree || dev > max_dev {
+    // 短い成分は、覆えない画素を残さない (線と塗りに分けるほどの大きさがない)
+    let partial = o.partial && a.dev_b > max_dev && !short;
+    if a.agree < o.min_agree || a.dev_a > max_dev || (a.dev_b > max_dev && !partial) {
         return None;
+    }
+    let mut rest = Vec::new();
+    if partial {
+        for y in 0..g.h {
+            for x in 0..g.w {
+                let i = y * g.w + x;
+                let near_uncovered = NB.iter().chain(&[(0, 0)]).any(|&(dx, dy)| {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    nx >= 0 && ny >= 0 && (nx as usize) < g.w && (ny as usize) < g.h && a.uncovered[ny as usize * g.w + nx as usize]
+                });
+                if local[i] && near_uncovered {
+                    rest.push((y as i32 + g.y0) as usize * w + (x as i32 + g.x0) as usize);
+                }
+            }
+        }
     }
     st.lines += st_local.lines;
     st.cubics += st_local.cubics;
     st.quads += st_local.quads;
-    Some((strokes.into_iter().map(|s| Stroke { width: best.1, ..s }).collect(), best.0))
+    Some((strokes.into_iter().map(|s| Stroke { width: best.1, ..s }).collect(), rest))
 }
 
-/// マスクから線にできる連結成分 (8 近傍) を取り出す。戻り値は (線, 線にした画素を除いたマスク)
+/// 線と塗りの残りに分けた成分 (覆えない画素を塗りで残したもの)。
+/// 目標モードの簡約で、成分ごと塗りに戻す (comp を塗りにする) のと比べられるように、元の成分を持っておく
+pub struct Partial {
+    /// extract_parts が返す線のうち、この成分のもの
+    pub strokes: std::ops::Range<usize>,
+    /// 塗りで残す画素 (画像の添字)
+    pub patch: Vec<usize>,
+    /// 成分のすべての画素 (画像の添字)
+    pub comp: Vec<usize>,
+}
+
+/// マスクから線にできる連結成分 (8 近傍) を取り出す。戻り値は (線, 線にした画素を除いたマスク)。
+/// 線と塗りの残りに分けた成分の残りは、マスクに戻す (テスト用。本体は extract_parts で残りを別に扱う)
+#[cfg(test)]
 pub fn extract(mask: &[bool], w: usize, h: usize, prm: &Params, o: &StrokeOpts, st: &mut Stats) -> (Vec<Stroke>, Vec<bool>) {
+    let (strokes, mut rest, parts) = extract_parts(mask, w, h, prm, o, st);
+    for i in parts.iter().flat_map(|pt| &pt.patch) {
+        rest[*i] = true;
+    }
+    (strokes, rest)
+}
+
+/// extract と同じだが、線と塗りの残りに分けた成分を別に返す。マスクにはその残りを含めない
+pub fn extract_parts(
+    mask: &[bool],
+    w: usize,
+    h: usize,
+    prm: &Params,
+    o: &StrokeOpts,
+    st: &mut Stats,
+) -> (Vec<Stroke>, Vec<bool>, Vec<Partial>) {
     let mut rest = mask.to_vec();
     let mut seen = vec![false; mask.len()];
     let mut out = Vec::new();
+    let mut parts = Vec::new();
     for s in 0..mask.len() {
         if !mask[s] || seen[s] {
             continue;
@@ -618,14 +686,18 @@ pub fn extract(mask: &[bool], w: usize, h: usize, prm: &Params, o: &StrokeOpts, 
             }
             k += 1;
         }
-        if let Some((strokes, _)) = try_component(&comp, w, prm, o, st) {
+        if let Some((strokes, patch)) = try_component(&comp, w, prm, o, st) {
             for &i in &comp {
                 rest[i] = false;
             }
+            let n0 = out.len();
             out.extend(strokes);
+            if !patch.is_empty() {
+                parts.push(Partial { strokes: n0..out.len(), patch, comp });
+            }
         }
     }
-    (out, rest)
+    (out, rest, parts)
 }
 
 #[cfg(test)]
@@ -662,6 +734,26 @@ mod tests {
         let (strokes, rest) = extract(&mask, w as usize, h as usize, &prm, &StrokeOpts::default(), &mut Stats::default());
         assert!(strokes.is_empty());
         assert_eq!(rest, mask);
+    }
+
+    /// 線の脇のこぶ (線が覆えない画素が、ずれの上限 2.5px より遠くまである) は、成分ごと塗りに戻さず、
+    /// 線にしたうえで、こぶの画素だけを塗りで残す (線と 1px 重ねる)
+    #[test]
+    fn keeps_uncovered_bump_as_fill() {
+        let (w, h) = (80, 64);
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 64"><rect width="80" height="64" fill="#fff"/><path d="M8 32H72" stroke="#000" stroke-width="5" stroke-linecap="round"/><rect x="38" y="24.5" width="8" height="5"/></svg>"##;
+        let mask: Vec<bool> = crate::render(svg, w, h).iter().map(|c| c[0] < 128).collect();
+        let prm = Params { tol: 1.0, corner_deg: 50.0 };
+        let o = StrokeOpts { partial: true, ..StrokeOpts::default() };
+        // 分けないときは成分ごと塗りに残す
+        assert!(extract(&mask, w as usize, h as usize, &prm, &StrokeOpts::default(), &mut Stats::default()).0.is_empty());
+        let (strokes, rest) = extract(&mask, w as usize, h as usize, &prm, &o, &mut Stats::default());
+        assert!(!strokes.is_empty(), "{strokes:?}");
+        let kept: Vec<(usize, usize)> = (0..rest.len()).filter(|&i| rest[i]).map(|i| (i % w as usize, i / w as usize)).collect();
+        assert!(!kept.is_empty() && kept.len() < 40, "{kept:?}");
+        // 残すのはこぶ (x 38〜46、y 24.5〜29.5) と、その 1px 外 (線と重なる所) だけ
+        assert!(kept.iter().all(|&(x, y)| (37..=46).contains(&x) && (24..=30).contains(&y)), "{kept:?}");
+        assert!(kept.iter().all(|&(x, y)| mask[y * w as usize + x]));
     }
 
     /// 閉じた線 (角のある多角形・円) は始点と終点が同じ 1 本の線になる。細線化で削られた角は戻り、

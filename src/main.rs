@@ -279,6 +279,8 @@ struct Layer {
     shapes: Vec<Shape>,
     /// 線画 (中心線 + 太さ)。塗りと同じ色で、塗りの上に描く
     strokes: Vec<stroke::Stroke>,
+    /// 線と塗りの残りに分けた成分 (目標モードで、成分ごと塗りに戻すのと比べる)
+    groups: Vec<refine::Group>,
 }
 
 /// レイヤを作るときの設定
@@ -296,30 +298,52 @@ fn build_layers(q: &quantize::Quantized, w: usize, h: usize, prm: &Params, o: &L
     let mut layers = Vec::new();
     for (rank, &color) in q.palette.iter().enumerate() {
         let mask = layers::layer_mask(&q.labels, rank as u8, w, h, o.dilate);
-        let (lines, mask) = match &o.strokes {
-            Some(o) => stroke::extract(&mask, w, h, prm, o, st),
-            None => (Vec::new(), mask),
+        let (lines, mask, parts) = match &o.strokes {
+            Some(o) => stroke::extract_parts(&mask, w, h, prm, o, st),
+            None => (Vec::new(), mask, Vec::new()),
         };
-        let mut shapes = Vec::new();
-        for lp in trace::trace_loops(&mask, w, h) {
-            if lp.area.abs() < o.min_area {
-                continue;
-            }
-            // 辺の中点列 = 階段状の境界の良い推定
-            let n = lp.verts.len();
-            let pts: Vec<fit::P> = (0..n)
-                .map(|i| {
-                    let (a, b) = (lp.verts[i], lp.verts[(i + 1) % n]);
-                    p((a.0 + b.0) as f64 / 2.0, (a.1 + b.1) as f64 / 2.0)
-                })
-                .collect();
-            shapes.push(fit::fit_loop(&pts, lp.area, prm, st));
+        let mut shapes = fill_shapes(&mask, w, h, o.min_area, prm, st);
+        // 線と塗りの残りに分けた成分: 残りを塗りにし、成分ごと塗りにしたものも作っておく
+        let mut groups = Vec::new();
+        for pt in parts {
+            let px_mask = |px: &[usize]| {
+                let mut m = vec![false; w * h];
+                for &i in px {
+                    m[i] = true;
+                }
+                m
+            };
+            let patch = fill_shapes(&px_mask(&pt.patch), w, h, o.min_area, prm, st);
+            let n0 = shapes.len();
+            shapes.extend(patch);
+            let fill = fill_shapes(&px_mask(&pt.comp), w, h, o.min_area, prm, &mut Stats::default());
+            groups.push(refine::Group { strokes: pt.strokes.collect(), patches: (n0..shapes.len()).collect(), fill });
         }
         if !shapes.is_empty() || !lines.is_empty() {
-            layers.push(Layer { color, shapes, strokes: lines });
+            layers.push(Layer { color, shapes, strokes: lines, groups });
         }
     }
     layers
+}
+
+/// マスクの境界を追跡して、塗りの図形に当てはめる (面積が min_area より小さい輪郭は捨てる)
+fn fill_shapes(mask: &[bool], w: usize, h: usize, min_area: f64, prm: &Params, st: &mut Stats) -> Vec<Shape> {
+    let mut shapes = Vec::new();
+    for lp in trace::trace_loops(mask, w, h) {
+        if lp.area.abs() < min_area {
+            continue;
+        }
+        // 辺の中点列 = 階段状の境界の良い推定
+        let n = lp.verts.len();
+        let pts: Vec<fit::P> = (0..n)
+            .map(|i| {
+                let (a, b) = (lp.verts[i], lp.verts[(i + 1) % n]);
+                p((a.0 + b.0) as f64 / 2.0, (a.1 + b.1) as f64 / 2.0)
+            })
+            .collect();
+        shapes.push(fit::fit_loop(&pts, lp.area, prm, st));
+    }
+    shapes
 }
 
 fn to_svg(layers: &[Layer], w: usize, h: usize, prec: u32, tol: f64) -> String {
@@ -453,18 +477,18 @@ fn gzip_len(s: &str) -> usize {
 }
 
 /// 画像 1 枚を、量子化 → 当てはめまで進める (既定値で)
-fn fit_default(orig: &[[u8; 3]], w: usize, h: usize, strokes: bool) -> Vec<Layer> {
+fn fit_default(orig: &[[u8; 3]], w: usize, h: usize, strokes: Option<stroke::StrokeOpts>) -> Vec<Layer> {
     let mut q = quantize::kmeans(orig, 8, 30, 1);
     layers::background_first(&mut q, w, h);
     layers::cleanup(&mut q.labels, orig, &q.palette, w, h, 4.0, 0.6);
     let prm = Params { tol: 1.0, corner_deg: 50.0 };
-    let o = LayerOpts { min_area: 4.0, dilate: true, strokes: strokes.then(stroke::StrokeOpts::default) };
+    let o = LayerOpts { min_area: 4.0, dilate: true, strokes };
     build_layers(&q, w, h, &prm, &o, &mut Stats::default())
 }
 
 /// 画像 1 枚を、量子化 → 当てはめ → 微分可能レンダリングまで進める (gen-data と bench 用、既定値で)
 fn prepare(orig: &[[u8; 3]], w: usize, h: usize, refine_iters: usize, target: &[[f32; 3]]) -> refine::Model {
-    let layers = fit_default(orig, w, h, false);
+    let layers = fit_default(orig, w, h, None);
     let ctx = refine::Ctx { w, h, target, prec: 1, tol: 1.0 };
     let mut m = refine::Model::from_layers(&layers);
     refine::optimize(&ctx, &mut m, refine_iters, 0.1, true, false, None);
@@ -741,7 +765,9 @@ fn main() {
             for &t in &tols {
                 let prm = Params { tol: t, corner_deg: corner };
                 let mut st = Stats::default();
-                let lo = LayerOpts { min_area, dilate: !no_dilate, strokes: strokes.then(stroke::StrokeOpts::default) };
+                // 線と塗りの残りに分けるのは、成分ごと塗りに戻すのと比べる目標モードのときだけ
+                let so = stroke::StrokeOpts { partial: goal, ..Default::default() };
+                let lo = LayerOpts { min_area, dilate: !no_dilate, strokes: strokes.then_some(so) };
                 let mut layers = build_layers(&q, w, h, &prm, &lo, &mut st);
                 let row = |label: &str, layers: &[Layer]| {
                     let svg = to_svg(layers, w, h, prec, t);
@@ -1405,19 +1431,22 @@ fn eval_image(orig: &[[u8; 3]], w: usize, h: usize, reference: Option<&str>, o: 
     };
     let ctx = refine::Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
     let goal = refine::GoalCheck { truth: orig, palette: &palette, goal: o.goal };
-    let fills = fit_default(orig, w, h, false);
-    let mut res = eval_stages(&ctx, &fills, &goal, &o.lambdas, o, "", &judge);
+    let fills = fit_default(orig, w, h, None);
+    let mut res = eval_stages(&ctx, (&fills, None), &goal, &o.lambdas, o, "", &judge);
     // --strokes: 線画を stroke で表した段階を、塗りの段階の後ろに並べる (重いので λ ごとの段階は省く)。
+    // 目標モードは、線と塗りの残りに分けた成分も含めたレイヤから始める (成分ごと塗りに戻すのと比べるため)。
     // 線画が見つからなければ塗りと同じ結果になるので、計算し直さずに名前だけ変える
     if o.strokes {
-        let lines = fit_default(orig, w, h, true);
-        let stages = if lines.iter().all(|l| l.strokes.is_empty()) {
+        let lines = fit_default(orig, w, h, Some(stroke::StrokeOpts::default()));
+        let parts = fit_default(orig, w, h, Some(stroke::StrokeOpts { partial: true, ..Default::default() }));
+        let parts = parts.iter().any(|l| !l.groups.is_empty()).then_some(parts.as_slice());
+        let stages = if parts.is_none() && lines.iter().all(|l| l.strokes.is_empty()) {
             res.iter()
                 .filter(|s| !s.stage.starts_with("reduce λ="))
                 .map(|s| StageEval { stage: format!("{} {STROKE_SUFFIX}", s.stage), ..s.clone() })
                 .collect()
         } else {
-            eval_stages(&ctx, &lines, &goal, &[], o, STROKE_SUFFIX, &judge)
+            eval_stages(&ctx, (&lines, parts), &goal, &[], o, STROKE_SUFFIX, &judge)
         };
         res.extend(stages);
     }
@@ -1427,10 +1456,11 @@ fn eval_image(orig: &[[u8; 3]], w: usize, h: usize, reference: Option<&str>, o: 
 /// 線画を stroke で表した段階 (eval-set --strokes) の名前の末尾
 const STROKE_SUFFIX: &str = "線";
 
-/// fit → refine → λ ごとの簡約 → 目標モードの簡約を進めて、段階ごとに採点する。suffix は段階の名前の末尾
+/// fit → refine → λ ごとの簡約 → 目標モードの簡約を進めて、段階ごとに採点する。suffix は段階の名前の末尾。
+/// layers の 2 つ目があれば、目標モードはそれを refine したものから始める
 fn eval_stages(
     ctx: &refine::Ctx,
-    layers: &[Layer],
+    (layers, goal_layers): (&[Layer], Option<&[Layer]>),
     goal: &refine::GoalCheck,
     lambdas: &[f64],
     o: &EvalSetOpts,
@@ -1446,7 +1476,15 @@ fn eval_stages(
     res.push(judge(name("refine"), ctx.svg(&m, 1)));
     // 目標モードの出発点: refine と λ ごとの結果のうち、(目標からのはみ出し, bytes) が最も小さいもの
     let key = |m: &refine::Model| (goal.excess(ctx, m), ctx.svg(m, 1).len());
-    let mut start = (key(&m), m.clone());
+    let mut start = match goal_layers {
+        Some(gl) => {
+            let mut mg = refine::Model::from_layers(gl);
+            refine::optimize(ctx, &mut mg, o.refine_iters, 0.1, true, false, None);
+            refine::snap_axis(&mut mg);
+            (key(&mg), mg)
+        }
+        None => (key(&m), m.clone()),
+    };
     for &lambda in lambdas {
         let mut mr = m.clone();
         let opts = refine::ReduceOpts {
@@ -2040,15 +2078,16 @@ mod tests {
         );
         let orig = render(&src, w as u32, h as u32);
         let n_strokes = |ls: &[Layer]| ls.iter().map(|l| l.strokes.len()).sum::<usize>();
-        let layers = fit_default(&orig, w, h, true);
+        let layers = fit_default(&orig, w, h, Some(stroke::StrokeOpts::default()));
         assert_eq!(n_strokes(&layers), 1);
         // 線の区間も要素数に入る
         let total = |c: Stats| c.lines + c.cubics + c.quads;
-        let fills: Vec<Layer> = layers.iter().map(|l| Layer { color: l.color, shapes: l.shapes.clone(), strokes: vec![] }).collect();
+        let fills: Vec<Layer> =
+            layers.iter().map(|l| Layer { color: l.color, shapes: l.shapes.clone(), strokes: vec![], groups: vec![] }).collect();
         let stroke_segs: usize = layers.iter().flat_map(|l| &l.strokes).map(|s| s.segs.len()).sum();
         assert_eq!(total(count(&layers)), total(count(&fills)) + stroke_segs);
         assert!(to_svg(&layers, w, h, 1, 1.0).contains("stroke-width"));
-        assert!(!to_svg(&fit_default(&orig, w, h, false), w, h, 1, 1.0).contains("stroke-width"));
+        assert!(!to_svg(&fit_default(&orig, w, h, None), w, h, 1, 1.0).contains("stroke-width"));
         // 線だけのレイヤも色の推定に入り、仕上げ・簡約の後も残る
         let target = to_target(&orig);
         let ctx = refine::Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
@@ -2119,7 +2158,7 @@ mod tests {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="#fff"/><path d="M10 50 C25 10 40 10 48 32 S70 55 86 15" fill="none" stroke="#235" stroke-width="5" stroke-linecap="round"/></svg>"##
         );
         let orig = render(&src, w as u32, h as u32);
-        let layers = fit_default(&orig, w, h, true);
+        let layers = fit_default(&orig, w, h, Some(stroke::StrokeOpts::default()));
         let target = to_target(&orig);
         let ctx = refine::Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
         let mut m = refine::Model::from_layers(&layers);

@@ -48,6 +48,20 @@ pub struct Model {
     pub shapes: Vec<Vec<MShape>>,
     /// 線画 (レイヤごと)。仕上げでは中心線と太さを動かし、簡約では動かさない
     pub strokes: Vec<Vec<Stroke>>,
+    /// 線と塗りの残りに分けた成分 (レイヤごと)
+    pub groups: Vec<Vec<Group>>,
+}
+
+/// 線と塗りの残りに分けた成分 (stroke::Partial)。目標モードの簡約で、目標を満たせないまま止まったら、
+/// 成分ごと塗り (fill) に戻すのと比べる
+#[derive(Clone, Debug)]
+pub struct Group {
+    /// レイヤの線のうち、この成分のもの
+    pub strokes: Vec<usize>,
+    /// レイヤの塗りの図形のうち、この成分の残り
+    pub patches: Vec<usize>,
+    /// 成分ごと塗りにしたときの図形
+    pub fill: Vec<Shape>,
 }
 
 /// 局所最適化で動かす部分
@@ -124,6 +138,7 @@ impl Model {
             colors: layers.iter().map(|l| l.color).collect(),
             shapes: layers.iter().map(|l| l.shapes.iter().map(to_mshape).collect()).collect(),
             strokes: layers.iter().map(|l| l.strokes.clone()).collect(),
+            groups: layers.iter().map(|l| l.groups.clone()).collect(),
         }
     }
     pub fn to_layers(&self) -> Vec<Layer> {
@@ -133,6 +148,7 @@ impl Model {
                 color: self.colors[i],
                 shapes: self.shapes[i].iter().map(to_shape).collect(),
                 strokes: self.strokes[i].clone(),
+                groups: self.groups[i].clone(),
             })
             .collect()
     }
@@ -613,11 +629,11 @@ fn update_colors(ctx: &Ctx, m: &mut Model) {
 
 /// Adam で境界を動かす。戻り値は最終 SSE (高精度で描画したもの)
 /// `only` を与えると、その部分 (塗りの図形 1 つか線 1 本) のパラメータだけを動かす (簡約候補の局所最適化用)。
-pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, log: bool, only: Option<Part>) -> f64 {
+pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, log: bool, only: Option<&[Part]>) -> f64 {
     let (mut v, sc) = m.params();
     let active: Vec<bool> = match only {
         None => vec![true; v.len()],
-        Some(o) => m.param_owners().into_iter().map(|w| w == o).collect(),
+        Some(o) => m.param_owners().into_iter().map(|w| o.contains(&w)).collect(),
     };
     let (mut mo, mut ve) = (vec![0.0; v.len()], vec![0.0; v.len()]);
     let (b1, b2) = (0.9f64, 0.999f64);
@@ -931,6 +947,22 @@ pub struct ReduceStats {
     pub strokes: usize,
     /// 輪郭に戻した楕円
     pub unellipsed: usize,
+    /// 成分ごと塗りに戻した、線と塗りの残りに分けた成分
+    pub unstroked: usize,
+}
+
+impl ReduceStats {
+    fn add(&mut self, o: &ReduceStats) {
+        self.tried += o.tried;
+        self.predicted += o.predicted;
+        self.merged += o.merged;
+        self.removed += o.removed;
+        self.rounded += o.rounded;
+        self.curved += o.curved;
+        self.strokes += o.strokes;
+        self.unellipsed += o.unellipsed;
+        self.unstroked += o.unstroked;
+    }
 }
 
 /// 候補の採否をどう決めるか
@@ -1357,6 +1389,12 @@ fn apply(m: &Model, li: usize, si: usize, kind: Cand) -> Option<Model> {
         Cand::Curve(j, k) => t.shapes[li][si] = to_mshape(&curve_lines(&m.shapes[li][si], j, k)?.0),
         Cand::Remove => {
             t.shapes[li].remove(si);
+            for g in &mut t.groups[li] {
+                g.patches.retain(|&k| k != si);
+                for k in &mut g.patches {
+                    *k -= (*k > si) as usize;
+                }
+            }
         }
         Cand::Round => round_shape(&mut t.shapes[li][si]),
         Cand::StrokeMerge(j) => t.strokes[li][si] = merge_stroke_at(&m.strokes[li][si], j)?.0,
@@ -1387,8 +1425,15 @@ fn ellipse_path(sh: &MShape) -> Option<MShape> {
 /// 候補 (区間の統合・曲線化、小さい図形の削除、座標の丸め) を、
 /// 目的関数 J = SSE + λ·bytes が下がる限り貪欲に採用する (Optimize & Reduce 風)。
 /// log を渡すと、描画で確かめた候補ごとに (特徴量, 実際の ΔSSE) を記録する (学習データ用)。
-pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec<Sample>>) -> ReduceStats {
-    let mut st = ReduceStats { tried: 0, predicted: 0, merged: 0, removed: 0, rounded: 0, curved: 0, strokes: 0, unellipsed: 0 };
+pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, log: Option<&mut Vec<Sample>>) -> ReduceStats {
+    reduce_inner(ctx, m, o, log, true)
+}
+
+/// unstroke: 目標を満たせないまま終わったとき、線と塗りの残りに分けた成分を、成分ごとの塗りに戻すのと比べるか
+/// (戻したものを簡約し直すときは比べない)
+fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec<Sample>>, unstroke: bool) -> ReduceStats {
+    let mut st =
+        ReduceStats { tried: 0, predicted: 0, merged: 0, removed: 0, rounded: 0, curved: 0, strokes: 0, unellipsed: 0, unstroked: 0 };
     let (mut j_cur, mut sse_cur, mut bytes_cur) = ctx.objective(m, o.lambda);
     // 目標モード: 今のモデルの目標の指標と、目標からのはみ出し。(はみ出し, bytes) の辞書式順で小さくなる変更を採用する
     let mut m_cur = o.goal.as_ref().map(|g| g.measure(ctx, m));
@@ -1535,7 +1580,7 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
                 cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes)
             });
             if kind.optimized(o.local_iters) {
-                optimize(ctx, &mut trial, o.local_iters, o.lr * 0.5, false, false, Some(part));
+                optimize(ctx, &mut trial, o.local_iters, o.lr * 0.5, false, false, Some(&[part]));
                 if let Part::Stroke(li, k) = part {
                     trial.snap_width_of(li, k);
                 }
@@ -1643,7 +1688,63 @@ pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut Vec
             break;
         }
     }
+    // 目標を満たせないまま終わったら、線と塗りの残りに分けた成分を 1 つずつ成分ごとの塗りに戻し、
+    // 最後まで簡約し直したものと比べて、(はみ出し, bytes) が小さいほうを採る (貪欲に、採れなくなるまで)。
+    // 戻した塗りは当てはめのままで、簡約を経ないと目標に届かないので、戻した直後では比べない
+    if let (true, Some(g)) = (unstroke, &o.goal) {
+        let mut cur = (g.excess(ctx, m), ctx.svg(m, ctx.prec).len());
+        'outer: while cur.0 > 0.0 {
+            for li in 0..m.groups.len() {
+                for gi in 0..m.groups[li].len() {
+                    let mut trial = m.clone();
+                    let parts = unstroke_group(&mut trial, li, gi);
+                    optimize(ctx, &mut trial, UNSTROKE_ITERS, o.lr, false, false, Some(&parts));
+                    let sub = reduce_inner(ctx, &mut trial, o, None, false);
+                    let t = (g.excess(ctx, &trial), ctx.svg(&trial, ctx.prec).len());
+                    if debug {
+                        eprintln!("unstroke {li}/{gi}: (excess, bytes) {cur:?} -> {t:?}");
+                    }
+                    if t.0 < cur.0 || (t.0 == cur.0 && t.1 < cur.1) {
+                        *m = trial;
+                        cur = t;
+                        st.add(&sub);
+                        st.unstroked += 1;
+                        continue 'outer;
+                    }
+                }
+            }
+            break;
+        }
+    }
     st
+}
+
+/// 成分ごとの塗りに戻した図形を馴染ませる反復回数 (仕上げと同じくらい)
+const UNSTROKE_ITERS: usize = 100;
+
+/// 成分 g (レイヤ li) を、線と塗りの残りから、成分ごとの塗りに戻す。戻り値は新しい図形
+fn unstroke_group(m: &mut Model, li: usize, g: usize) -> Vec<Part> {
+    let grp = m.groups[li].remove(g);
+    let (mut ss, mut ps) = (grp.strokes.clone(), grp.patches.clone());
+    ss.sort_unstable();
+    ps.sort_unstable();
+    for &k in ss.iter().rev() {
+        m.strokes[li].remove(k);
+    }
+    for &k in ps.iter().rev() {
+        m.shapes[li].remove(k);
+    }
+    for o in &mut m.groups[li] {
+        for k in &mut o.strokes {
+            *k -= ss.iter().filter(|&&r| r < *k).count();
+        }
+        for k in &mut o.patches {
+            *k -= ps.iter().filter(|&&r| r < *k).count();
+        }
+    }
+    let n0 = m.shapes[li].len();
+    m.shapes[li].extend(grp.fill.iter().map(to_mshape));
+    (n0..m.shapes[li].len()).map(|si| Part::Shape(li, si)).collect()
 }
 
 fn shape_area(sh: &MShape) -> f64 {
@@ -1692,8 +1793,12 @@ mod tests {
             width,
             closed: false,
         };
-        let mut m =
-            Model { colors: vec![[0, 0, 0]], shapes: vec![vec![]], strokes: vec![vec![line(1.0, 14.1), line(3.0, 15.2), line(5.0, 14.3)]] };
+        let mut m = Model {
+            colors: vec![[0, 0, 0]],
+            shapes: vec![vec![]],
+            strokes: vec![vec![line(1.0, 14.1), line(3.0, 15.2), line(5.0, 14.3)]],
+            groups: vec![vec![]],
+        };
         let (v, _) = m.params();
         assert_eq!(v.len(), 3 * (2 * 4 + 1));
         assert!(m.param_owners().iter().all(|o| matches!(o, Part::Stroke(0, _))));
@@ -1755,6 +1860,36 @@ mod tests {
         assert!(fillet_stroke_at(&st, 0).is_none() && fillet_stroke_at(&st, 2).is_none());
     }
 
+    /// 成分ごとの塗りに戻すと、その成分の線と塗りの残りが消えて塗りが加わり、ほかの成分の添字はずれた分だけ詰まる。
+    /// 図形の削除でも、残りの添字が詰まる
+    #[test]
+    fn unstroke_group_keeps_other_groups_indices() {
+        let line = |x: f64| Stroke { start: p(x, 0.0), segs: vec![Seg::Line(p(x, 9.0))], width: 2.0, closed: false };
+        let ell = |c: f64| MShape::Ellipse { v: [c, c, 1.0, 1.0, 0.0], sweep: true };
+        let fill = Shape::Ellipse { c: p(50.0, 50.0), rx: 3.0, ry: 3.0, rot: 0.0, sweep: true };
+        let m = Model {
+            colors: vec![[0, 0, 0]],
+            shapes: vec![vec![ell(1.0), ell(2.0), ell(3.0)]],
+            strokes: vec![vec![line(0.0), line(1.0), line(2.0)]],
+            groups: vec![vec![
+                Group { strokes: vec![0, 1], patches: vec![1], fill: vec![fill.clone()] },
+                Group { strokes: vec![2], patches: vec![2], fill: vec![] },
+            ]],
+        };
+        let mut t = m.clone();
+        let parts = unstroke_group(&mut t, 0, 0);
+        assert_eq!(parts, vec![Part::Shape(0, 2)]);
+        assert_eq!(t.strokes[0].len(), 1);
+        assert_eq!(t.strokes[0][0].start, p(2.0, 0.0));
+        assert!(matches!(t.shapes[0][1], MShape::Ellipse { v, .. } if v[0] == 3.0));
+        assert!(matches!(t.shapes[0][2], MShape::Ellipse { v, .. } if v[0] == 50.0));
+        assert_eq!((t.groups[0].len(), &t.groups[0][0].strokes, &t.groups[0][0].patches), (1, &vec![0], &vec![1]));
+        // 図形 1 (成分 0 の残り) を消すと、成分 0 の残りは無くなり、成分 1 の残りは 2 → 1
+        let r = apply(&m, 0, 1, Cand::Remove).unwrap();
+        assert!(r.groups[0][0].patches.is_empty());
+        assert_eq!(r.groups[0][1].patches, vec![1]);
+    }
+
     /// 閉じた線は、制御点を置き直しても始点と終点が 1 点のまま (開いた線はそのまま置く)
     #[test]
     fn closed_stroke_keeps_start_and_end_together() {
@@ -1805,9 +1940,10 @@ mod tests {
             colors: vec![[0, 0, 0]],
             shapes: vec![vec![MShape::Ellipse { v: [16.0, 16.0, 6.0, 4.0, 0.0], sweep: true }]],
             strokes: vec![vec![line(4.0, 4.0), line(12.0, 4.25), line(20.0, 4.4)]],
+            groups: vec![vec![]],
         };
         let before = format!("{:?}", m.strokes);
-        optimize(&ctx, &mut m, 3, 0.1, false, false, Some(Part::Shape(0, 0)));
+        optimize(&ctx, &mut m, 3, 0.1, false, false, Some(&[Part::Shape(0, 0)]));
         assert_eq!(format!("{:?}", m.strokes), before);
         optimize(&ctx, &mut m, 1, 0.0, false, false, None);
         let w: Vec<f64> = m.strokes[0].iter().map(|s| s.width).collect();
