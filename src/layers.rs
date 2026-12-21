@@ -5,9 +5,10 @@ use std::collections::VecDeque;
 const N4: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 const N8: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
 
-/// 小さい成分と細い成分 (アンチエイリアスの中間色リングなど) を、
+/// 小さい成分と、細い成分のうちアンチエイリアスの中間色リングに見えるものを、
 /// 隣接するラベルのうち元画素の色に一番近いものへ吸収させる。
-/// thin: 面積/周長 がこれ未満の成分を「細い」とみなす (幅 1px の線 ≈ 0.5)
+/// thin: 面積/周長 がこれ未満の成分を「細い」とみなす (幅 1px の線 ≈ 0.5)。
+/// 細い成分でも、色が隣の 2 色の中間に無いもの (白地の黒い線など) は線として残す
 pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usize, h: usize, min_area: f64, thin: f64) -> usize {
     let mut comp = vec![u32::MAX; w * h];
     let mut bad = vec![false; w * h];
@@ -21,6 +22,7 @@ pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usiz
         let l = labels[s];
         let mut members = vec![s];
         let mut perim = 0usize;
+        let mut nbr = Vec::new(); // 接している別の色
         comp[s] = id;
         q.push_back(s);
         while let Some(i) = q.pop_front() {
@@ -34,6 +36,9 @@ pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usiz
                 let j = ny as usize * w + nx as usize;
                 if labels[j] != l {
                     perim += 1;
+                    if !nbr.contains(&labels[j]) {
+                        nbr.push(labels[j]);
+                    }
                 } else if comp[j] == u32::MAX {
                     comp[j] = id;
                     members.push(j);
@@ -42,7 +47,7 @@ pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usiz
             }
         }
         let area = members.len() as f64;
-        if area < min_area || area / perim as f64 * 1.0 < thin {
+        if area < min_area || (area / perim as f64 * 1.0 < thin && between_any(palette[l as usize], &nbr, palette)) {
             for &m in &members {
                 bad[m] = true;
             }
@@ -87,6 +92,26 @@ pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usiz
         }
     }
     nbad
+}
+
+/// 色 c が、隣の色のどれか 2 つ (a, b) を結ぶ線分の中ほど (端から 1 割より内側) の近く (a–b の距離の 1/4 以内) にあるか。
+/// アンチエイリアスの中間色リングは、内側と外側の色を混ぜた色になる
+fn between_any(c: [u8; 3], nbr: &[u8], palette: &[[u8; 3]]) -> bool {
+    let f = |v: [u8; 3]| v.map(|x| x as f64);
+    let c = f(c);
+    nbr.iter().enumerate().any(|(i, &la)| {
+        nbr[i + 1..].iter().any(|&lb| {
+            let (a, b) = (f(palette[la as usize]), f(palette[lb as usize]));
+            let ab: Vec<f64> = (0..3).map(|k| b[k] - a[k]).collect();
+            let len2: f64 = ab.iter().map(|v| v * v).sum();
+            if len2 < 1.0 {
+                return false;
+            }
+            let t = (0..3).map(|k| (c[k] - a[k]) * ab[k]).sum::<f64>() / len2;
+            let d2: f64 = (0..3).map(|k| (c[k] - a[k] - t * ab[k]).powi(2)).sum();
+            (0.1..=0.9).contains(&t) && d2 <= len2 / 16.0
+        })
+    })
 }
 
 /// レイヤ rank のマスク:
@@ -176,5 +201,43 @@ pub fn background_first(q: &mut crate::quantize::Quantized, w: usize, h: usize) 
         } else {
             *l
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 白地に幅 1px の黒い線: 細いが、隣の色の中間の色ではないので線として残す
+    #[test]
+    fn cleanup_keeps_thin_lines() {
+        let (w, h) = (20, 20);
+        let palette = [[255, 255, 255], [0, 0, 0]];
+        let mut labels: Vec<u8> = (0..w * h).map(|i| (i % w == 10 && (2..18).contains(&(i / w))) as u8).collect();
+        let orig: Vec<[u8; 3]> = labels.iter().map(|&l| palette[l as usize]).collect();
+        let before = labels.clone();
+        assert_eq!(cleanup(&mut labels, &orig, &palette, w, h, 4.0, 0.6), 0);
+        assert_eq!(labels, before);
+    }
+
+    /// 白地の黒い四角の縁にある灰色の 1px のリング (アンチエイリアス): 白と黒の中間の色なので吸収する
+    #[test]
+    fn cleanup_absorbs_antialias_rings() {
+        let (w, h) = (20, 20);
+        let palette = [[255, 255, 255], [0, 0, 0], [128, 128, 128]];
+        let mut labels: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as i32, (i / w) as i32);
+                let d = (x - 10).abs().max((y - 10).abs());
+                match d {
+                    0..=4 => 1,
+                    5 => 2,
+                    _ => 0,
+                }
+            })
+            .collect();
+        let orig: Vec<[u8; 3]> = labels.iter().map(|&l| palette[l as usize]).collect();
+        assert_eq!(cleanup(&mut labels, &orig, &palette, w, h, 4.0, 0.6), 40);
+        assert!(!labels.contains(&2));
     }
 }

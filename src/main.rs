@@ -58,6 +58,10 @@ enum Cmd {
         /// 細長い領域 (線画) を、中心線と太さ (SVG の stroke) で表す
         #[arg(long)]
         strokes: bool,
+        /// --strokes で、線で覆えない画素が離れている成分も、線と覆えない所の塗りに分ける (--goal では常に分ける)。
+        /// 写真から取り出した線画のように、刈り込んだ短いひげが多い線で効く
+        #[arg(long)]
+        partial: bool,
         /// 微分可能レンダリングによる仕上げの反復回数 (0 で無効)
         #[arg(long, default_value_t = 0)]
         refine: usize,
@@ -734,6 +738,7 @@ fn main() {
             thin,
             no_dilate,
             strokes,
+            partial,
             refine,
             lr,
             lambda,
@@ -782,8 +787,8 @@ fn main() {
             for &t in &tols {
                 let prm = Params { tol: t, corner_deg: corner };
                 let mut st = Stats::default();
-                // 線と塗りの残りに分けるのは、成分ごと塗りに戻すのと比べる目標モードのときだけ
-                let so = stroke::StrokeOpts { partial: goal, ..Default::default() };
+                // 線と塗りの残りに分けるのは、成分ごと塗りに戻すのと比べる目標モードと、--partial のとき
+                let so = stroke::StrokeOpts { partial: goal || partial, ..Default::default() };
                 let lo = LayerOpts { min_area, dilate: !no_dilate, strokes: strokes.then_some(so) };
                 let mut layers = build_layers(&q, w, h, &prm, &lo, &mut st);
                 let row = |label: &str, layers: &[Layer]| {
