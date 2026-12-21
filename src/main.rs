@@ -811,6 +811,8 @@ fn main() {
                         )
                     };
                     let check = goal.then_some(refine::GoalCheck { truth: &orig, palette: &goal_pal, goal: goal_args });
+                    // 目標モードの出発点 (λ の結果と refine の結果。簡約は貪欲で、どちらから始めるかで結果が変わる)
+                    let mut starts = Vec::new();
                     if lambda > 0.0 {
                         let t0 = std::time::Instant::now();
                         // render ではモデルを使わないので読まない
@@ -827,12 +829,7 @@ fn main() {
                         refine::snap_axis(&mut m);
                         layers = m.to_layers();
                         svg = row(&stats(&format!("reduce λ={lambda}"), &rs, t0), &layers);
-                        // λ の結果が refine の結果より目標から離れたなら、目標モードは refine の結果から始める
-                        if let Some(c) = &check
-                            && c.excess(&ctx, &m) > c.excess(&ctx, &before)
-                        {
-                            m = before;
-                        }
+                        starts.push(before);
                     }
                     if let Some(c) = check {
                         // 目標モード: λ の代わりに、目標を満たしたままバイト数を減らす。
@@ -850,8 +847,18 @@ fn main() {
                             bytes: refine::ByteSource::Est,
                             goal: Some(c),
                         };
-                        let rs = refine::reduce(&ctx, &mut m, &opts, None);
-                        opts.goal.as_ref().unwrap().snap_axis(&ctx, &mut m);
+                        starts.push(m);
+                        let mut rs = refine::ReduceStats::default();
+                        let mut best: Option<((f64, usize), refine::Model)> = None;
+                        for mut s in starts {
+                            rs.add(&refine::reduce(&ctx, &mut s, &opts, None));
+                            c.snap_axis(&ctx, &mut s);
+                            let k = (c.excess(&ctx, &s), ctx.svg(&s, prec).len());
+                            if best.as_ref().is_none_or(|b| k < b.0) {
+                                best = Some((k, s));
+                            }
+                        }
+                        m = best.unwrap().1;
                         layers = m.to_layers();
                         svg = row(&stats(GOAL_STAGE, &rs, t0), &layers);
                     }
@@ -1433,7 +1440,7 @@ fn eval_image(orig: &[[u8; 3]], w: usize, h: usize, reference: Option<&str>, o: 
     let goal = refine::GoalCheck { truth: orig, palette: &palette, goal: o.goal };
     let fills = fit_default(orig, w, h, None);
     let mut res = eval_stages(&ctx, (&fills, None), &goal, &o.lambdas, o, "", &judge);
-    // --strokes: 線画を stroke で表した段階を、塗りの段階の後ろに並べる (重いので λ ごとの段階は省く)。
+    // --strokes: 線画を stroke で表した段階を、塗りの段階の後ろに並べる (λ ごとの結果は目標モードの出発点にだけ使う)。
     // 目標モードは、線と塗りの残りに分けた成分も含めたレイヤから始める (成分ごと塗りに戻すのと比べるため)。
     // 線画が見つからなければ塗りと同じ結果になるので、計算し直さずに名前だけ変える
     if o.strokes {
@@ -1446,7 +1453,7 @@ fn eval_image(orig: &[[u8; 3]], w: usize, h: usize, reference: Option<&str>, o: 
                 .map(|s| StageEval { stage: format!("{} {STROKE_SUFFIX}", s.stage), ..s.clone() })
                 .collect()
         } else {
-            eval_stages(&ctx, (&lines, parts), &goal, &[], o, STROKE_SUFFIX, &judge)
+            eval_stages(&ctx, (&lines, parts), &goal, &o.lambdas, o, STROKE_SUFFIX, &judge)
         };
         res.extend(stages);
     }
@@ -1457,7 +1464,7 @@ fn eval_image(orig: &[[u8; 3]], w: usize, h: usize, reference: Option<&str>, o: 
 const STROKE_SUFFIX: &str = "線";
 
 /// fit → refine → λ ごとの簡約 → 目標モードの簡約を進めて、段階ごとに採点する。suffix は段階の名前の末尾。
-/// layers の 2 つ目があれば、目標モードはそれを refine したものから始める
+/// layers の 2 つ目があれば、それを refine したものも目標モードの出発点にする
 fn eval_stages(
     ctx: &refine::Ctx,
     (layers, goal_layers): (&[Layer], Option<&[Layer]>),
@@ -1474,17 +1481,16 @@ fn eval_stages(
     refine::optimize(ctx, &mut m, o.refine_iters, 0.1, true, false, None);
     refine::snap_axis(&mut m);
     res.push(judge(name("refine"), ctx.svg(&m, 1)));
-    // 目標モードの出発点: refine と λ ごとの結果のうち、(目標からのはみ出し, bytes) が最も小さいもの
-    let key = |m: &refine::Model| (goal.excess(ctx, m), ctx.svg(m, 1).len());
-    let mut start = match goal_layers {
-        Some(gl) => {
-            let mut mg = refine::Model::from_layers(gl);
-            refine::optimize(ctx, &mut mg, o.refine_iters, 0.1, true, false, None);
-            refine::snap_axis(&mut mg);
-            (key(&mg), mg)
-        }
-        None => (key(&m), m.clone()),
-    };
+    // 目標モードの出発点: refine の結果、線と塗りの残りに分けて refine したもの、λ ごとの結果。
+    // 簡約は貪欲で、どこから始めるかで結果が変わる ((はみ出し, bytes) が小さい出発点ほど良いとは限らない) ので、
+    // すべてから簡約して (はみ出し, bytes) が最も小さいものを採る
+    let mut starts = vec![m.clone()];
+    if let Some(gl) = goal_layers {
+        let mut mg = refine::Model::from_layers(gl);
+        refine::optimize(ctx, &mut mg, o.refine_iters, 0.1, true, false, None);
+        refine::snap_axis(&mut mg);
+        starts.push(mg);
+    }
     for &lambda in lambdas {
         let mut mr = m.clone();
         let opts = refine::ReduceOpts {
@@ -1498,18 +1504,18 @@ fn eval_stages(
         };
         refine::reduce(ctx, &mut mr, &opts, None);
         refine::snap_axis(&mut mr);
-        res.push(judge(name(&format!("reduce λ={lambda}")), ctx.svg(&mr, 1)));
-        let k = key(&mr);
-        if k < start.0 {
-            start = (k, mr);
+        // 線の段階の λ ごとの結果は出発点にだけ使う (λ 探索は塗りの手法なので、段階としては並べない)
+        if suffix.is_empty() {
+            res.push(judge(name(&format!("reduce λ={lambda}")), ctx.svg(&mr, 1)));
         }
+        starts.push(mr);
     }
     // 目標モード: λ の代わりに、目標を満たしたままバイト数を減らす。
     // 目標のモデルがあれば、同じ出発点から予測で候補を絞ったものも並べる
+    let key = |m: &refine::Model| (goal.excess(ctx, m), ctx.svg(m, 1).len());
     let oracles = std::iter::once((GOAL_STAGE, refine::Oracle::Render))
         .chain(o.goal_net.as_ref().map(|n| (GOAL_PRED_STAGE, refine::Oracle::Goal(n, GOAL_MARGIN))));
     for (stage, oracle) in oracles {
-        let mut m = start.1.clone();
         let opts = refine::ReduceOpts {
             lambda: 0.0,
             local_iters: 30,
@@ -1519,9 +1525,17 @@ fn eval_stages(
             bytes: refine::ByteSource::Est,
             goal: Some(*goal),
         };
-        refine::reduce(ctx, &mut m, &opts, None);
-        goal.snap_axis(ctx, &mut m);
-        res.push(judge(name(stage), ctx.svg(&m, 1)));
+        let best = starts
+            .iter()
+            .map(|s| {
+                let mut m = s.clone();
+                refine::reduce(ctx, &mut m, &opts, None);
+                goal.snap_axis(ctx, &mut m);
+                (key(&m), m)
+            })
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+            .unwrap();
+        res.push(judge(name(stage), ctx.svg(&best.1, 1)));
     }
     res
 }

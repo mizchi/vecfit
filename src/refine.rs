@@ -936,6 +936,7 @@ fn curve_lines(sh: &MShape, j: usize, k: usize) -> Option<(Shape, f64)> {
     Some((Shape::Path { start: p0, segs: new_segs }, err))
 }
 
+#[derive(Default)]
 pub struct ReduceStats {
     pub tried: usize,
     pub predicted: usize,
@@ -952,7 +953,7 @@ pub struct ReduceStats {
 }
 
 impl ReduceStats {
-    fn add(&mut self, o: &ReduceStats) {
+    pub fn add(&mut self, o: &ReduceStats) {
         self.tried += o.tried;
         self.predicted += o.predicted;
         self.merged += o.merged;
