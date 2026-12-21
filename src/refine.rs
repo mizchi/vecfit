@@ -203,6 +203,27 @@ impl Model {
         }
         o
     }
+    /// 部分たちの制御点を含む矩形 (最小, 最大)。線は太さの半分、楕円は長いほうの半径まで広げる
+    fn parts_bbox(&self, parts: &[Part]) -> Option<(P, P)> {
+        let mut q: Vec<(P, f64)> = Vec::new();
+        for &part in parts {
+            match part {
+                Part::Shape(li, si) => match self.shapes.get(li).and_then(|ss| ss.get(si)) {
+                    Some(MShape::Path { pts, .. }) => q.extend(pts.iter().map(|&x| (x, 0.0))),
+                    Some(MShape::Ellipse { v, .. }) => q.push((p(v[0], v[1]), v[2].abs().max(v[3].abs()))),
+                    None => {}
+                },
+                Part::Stroke(li, k) => {
+                    if let Some(s) = self.strokes.get(li).and_then(|ss| ss.get(k)) {
+                        q.extend(stroke_cps(s).into_iter().map(|x| (x, s.width / 2.0)));
+                    }
+                }
+            }
+        }
+        let lo = q.iter().map(|&(x, r)| p(x.x - r, x.y - r)).reduce(|a, b| p(a.x.min(b.x), a.y.min(b.y)))?;
+        let hi = q.iter().map(|&(x, r)| p(x.x + r, x.y + r)).reduce(|a, b| p(a.x.max(b.x), a.y.max(b.y)))?;
+        Some((lo, hi))
+    }
     fn set_params(&mut self, v: &[f64]) {
         let mut o = 0;
         for sh in self.shapes.iter_mut().flatten() {
@@ -328,6 +349,16 @@ impl Ctx<'_> {
     fn render(&self, m: &Model, prec: u32) -> Vec<[f32; 3]> {
         to_f32(&crate::render(&self.svg(m, prec), self.w as u32, self.h as u32))
     }
+    /// 矩形 [x0, x1) × [y0, y1) の画素だけを描き直して img (w×h) に書き込む。ほかの画素は変えない
+    fn render_rect(&self, m: &Model, prec: u32, (x0, y0, x1, y1): (usize, usize, usize, usize), img: &mut [[f32; 3]]) {
+        let rw = x1 - x0;
+        let px = crate::render_rect(&self.svg(m, prec), self.w as u32, self.h as u32, (x0 as u32, y0 as u32, rw as u32, (y1 - y0) as u32));
+        for (y, row) in (y0..y1).zip(px.chunks(rw)) {
+            for (d, c) in img[y * self.w + x0..y * self.w + x1].iter_mut().zip(row) {
+                *d = c.map(|v| v as f32 / 255.0);
+            }
+        }
+    }
     fn sse(&self, img: &[[f32; 3]]) -> f64 {
         img.iter().zip(self.target).map(|(a, b)| (0..3).map(|c| ((a[c] - b[c]) as f64).powi(2)).sum::<f64>()).sum()
     }
@@ -393,6 +424,8 @@ fn bezier(cp: &[P], t: f64, w: &mut [f64; 4]) -> (P, P) {
 
 const EPS: f64 = 1.5; // 境界の内外の色を読む距離 (px)
 const STEP: f64 = 0.5; // 境界のサンプル間隔 (px)
+/// 局所最適化で描き直す矩形の、動かす部分の外への余白 (px)。境界から EPS 離れた点を双線形で読むので、その外の 1px まで要る
+const RECT_MARGIN: f64 = EPS + 2.0;
 
 /// 境界上の点 x での dL/d(外向き変位)。隠れている境界は None
 fn edge_term(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], x: P, n: P) -> Option<f64> {
@@ -410,11 +443,21 @@ fn edge_term_in(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], x: P, n: P, ein: f6
     Some(d2(col, t) - d2(rout, t))
 }
 
-fn gradient(ctx: &Ctx, m: &Model, rend: &[[f32; 3]]) -> Vec<f64> {
+/// パラメータごとの勾配 (params() と同じ並び)。only があれば、それ以外の図形・線の勾配は 0 のまま計算しない
+fn gradient(ctx: &Ctx, m: &Model, rend: &[[f32; 3]], only: Option<&[Part]>) -> Vec<f64> {
+    let skip = |part: Part| only.is_some_and(|o| !o.contains(&part));
     let mut g = Vec::new();
     for (li, shapes) in m.shapes.iter().enumerate() {
         let col = m.colors[li].map(|v| v as f32 / 255.0);
-        for sh in shapes {
+        for (si, sh) in shapes.iter().enumerate() {
+            if skip(Part::Shape(li, si)) {
+                let n = match sh {
+                    MShape::Path { pts, .. } => 2 * pts.len(),
+                    MShape::Ellipse { .. } => 5,
+                };
+                g.extend(std::iter::repeat_n(0.0, n));
+                continue;
+            }
             match sh {
                 MShape::Path { pts, segs } => {
                     let mut gp = vec![p(0.0, 0.0); pts.len()];
@@ -480,7 +523,11 @@ fn gradient(ctx: &Ctx, m: &Model, rend: &[[f32; 3]]) -> Vec<f64> {
     }
     for (li, ss) in m.strokes.iter().enumerate() {
         let col = m.colors[li].map(|v| v as f32 / 255.0);
-        for s in ss {
+        for (k, s) in ss.iter().enumerate() {
+            if skip(Part::Stroke(li, k)) {
+                g.extend(std::iter::repeat_n(0.0, 2 * stroke_cps(s).len() + 1));
+                continue;
+            }
             let mut gw = 0.0;
             let gp = stroke_gradient(ctx, rend, col, s, &mut gw);
             g.extend(gp.iter().flat_map(|q| [q.x, q.y]));
@@ -629,6 +676,7 @@ fn update_colors(ctx: &Ctx, m: &mut Model) {
 
 /// Adam で境界を動かす。戻り値は最終 SSE (高精度で描画したもの)
 /// `only` を与えると、その部分 (塗りの図形 1 つか線 1 本) のパラメータだけを動かす (簡約候補の局所最適化用)。
+/// そのときは 2 反復目から、動かす部分の周りだけを描き直す。戻り値の SSE は、その外を最初の描画のまま数えたもの。
 pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, log: bool, only: Option<&[Part]>) -> f64 {
     let (mut v, sc) = m.params();
     let active: Vec<bool> = match only {
@@ -638,16 +686,35 @@ pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, l
     let (mut mo, mut ve) = (vec![0.0; v.len()], vec![0.0; v.len()]);
     let (b1, b2) = (0.9f64, 0.999f64);
     let mut sse = 0.0;
+    let mut rend = Vec::new();
     for it in 0..iters {
         if colors && it % 25 == 0 {
             update_colors(ctx, m);
         }
-        let rend = ctx.render(m, 3);
-        sse = ctx.sse(&rend);
+        // 一部だけ動かすときは、その周りだけ描き直す (勾配はその境界の近くの画素しか読まない)
+        match only.and_then(|o| m.parts_bbox(o)) {
+            Some((lo, hi)) if !rend.is_empty() => {
+                let clip = |v: f64, n: usize| (v.max(0.0) as usize).min(n);
+                let r = (
+                    clip((lo.x - RECT_MARGIN).floor(), ctx.w),
+                    clip((lo.y - RECT_MARGIN).floor(), ctx.h),
+                    clip((hi.x + RECT_MARGIN).ceil(), ctx.w),
+                    clip((hi.y + RECT_MARGIN).ceil(), ctx.h),
+                );
+                if r.0 < r.2 && r.1 < r.3 {
+                    ctx.render_rect(m, 3, r, &mut rend);
+                }
+            }
+            _ => rend = ctx.render(m, 3),
+        }
+        // 一部だけ動かすときは、返す最後の SSE だけ測る
+        if only.is_none() || it + 1 == iters {
+            sse = ctx.sse(&rend);
+        }
         if log && (it % 50 == 0 || it + 1 == iters) {
             println!("    iter {it:4}  PSNR {:.2} dB", ctx.psnr_of_sse(sse));
         }
-        let g = gradient(ctx, m, &rend);
+        let g = gradient(ctx, m, &rend, only);
         // コサイン減衰
         let a = lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * it as f64 / iters as f64).cos()));
         let t = (it + 1) as i32;

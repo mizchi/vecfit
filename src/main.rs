@@ -455,11 +455,22 @@ fn render(svg: &str, w: u32, h: u32) -> Vec<[u8; 3]> {
 
 /// SVG を白背景に w×h で描く (SVG の大きさは w×h に合わせて拡大縮小する)。読めなければ None
 fn try_render(svg: &str, w: u32, h: u32) -> Option<Vec<[u8; 3]>> {
+    try_render_rect(svg, w, h, (0, 0, w, h))
+}
+
+/// w×h で描いたときの、矩形 (x0, y0, 幅, 高さ) の画素だけを描く (局所最適化で、動かす図形の周りだけ描き直すため)。
+/// tiny-skia は描く範囲によって縁のアンチエイリアスが 1/16 段ほど変わる画素があるので、全体を描いて切り出したものとは少し違うことがある
+fn render_rect(svg: &str, w: u32, h: u32, rect: (u32, u32, u32, u32)) -> Vec<[u8; 3]> {
+    try_render_rect(svg, w, h, rect).expect("svg parse")
+}
+
+fn try_render_rect(svg: &str, w: u32, h: u32, (x0, y0, rw, rh): (u32, u32, u32, u32)) -> Option<Vec<[u8; 3]>> {
     let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).ok()?;
-    let mut pm = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
+    let mut pm = resvg::tiny_skia::Pixmap::new(rw, rh).unwrap();
     pm.fill(resvg::tiny_skia::Color::WHITE);
     let sz = tree.size();
-    let tf = resvg::tiny_skia::Transform::from_scale(w as f32 / sz.width(), h as f32 / sz.height());
+    let tf =
+        resvg::tiny_skia::Transform::from_scale(w as f32 / sz.width(), h as f32 / sz.height()).post_translate(-(x0 as f32), -(y0 as f32));
     resvg::render(&tree, tf, &mut pm.as_mut());
     Some(pm.data().chunks(4).map(|c| [c[0], c[1], c[2]]).collect())
 }
@@ -589,13 +600,19 @@ fn positive_f64(s: &str) -> Result<f64, String> {
     }
 }
 
-/// 0..n を threads 本のスレッドに分けて f を実行し、結果を番号順に返す
+/// 0..n を threads 本のスレッドで実行し、結果を番号順に返す。
+/// 空いたスレッドが次の番号を取るので、重い項目が 1 本のスレッドに偏らない
 fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let mut out: Vec<(usize, T)> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..threads)
-            .map(|t| {
-                let f = &f;
-                sc.spawn(move || (t..n).step_by(threads).map(|i| (i, f(i))).collect::<Vec<_>>())
+            .map(|_| {
+                let (f, next) = (&f, &next);
+                sc.spawn(move || {
+                    std::iter::from_fn(|| Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|&i| i < n))
+                        .map(|i| (i, f(i)))
+                        .collect::<Vec<_>>()
+                })
             })
             .collect();
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
