@@ -1683,21 +1683,35 @@ fn ellipse_path(sh: &MShape) -> Option<MShape> {
     Some(to_mshape(&Shape::Path { start: at(0), segs }))
 }
 
-/// 簡約で、候補の試行 (局所最適化と描画) を並列に走らせるスレッド数。結果はスレッド数によらず同じ。
-/// 既定は 1 (eval-set などは画像ごとに並列にしているので)。vectorize が set_reduce_threads で増やす
-static REDUCE_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+/// 簡約で、候補の試行 (局所最適化と描画) に貸せる空きスレッドの数。簡約は 1 本のほかに、ここから借りた分だけ並列に試す。
+/// 結果は借りた数によらず同じ。vectorize は CPU の数 − 1 を貸し、eval-set などの par_map は、
+/// 項目が尽きて手の空いたスレッドを貸す (最後の数枚の画像を、空いたスレッドで速く終える)
+static SPARE_THREADS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-pub fn set_reduce_threads(n: usize) {
-    REDUCE_THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+/// 一度の試行の並列数の上限 (貸せるスレッドが多くても、採用の後に捨てる試行が増えるだけなので)
+const MAX_PAR: usize = 8;
+
+/// 空きスレッドを n 本貸す (負なら引き上げる)。貸し借りは足し引きだけで、同時に呼んでもよい
+pub fn lend_threads(n: isize) {
+    SPARE_THREADS.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn reduce_threads() -> usize {
-    REDUCE_THREADS.load(std::sync::atomic::Ordering::Relaxed)
+/// 空きスレッドを最大 max 本借りる
+fn borrow_threads(max: usize) -> usize {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut a = SPARE_THREADS.load(SeqCst);
+    loop {
+        if a <= 0 || max == 0 {
+            return 0;
+        }
+        let k = (a as usize).min(max);
+        match SPARE_THREADS.compare_exchange(a, a - k as isize, SeqCst, SeqCst) {
+            Ok(_) => return k,
+            Err(now) => a = now,
+        }
+    }
 }
 
-/// 候補 (区間の統合・曲線化、小さい図形の削除、座標の丸め) を、
-/// 目的関数 J = SSE + λ·bytes が下がる限り貪欲に採用する (Optimize & Reduce 風)。
-/// log を渡すと、描画で確かめた候補ごとに (特徴量, 実際の ΔSSE) を記録する (学習データ用)。
 pub fn reduce(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, log: Option<&mut Vec<Sample>>) -> ReduceStats {
     reduce_inner(ctx, m, o, log, true)
 }
@@ -1835,9 +1849,11 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
         // 候補は先頭から順に試し、採用するまでモデルは変わらない。そこで、採否を決める前の重い処理 (局所最適化と描画) を
         // 次の何個かまとめて並列に走らせ、結果を順に見る。採用したら、その先の結果は捨てて (モデルが変わったので) 作り直す。
         // どの候補をどのモデルで試すかは 1 本で順に試すのと同じなので、結果も同じ
-        let threads = reduce_threads();
         let mut next = 0;
         'cands: while next < cand.len() {
+            // 空きスレッドがあれば借りる。この組の試行が終わったら返す
+            let extra = borrow_threads(MAX_PAR - 1);
+            let threads = 1 + extra;
             // 次に試す候補を最大 threads 個。採否の前に捨てるもの (触った図形、予測で外すもの) は、ここで順に見る
             // (候補の番号, 部分, 試すモデル (予測で外したか当てられなければ None), 予測した数)
             let mut batch: Vec<(usize, Part, Option<Model>, usize)> = Vec::new();
@@ -1867,6 +1883,9 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
                 }
                 batch.push((k - 1, part, apply(m, li, si, kind), predicted));
             }
+            // 使わない分はすぐ返す
+            let used = batch.iter().filter(|b| b.2.is_some()).count().saturating_sub(1).min(extra);
+            lend_threads((extra - used) as isize);
             if batch.is_empty() {
                 break;
             }
@@ -1891,7 +1910,7 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
                 };
                 Some((j_new, sse_new, bytes_new, m_new))
             };
-            let results: Vec<Option<_>> = if threads > 1 && batch.iter().filter(|b| b.2.is_some()).count() > 1 {
+            let results: Vec<Option<_>> = if used > 0 {
                 let (measure, cand) = (&measure, &cand);
                 std::thread::scope(|sc| {
                     let hs: Vec<_> = batch
@@ -1906,6 +1925,7 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
             } else {
                 batch.iter_mut().map(|(ci, part, trial, _)| trial.as_mut().and_then(|t| measure(t, cand[*ci].3, *part))).collect()
             };
+            lend_threads(used as isize);
             next = k;
             for ((ci, part, trial, predicted), res) in batch.into_iter().zip(results) {
                 let (_, li, si, kind) = cand[ci];

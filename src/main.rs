@@ -643,14 +643,19 @@ fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> 
             .map(|_| {
                 let (f, next) = (&f, &next);
                 sc.spawn(move || {
-                    std::iter::from_fn(|| Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|&i| i < n))
+                    let out = std::iter::from_fn(|| Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|&i| i < n))
                         .map(|i| (i, f(i)))
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    // 項目が尽きたら、まだ動いているスレッドの簡約にこのスレッドを貸す (結果は変わらない)
+                    refine::lend_threads(1);
+                    out
                 })
             })
             .collect();
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
+    // 全部終わったので、貸したスレッドを引き上げる
+    refine::lend_threads(-(threads as isize));
     out.sort_by_key(|x| x.0);
     out.into_iter().map(|x| x.1).collect()
 }
@@ -785,7 +790,9 @@ fn main() {
             goal_margin,
             threads,
         } => {
-            refine::set_reduce_threads(if threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { threads });
+            // 簡約の試行に、自分のほかに CPU の数 − 1 本のスレッドを貸す
+            let threads = if threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { threads };
+            refine::lend_threads(threads as isize - 1);
             if goal_model.is_some() && !goal {
                 eprintln!("--goal-model は --goal と一緒に使う");
                 std::process::exit(2);
@@ -2255,9 +2262,9 @@ mod tests {
         assert_eq!(m.strokes.iter().map(|ss| ss.len()).sum::<usize>(), 1);
         // 候補の試行を並列に走らせても、結果は同じ (ほかのテストの簡約も、結果はスレッド数によらない)
         let mut par = start;
-        refine::set_reduce_threads(3);
+        refine::lend_threads(2);
         let rp = refine::reduce(&ctx, &mut par, &opts, None);
-        refine::set_reduce_threads(1);
+        refine::lend_threads(-2);
         assert_eq!(ctx.svg(&par, 1), ctx.svg(&m, 1));
         assert_eq!((rp.tried, rp.strokes), (rs.tried, rs.strokes));
     }
