@@ -101,6 +101,9 @@ enum Cmd {
         /// 目標のモデルの余裕幅: 予測したはみ出しと asinh(Δbytes) がこれ以下の候補を残す
         #[arg(long, default_value_t = GOAL_MARGIN, value_parser = not_nan)]
         goal_margin: f64,
+        /// 簡約の候補の試行を並列に走らせるスレッド数 (0 で CPU の数)。出力はスレッド数によらず同じ
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
     },
     /// 合成画像で簡約を実行し、候補ごとの (特徴量, 実際の ΔSSE と Δbytes) を TSV に書き出す
     GenData {
@@ -780,7 +783,9 @@ fn main() {
             goal_args,
             goal_model,
             goal_margin,
+            threads,
         } => {
+            refine::set_reduce_threads(if threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { threads });
             if goal_model.is_some() && !goal {
                 eprintln!("--goal-model は --goal と一緒に使う");
                 std::process::exit(2);
@@ -2243,10 +2248,18 @@ mod tests {
             bytes: refine::ByteSource::Est,
             goal: Some(check),
         };
+        let start = m.clone();
         let rs = refine::reduce(&ctx, &mut m, &opts, None);
         assert!(rs.strokes > 0);
         assert!(check.excess(&ctx, &m) < before, "{} → {}", before, check.excess(&ctx, &m));
         assert_eq!(m.strokes.iter().map(|ss| ss.len()).sum::<usize>(), 1);
+        // 候補の試行を並列に走らせても、結果は同じ (ほかのテストの簡約も、結果はスレッド数によらない)
+        let mut par = start;
+        refine::set_reduce_threads(3);
+        let rp = refine::reduce(&ctx, &mut par, &opts, None);
+        refine::set_reduce_threads(1);
+        assert_eq!(ctx.svg(&par, 1), ctx.svg(&m, 1));
+        assert_eq!((rp.tried, rp.strokes), (rs.tried, rs.strokes));
     }
 
     /// 既にあるモデルは --force が無ければ上書きしない。書き出しは置き換えで、一時ファイルを残さない

@@ -43,6 +43,47 @@ fn parse_d(d: &str) -> Option<sk::Path> {
     b.finish()
 }
 
+/// 座標が整数の、軸に沿った長方形 (x0, y0, x1, y1) なら返す。
+/// そういう長方形は、どの画素も全部覆うか全く覆わないので、アンチエイリアスの塗りは「中の画素をその色にする」と同じ
+fn int_rect(path: &sk::Path) -> Option<(f32, f32, f32, f32)> {
+    use sk::PathSegment::{Close, LineTo, MoveTo};
+    let segs: Vec<sk::PathSegment> = path.segments().collect();
+    let pts: Vec<sk::Point> = match segs.as_slice() {
+        [MoveTo(a), LineTo(b), LineTo(c), LineTo(d), Close] => vec![*a, *b, *c, *d],
+        [MoveTo(a), LineTo(b), LineTo(c), LineTo(d), LineTo(e), Close] if e == a => vec![*a, *b, *c, *d],
+        _ => return None,
+    };
+    if pts.iter().any(|q| q.x.fract() != 0.0 || q.y.fract() != 0.0 || q.x.abs() > 1e6 || q.y.abs() > 1e6) {
+        return None;
+    }
+    // 4 辺が交互に横・縦 (どちらから始まってもよい)
+    let axis = |a: sk::Point, b: sk::Point| (a.y == b.y, a.x == b.x);
+    let e: Vec<(bool, bool)> = (0..4).map(|i| axis(pts[i], pts[(i + 1) % 4])).collect();
+    let alt = (e[0] == (true, false) && e[1] == (false, true) && e[2] == (true, false) && e[3] == (false, true))
+        || (e[0] == (false, true) && e[1] == (true, false) && e[2] == (false, true) && e[3] == (true, false));
+    if !alt {
+        return None;
+    }
+    let b = path.bounds();
+    Some((b.left(), b.top(), b.right(), b.bottom()))
+}
+
+/// 整数の長方形を、平行移動 (tx, ty) して不透明の色で塗る (tiny-skia の fill_path と同じ画素)
+fn fill_int_rect(pm: &mut sk::Pixmap, (x0, y0, x1, y1): (f32, f32, f32, f32), (tx, ty): (f32, f32), color: [u8; 3]) {
+    let (w, h) = (pm.width() as i64, pm.height() as i64);
+    let cl = |v: f32, n: i64| (v as i64).clamp(0, n) as usize;
+    let (ax, bx) = (cl(x0 + tx, w), cl(x1 + tx, w));
+    let (ay, by) = (cl(y0 + ty, h), cl(y1 + ty, h));
+    let px = [color[0], color[1], color[2], 255];
+    let w = w as usize;
+    let data = pm.data_mut();
+    for y in ay..by {
+        for c in data[(y * w + ax) * 4..(y * w + bx) * 4].chunks_exact_mut(4) {
+            c.copy_from_slice(&px);
+        }
+    }
+}
+
 fn stroke_of(wd: &str) -> sk::Stroke {
     // usvg: stroke-width は Length として読み、数値を f32 にする。miterlimit の既定は 4
     let width = wd.parse::<svgtypes::Length>().map(|l| l.number as f32).unwrap_or(1.0);
@@ -67,7 +108,11 @@ pub fn draw(lps: &[LayerPaths], (x0, y0, rw, rh): (u32, u32, u32, u32)) -> sk::P
                 let path = c.paths.entry(d.clone()).or_insert_with(|| parse_d(d));
                 // resvg の fill_path: 幅か高さが 0 のパスは描かない
                 if let Some(path) = path.as_ref().filter(|p| p.bounds().width() != 0.0 && p.bounds().height() != 0.0) {
-                    pm.fill_path(path, &paint, sk::FillRule::Winding, tf, None);
+                    match int_rect(path) {
+                        // 背景の全面の長方形など。4×4 の標本で塗らずに、中の画素を埋める
+                        Some(r) => fill_int_rect(&mut pm, r, (tf.tx, tf.ty), l.color),
+                        None => pm.fill_path(path, &paint, sk::FillRule::Winding, tf, None),
+                    }
                 }
             }
             for (wd, d) in &l.strokes {
@@ -117,6 +162,15 @@ mod tests {
             },
         ];
         let (w, h) = (40, 40);
+        let mut lps = lps;
+        // 整数の長方形 (全面の背景、はみ出すもの、向きと始点の違うもの)。長方形でない 4 点の多角形も混ぜる
+        let rects = ["M0 0h40v40h-40z", "M30 -5v20h20v-20z", "M5 12h7v3h-7v-3z", "M2 2h5l1 5h-6z", "M10.5 1h3v3h-3z"];
+        for (i, d) in rects.iter().enumerate() {
+            lps.insert(
+                i * 2 % (lps.len() + 1),
+                LayerPaths { color: [60 + 30 * i as u8, 160, 90], fill: Some(d.to_string()), strokes: vec![] },
+            );
+        }
         let svg = crate::svg_of(&lps, w as usize, h as usize);
         for rect in [(0, 0, w, h), (3, 5, 17, 11), (25, 0, 15, 40)] {
             let want = crate::try_render_rect(&svg, w, h, rect).unwrap();

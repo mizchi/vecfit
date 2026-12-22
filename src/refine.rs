@@ -1683,6 +1683,18 @@ fn ellipse_path(sh: &MShape) -> Option<MShape> {
     Some(to_mshape(&Shape::Path { start: at(0), segs }))
 }
 
+/// 簡約で、候補の試行 (局所最適化と描画) を並列に走らせるスレッド数。結果はスレッド数によらず同じ。
+/// 既定は 1 (eval-set などは画像ごとに並列にしているので)。vectorize が set_reduce_threads で増やす
+static REDUCE_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+pub fn set_reduce_threads(n: usize) {
+    REDUCE_THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn reduce_threads() -> usize {
+    REDUCE_THREADS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 候補 (区間の統合・曲線化、小さい図形の削除、座標の丸め) を、
 /// 目的関数 J = SSE + λ·bytes が下がる限り貪欲に採用する (Optimize & Reduce 風)。
 /// log を渡すと、描画で確かめた候補ごとに (特徴量, 実際の ΔSSE) を記録する (学習データ用)。
@@ -1820,135 +1832,188 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
 
         let mut touched = std::collections::HashSet::new();
         let mut accepted = 0;
-        for (_, li, si, kind) in cand {
-            let part = kind.part(li, si);
-            if touched.contains(&part) {
-                continue;
-            }
-            if let Oracle::Trust(net) = o.oracle
-                && accepted > 0
-                && !kind.render_only()
-            {
-                // 同じ巡で先に採用した変更が、重なりやバイト数を変えているかもしれない。今のモデルで予測し直す
-                let Some(new) = apply_shape(m, li, si, kind) else { continue };
-                let dbytes = bd.as_ref().map_or(0.0, |bd| bd.delta(m, li, si, new.as_ref()));
-                let x = cand_features(ctx, &rend, m, (li, si, kind), new.as_ref(), dbytes);
-                st.predicted += 1;
-                if predicted_gap(net, &x, dbytes, kind.source(o), o.lambda) >= 0.0 {
+        // 候補は先頭から順に試し、採用するまでモデルは変わらない。そこで、採否を決める前の重い処理 (局所最適化と描画) を
+        // 次の何個かまとめて並列に走らせ、結果を順に見る。採用したら、その先の結果は捨てて (モデルが変わったので) 作り直す。
+        // どの候補をどのモデルで試すかは 1 本で順に試すのと同じなので、結果も同じ
+        let threads = reduce_threads();
+        let mut next = 0;
+        'cands: while next < cand.len() {
+            // 次に試す候補を最大 threads 個。採否の前に捨てるもの (触った図形、予測で外すもの) は、ここで順に見る
+            // (候補の番号, 部分, 試すモデル (予測で外したか当てられなければ None), 予測した数)
+            let mut batch: Vec<(usize, Part, Option<Model>, usize)> = Vec::new();
+            let mut k = next;
+            while k < cand.len() && batch.len() < threads {
+                let (_, li, si, kind) = cand[k];
+                k += 1;
+                let part = kind.part(li, si);
+                if touched.contains(&part) {
                     continue;
                 }
-            }
-            let Some(mut trial) = apply(m, li, si, kind) else { continue };
-            let feat = (log.is_some() && !kind.render_only()).then(|| {
-                let new = apply_shape(m, li, si, kind).flatten();
-                let dbytes = bd.as_ref().map_or(0.0, |bd| bd.delta(m, li, si, new.as_ref()));
-                cand_features(ctx, &rend, m, (li, si, kind), new.as_ref(), dbytes)
-            });
-            if kind.optimized(o.local_iters) {
-                optimize(ctx, &mut trial, o.local_iters, o.lr * 0.5, false, false, Some(&[part]));
-                if let Part::Stroke(li, k) = part {
-                    trial.snap_width_of(li, k);
+                let mut predicted = 0;
+                if let Oracle::Trust(net) = o.oracle
+                    && accepted > 0
+                    && !kind.render_only()
+                {
+                    // 同じ巡で先に採用した変更が、重なりやバイト数を変えているかもしれない。今のモデルで予測し直す
+                    let Some(new) = apply_shape(m, li, si, kind) else { continue };
+                    let dbytes = bd.as_ref().map_or(0.0, |bd| bd.delta(m, li, si, new.as_ref()));
+                    let x = cand_features(ctx, &rend, m, (li, si, kind), new.as_ref(), dbytes);
+                    predicted = 1;
+                    if predicted_gap(net, &x, dbytes, kind.source(o), o.lambda) >= 0.0 {
+                        // 予測した数は、順に見たときだけ足す (下の、結果を見る所で)
+                        batch.push((k - 1, part, None, predicted));
+                        continue;
+                    }
                 }
+                batch.push((k - 1, part, apply(m, li, si, kind), predicted));
             }
-            // render / filter は描画で測った (J, SSE, bytes) を持つ。trust は測らない
-            let measured = if matches!(o.oracle, Oracle::Trust(_)) && o.goal.is_none() && !kind.render_only() {
-                None
-            } else {
-                st.tried += 1;
-                let (j_new, sse_new, bytes_new, out) = ctx.objective_out(&trial, o.lambda);
-                if debug {
-                    eprintln!(
-                        "  layer {li} shape {si} {kind:?}: ΔJ {:+.2} (ΔSSE {:+.2}, Δbytes {:+})",
-                        j_new - j_cur,
-                        sse_new - sse_cur,
-                        bytes_new as i64 - bytes_cur as i64
-                    );
+            if batch.is_empty() {
+                break;
+            }
+            // 局所最適化と、採否に要る描画・目標の指標
+            let want_log = log.is_some();
+            let measure = |trial: &mut Model, kind: Cand, part: Part| {
+                if kind.optimized(o.local_iters) {
+                    optimize(ctx, trial, o.local_iters, o.lr * 0.5, false, false, Some(&[part]));
+                    if let Part::Stroke(li, k) = part {
+                        trial.snap_width_of(li, k);
+                    }
                 }
+                // render / filter は描画で測った (J, SSE, bytes) を持つ。trust は測らない
+                if matches!(o.oracle, Oracle::Trust(_)) && o.goal.is_none() && !kind.render_only() {
+                    return None;
+                }
+                let (j_new, sse_new, bytes_new, out) = ctx.objective_out(trial, o.lambda);
                 // 目標モード: 候補を当てたモデルの目標の指標。採否に要るとき (目標を満たしていないか、バイト数が減るとき) と、記録するときだけ測る
                 let m_new = match &o.goal {
-                    Some(g) if log.is_some() || excess_cur > 0.0 || bytes_new < bytes_cur => Some(g.measure_out(ctx, &out)),
+                    Some(g) if want_log || excess_cur > 0.0 || bytes_new < bytes_cur => Some(g.measure_out(ctx, &out)),
                     _ => None,
                 };
-                let better = match (&o.goal, &m_new) {
-                    // 目標を満たしていれば、満たしたままバイト数が減るなら採用。
-                    // 満たしていなければ、はみ出しが減るなら採用 (先に目標を満たしにいく)。
-                    // はみ出しが同じならバイト数が減るものを採る ((はみ出し, bytes) の辞書式順)
-                    (Some(g), Some(mn)) => {
-                        let ex = g.goal.excess(mn);
-                        ex < excess_cur || (ex == excess_cur && bytes_new < bytes_cur)
-                    }
-                    (Some(_), None) => false,
-                    (None, _) => j_new < j_cur,
-                };
-                if let (Some(log), Some(x)) = (log.as_deref_mut(), feat) {
-                    let goal = match (&o.goal, &m_new, &m_cur) {
-                        (Some(g), Some(mn), Some(mc)) => Some(GoalTrial {
-                            cur: [mc.repro, mc.bad, mc.edge_dist, mc.edge_max],
-                            npx,
-                            delta: GoalDelta::between(mc, mn, npx),
-                            pass: g.goal.passes(mn),
-                        }),
-                        _ => None,
-                    };
-                    // 丸めた後の損得: 最適化した図形を丸めたものと、今の図形を丸めたものを比べる (目標モードの記録では測らない)
-                    let (dsse_rnd, dbytes_rnd) = if kind.optimized(o.local_iters) && o.goal.is_none() {
-                        let base = *rnd_base.entry((li, si)).or_insert_with(|| rounded(ctx, m, (li, si), o.lambda, (sse_cur, bytes_cur)));
-                        let after = rounded(ctx, &trial, (li, si), o.lambda, (sse_new, bytes_new));
-                        (after.0 - base.0, after.1 as i64 - base.1 as i64)
-                    } else {
-                        (sse_new - sse_cur, bytes_new as i64 - bytes_cur as i64)
-                    };
-                    log.push(Sample {
-                        round,
-                        cand: kind.id(li, si),
-                        kind: kind.kind(),
-                        x,
-                        dsse: sse_new - sse_cur,
-                        dbytes: bytes_new as i64 - bytes_cur as i64,
-                        dsse_rnd,
-                        dbytes_rnd,
-                        accepted: better,
-                        goal,
-                    });
-                }
-                if !better {
-                    continue;
-                }
                 Some((j_new, sse_new, bytes_new, m_new))
             };
-            *m = trial;
-            rnd_base.clear();
-            match measured {
-                // 測った値をそのまま引き継ぐ (同じモデルを描き直さない)
-                Some((j, sse, bytes, mn)) => {
-                    (j_cur, sse_cur, bytes_cur) = (j, sse, bytes);
-                    if let (Some(g), Some(mn)) = (&o.goal, mn) {
-                        excess_cur = g.goal.excess(&mn);
-                        m_cur = Some(mn);
+            let results: Vec<Option<_>> = if threads > 1 && batch.iter().filter(|b| b.2.is_some()).count() > 1 {
+                let (measure, cand) = (&measure, &cand);
+                std::thread::scope(|sc| {
+                    let hs: Vec<_> = batch
+                        .iter_mut()
+                        .map(|(ci, part, trial, _)| {
+                            let (kind, part) = (cand[*ci].3, *part);
+                            sc.spawn(move || trial.as_mut().and_then(|t| measure(t, kind, part)))
+                        })
+                        .collect();
+                    hs.into_iter().map(|h| h.join().unwrap()).collect()
+                })
+            } else {
+                batch.iter_mut().map(|(ci, part, trial, _)| trial.as_mut().and_then(|t| measure(t, cand[*ci].3, *part))).collect()
+            };
+            next = k;
+            for ((ci, part, trial, predicted), res) in batch.into_iter().zip(results) {
+                let (_, li, si, kind) = cand[ci];
+                st.predicted += predicted;
+                let Some(trial) = trial else { continue };
+                let feat = (log.is_some() && !kind.render_only()).then(|| {
+                    let new = apply_shape(m, li, si, kind).flatten();
+                    let dbytes = bd.as_ref().map_or(0.0, |bd| bd.delta(m, li, si, new.as_ref()));
+                    cand_features(ctx, &rend, m, (li, si, kind), new.as_ref(), dbytes)
+                });
+                let measured = match res {
+                    None => None,
+                    Some((j_new, sse_new, bytes_new, m_new)) => {
+                        st.tried += 1;
+                        if debug {
+                            eprintln!(
+                                "  layer {li} shape {si} {kind:?}: ΔJ {:+.2} (ΔSSE {:+.2}, Δbytes {:+})",
+                                j_new - j_cur,
+                                sse_new - sse_cur,
+                                bytes_new as i64 - bytes_cur as i64
+                            );
+                        }
+                        let better = match (&o.goal, &m_new) {
+                            // 目標を満たしていれば、満たしたままバイト数が減るなら採用。
+                            // 満たしていなければ、はみ出しが減るなら採用 (先に目標を満たしにいく)。
+                            // はみ出しが同じならバイト数が減るものを採る ((はみ出し, bytes) の辞書式順)
+                            (Some(g), Some(mn)) => {
+                                let ex = g.goal.excess(mn);
+                                ex < excess_cur || (ex == excess_cur && bytes_new < bytes_cur)
+                            }
+                            (Some(_), None) => false,
+                            (None, _) => j_new < j_cur,
+                        };
+                        if let (Some(log), Some(x)) = (log.as_deref_mut(), feat) {
+                            let goal = match (&o.goal, &m_new, &m_cur) {
+                                (Some(g), Some(mn), Some(mc)) => Some(GoalTrial {
+                                    cur: [mc.repro, mc.bad, mc.edge_dist, mc.edge_max],
+                                    npx,
+                                    delta: GoalDelta::between(mc, mn, npx),
+                                    pass: g.goal.passes(mn),
+                                }),
+                                _ => None,
+                            };
+                            // 丸めた後の損得: 最適化した図形を丸めたものと、今の図形を丸めたものを比べる (目標モードの記録では測らない)
+                            let (dsse_rnd, dbytes_rnd) = if kind.optimized(o.local_iters) && o.goal.is_none() {
+                                let base =
+                                    *rnd_base.entry((li, si)).or_insert_with(|| rounded(ctx, m, (li, si), o.lambda, (sse_cur, bytes_cur)));
+                                let after = rounded(ctx, &trial, (li, si), o.lambda, (sse_new, bytes_new));
+                                (after.0 - base.0, after.1 as i64 - base.1 as i64)
+                            } else {
+                                (sse_new - sse_cur, bytes_new as i64 - bytes_cur as i64)
+                            };
+                            log.push(Sample {
+                                round,
+                                cand: kind.id(li, si),
+                                kind: kind.kind(),
+                                x,
+                                dsse: sse_new - sse_cur,
+                                dbytes: bytes_new as i64 - bytes_cur as i64,
+                                dsse_rnd,
+                                dbytes_rnd,
+                                accepted: better,
+                                goal,
+                            });
+                        }
+                        if !better {
+                            continue;
+                        }
+                        Some((j_new, sse_new, bytes_new, m_new))
                     }
+                };
+                *m = trial;
+                rnd_base.clear();
+                match measured {
+                    // 測った値をそのまま引き継ぐ (同じモデルを描き直さない)
+                    Some((j, sse, bytes, mn)) => {
+                        (j_cur, sse_cur, bytes_cur) = (j, sse, bytes);
+                        if let (Some(g), Some(mn)) = (&o.goal, mn) {
+                            excess_cur = g.goal.excess(&mn);
+                            m_cur = Some(mn);
+                        }
+                    }
+                    // trust は j_cur, sse_cur を使わないので、特徴量に要るバイト数だけ更新する
+                    None => bytes_cur = ctx.svg(m, ctx.prec).len(),
                 }
-                // trust は j_cur, sse_cur を使わないので、特徴量に要るバイト数だけ更新する
-                None => bytes_cur = ctx.svg(m, ctx.prec).len(),
-            }
-            if need_feat {
-                rend = ctx.render(m, 3);
-                bd = Some(ByteDelta::new(ctx, m));
-            }
+                if need_feat {
+                    rend = ctx.render(m, 3);
+                    bd = Some(ByteDelta::new(ctx, m));
+                }
 
-            accepted += 1;
-            touched.insert(part);
-            match kind {
-                Cand::Merge(_) => st.merged += 1,
-                Cand::Curve(..) => st.curved += 1,
-                Cand::Round => st.rounded += 1,
-                Cand::Remove => {
-                    st.removed += 1;
-                    break; // インデックスがずれるので候補を作り直す
+                accepted += 1;
+                touched.insert(part);
+                match kind {
+                    Cand::Merge(_) => st.merged += 1,
+                    Cand::Curve(..) => st.curved += 1,
+                    Cand::Round => st.rounded += 1,
+                    Cand::Remove => {
+                        st.removed += 1;
+                        break 'cands; // インデックスがずれるので候補を作り直す
+                    }
+                    Cand::StrokeMerge(_) | Cand::StrokePolish | Cand::StrokeSplit(..) | Cand::StrokeFillet(_) | Cand::StrokeRound => {
+                        st.strokes += 1
+                    }
+                    Cand::Unellipse => st.unellipsed += 1,
                 }
-                Cand::StrokeMerge(_) | Cand::StrokePolish | Cand::StrokeSplit(..) | Cand::StrokeFillet(_) | Cand::StrokeRound => {
-                    st.strokes += 1
-                }
-                Cand::Unellipse => st.unellipsed += 1,
+                // モデルが変わったので、この先の結果は捨てて、次の候補から作り直す
+                next = ci + 1;
+                continue 'cands;
             }
         }
         if accepted == 0 {
