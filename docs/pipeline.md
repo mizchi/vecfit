@@ -37,8 +37,9 @@ flowchart LR
 | 7'. 候補の予測 | `mlp.rs`, `goalml.rs`, `synth.rs` | 合成画像の試行から学習した MLP で、描画する候補を絞る | – |
 | 8. 書き出し | `svgout.rs` | 整数格子の座標、相対・絶対の短い方、コマンドの省略 | – |
 | 評価 | `eval.rs` | CIEDE2000 による再現度、輪郭のずれ、目標と採点 | – |
+| 描画 | `raster.rs` | 書き出す path の d を usvg と同じ手順で tiny-skia のパスにして描く（resvg と同じ画素）。読んだパスと線の輪郭を覚えておく | – |
 
-依存は `image`・`resvg`・`clap`・`flate2` だけで、残りは Rust で自前実装している。描画（仕上げと評価）は resvg。
+依存は `image`・`resvg`・`svgtypes`（resvg が使う path の読み込み）・`clap`・`flate2` だけで、残りは Rust で自前実装している。描画は tiny-skia（resvg の描画部分）。仕上げと簡約では SVG の文字列を読まずに、resvg と同じ画素を描く。
 
 ## 1. 色の量子化
 

@@ -346,12 +346,17 @@ impl Ctx<'_> {
     pub fn svg(&self, m: &Model, prec: u32) -> String {
         crate::to_svg(&m.to_layers(), self.w, self.h, prec, self.tol)
     }
-    fn render(&self, m: &Model, prec: u32) -> Vec<[f32; 3]> {
-        to_f32(&crate::render(&self.svg(m, prec), self.w as u32, self.h as u32))
+    fn paths(&self, layers: &[Layer], prec: u32) -> Vec<crate::LayerPaths> {
+        layers.iter().map(|l| crate::layer_paths(l, prec, self.tol)).collect()
     }
-    /// 矩形 [x0, x1) × [y0, y1) に触れうる図形と線だけを書き出した SVG。矩形の中の描画は全体の SVG と同じになる
-    /// (矩形に触れない閉じた輪郭は、矩形の中の巻き数に寄与しない)。図形が多いと、全体を書き出して読むより速い
-    fn svg_near(&self, m: &Model, prec: u32, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> String {
+    /// 書き出す SVG を resvg で描いたのと同じ画素 (raster::draw: SVG の文字列を読まずに描く)
+    fn render(&self, m: &Model, prec: u32) -> Vec<[f32; 3]> {
+        let pm = crate::raster::draw(&self.paths(&m.to_layers(), prec), (0, 0, self.w as u32, self.h as u32));
+        pm.data().chunks(4).map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]).collect()
+    }
+    /// 矩形 [x0, x1) × [y0, y1) に触れうる図形と線だけのレイヤ。矩形の中の描画は全体と同じになる
+    /// (矩形に触れない閉じた輪郭は、矩形の中の巻き数に寄与しない)。図形が多いと、全体を描くより速い
+    fn layers_near(&self, m: &Model, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> Vec<Layer> {
         // AA で輪郭から 1px ほど外まで色が付くので、余裕を持って広げる
         const PAD: f64 = 2.0;
         let hit = |part: Part| {
@@ -359,7 +364,7 @@ impl Ctx<'_> {
                 hi.x + PAD >= x0 as f64 && lo.x - PAD <= x1 as f64 && hi.y + PAD >= y0 as f64 && lo.y - PAD <= y1 as f64
             })
         };
-        let layers: Vec<Layer> = (0..m.colors.len())
+        (0..m.colors.len())
             .filter(|&li| m.live(li))
             .map(|li| Layer {
                 color: m.colors[li],
@@ -367,21 +372,18 @@ impl Ctx<'_> {
                 strokes: (0..m.strokes[li].len()).filter(|&k| hit(Part::Stroke(li, k))).map(|k| m.strokes[li][k].clone()).collect(),
                 groups: Vec::new(),
             })
-            .collect();
-        crate::to_svg(&layers, self.w, self.h, prec, self.tol)
+            .collect()
     }
     /// 矩形 [x0, x1) × [y0, y1) の画素だけを描き直して img (w×h) に書き込む。ほかの画素は変えない
     fn render_rect(&self, m: &Model, prec: u32, (x0, y0, x1, y1): (usize, usize, usize, usize), img: &mut [[f32; 3]]) {
         let rw = x1 - x0;
-        let px = crate::render_rect(
-            &self.svg_near(m, prec, (x0, y0, x1, y1)),
-            self.w as u32,
-            self.h as u32,
+        let pm = crate::raster::draw(
+            &self.paths(&self.layers_near(m, (x0, y0, x1, y1)), prec),
             (x0 as u32, y0 as u32, rw as u32, (y1 - y0) as u32),
         );
-        for (y, row) in (y0..y1).zip(px.chunks(rw)) {
-            for (d, c) in img[y * self.w + x0..y * self.w + x1].iter_mut().zip(row) {
-                *d = c.map(|v| v as f32 / 255.0);
+        for (y, row) in (y0..y1).zip(pm.data().chunks(rw * 4)) {
+            for (d, c) in img[y * self.w + x0..y * self.w + x1].iter_mut().zip(row.chunks(4)) {
+                *d = [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
             }
         }
     }
@@ -399,8 +401,10 @@ impl Ctx<'_> {
     }
     /// objective と、そのとき描いた画素 (目標の指標を同じ描画で測るため)
     fn objective_out(&self, m: &Model, lambda: f64) -> (f64, f64, usize, Vec<[u8; 3]>) {
-        let svg = self.svg(m, self.prec);
-        let out = crate::render(&svg, self.w as u32, self.h as u32);
+        let lps = self.paths(&m.to_layers(), self.prec);
+        let svg = crate::svg_of(&lps, self.w, self.h);
+        let pm = crate::raster::draw(&lps, (0, 0, self.w as u32, self.h as u32));
+        let out: Vec<[u8; 3]> = pm.data().chunks(4).map(|c| [c[0], c[1], c[2]]).collect();
         let sse = self.sse(&to_f32(&out));
         (sse + lambda * svg.len() as f64, sse, svg.len(), out)
     }

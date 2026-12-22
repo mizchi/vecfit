@@ -267,11 +267,12 @@ fn dilate(e: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
     out
 }
 
-/// 1 次元の二乗距離変換 (Felzenszwalb & Huttenlocher 2012)。f は各点の初期値 (境界 0、それ以外は大きな値)
-fn edt_1d(f: &[f64]) -> Vec<f64> {
+/// 1 次元の二乗距離変換 (Felzenszwalb & Huttenlocher 2012)。f は各点の初期値 (境界 0、それ以外は大きな値)。
+/// 結果を out に書く。v, z は作業用 (長さ n, n + 1 以上)
+fn edt_1d(f: &[f64], out: &mut [f64], v: &mut [usize], z: &mut [f64]) {
     let n = f.len();
-    let (mut v, mut z) = (vec![0usize; n], vec![0.0f64; n + 1]);
     let mut k = 0;
+    v[0] = 0;
     z[0] = f64::NEG_INFINITY;
     z[1] = f64::INFINITY;
     let parab = |p: usize| f[p] + (p * p) as f64;
@@ -288,15 +289,13 @@ fn edt_1d(f: &[f64]) -> Vec<f64> {
         z[k + 1] = f64::INFINITY;
     }
     k = 0;
-    (0..n)
-        .map(|q| {
-            while z[k + 1] < q as f64 {
-                k += 1;
-            }
-            let d = q as f64 - v[k] as f64;
-            d * d + f[v[k]]
-        })
-        .collect()
+    for (q, o) in out.iter_mut().enumerate().take(n) {
+        while z[k + 1] < q as f64 {
+            k += 1;
+        }
+        let d = q as f64 - v[k] as f64;
+        *o = d * d + f[v[k]];
+    }
 }
 
 /// 境界画素からのユークリッド距離 (画素単位)。境界が無ければ None
@@ -306,17 +305,25 @@ pub fn distance_to(e: &[bool], w: usize, h: usize) -> Option<Vec<f64>> {
     }
     let big = ((w * w + h * h) as f64) * 4.0;
     let mut g: Vec<f64> = e.iter().map(|&v| if v { 0.0 } else { big }).collect();
+    let n = w.max(h);
+    let (mut a, mut b, mut v, mut z) = (vec![0.0; n], vec![0.0; n], vec![0usize; n], vec![0.0; n + 1]);
     for x in 0..w {
-        let col: Vec<f64> = (0..h).map(|y| g[y * w + x]).collect();
-        for (y, d) in edt_1d(&col).into_iter().enumerate() {
-            g[y * w + x] = d;
+        for y in 0..h {
+            a[y] = g[y * w + x];
+        }
+        edt_1d(&a[..h], &mut b[..h], &mut v, &mut z);
+        for y in 0..h {
+            g[y * w + x] = b[y];
         }
     }
     for y in 0..h {
-        let row = edt_1d(&g[y * w..(y + 1) * w]);
-        g[y * w..(y + 1) * w].copy_from_slice(&row);
+        a[..w].copy_from_slice(&g[y * w..(y + 1) * w]);
+        edt_1d(&a[..w], &mut g[y * w..(y + 1) * w], &mut v, &mut z);
     }
-    Some(g.into_iter().map(f64::sqrt).collect())
+    for d in &mut g {
+        *d = d.sqrt();
+    }
+    Some(g)
 }
 
 /// 輪郭のずれ (平均, 最大) [画素]。両方向 (出力 → 正解、正解 → 出力) の境界画素をまとめて測る。
@@ -407,15 +414,44 @@ impl TruthPre {
     }
 }
 
+/// 色の組 (48 bit) の鍵を混ぜるだけのハッシュ (既定の SipHash は、ここでは ΔE00 を直接求めるのと変わらないほど重い)
+#[derive(Default, Clone, Copy)]
+struct PairHash;
+
+impl std::hash::BuildHasher for PairHash {
+    type Hasher = PairHasher;
+    fn build_hasher(&self) -> PairHasher {
+        PairHasher(0)
+    }
+}
+
+struct PairHasher(u64);
+
+impl std::hash::Hasher for PairHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (v ^ v >> 29).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
 /// compare のうち、目標に使う 4 つ (再現度・はっきり違う・輪郭のずれの平均と最大、拡大なし) だけを測る。
 /// 値は compare と同じ。ほかの欄は 0
 pub fn compare_goal(pre: &TruthPre, truth: &[[u8; 3]], out: &[[u8; 3]], w: usize, h: usize, palette: &[[u8; 3]]) -> Metrics {
     assert_eq!(out.len(), w * h);
     let n = (w * h) as f64;
-    let mut cache = std::collections::HashMap::new();
+    // ΔE00 は (正解の色, 出力の色) の組ごとに覚える (同じ組は何度も出てくる)
+    let mut cache: std::collections::HashMap<u64, f64, PairHash> = Default::default();
     let (mut repro, mut bad) = (0usize, 0usize);
     for (i, (&x, &y)) in truth.iter().zip(out).enumerate() {
-        let d = if x == y { 0.0 } else { ciede2000(pre.lab[i], *cache.entry(y).or_insert_with(|| lab(y))) };
+        let key = |c: [u8; 3]| (c[0] as u64) << 16 | (c[1] as u64) << 8 | c[2] as u64;
+        let d = if x == y { 0.0 } else { *cache.entry(key(x) << 24 | key(y)).or_insert_with(|| ciede2000(pre.lab[i], lab(y))) };
         repro += (d <= DE_JND) as usize;
         bad += (d > DE_BAD) as usize;
     }

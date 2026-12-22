@@ -555,6 +555,7 @@ dependencies = [
  "flate2",
  "image",
  "resvg",
+ "svgtypes",
 ]
 
 [[package]]

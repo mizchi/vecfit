@@ -8,6 +8,7 @@ clap = { version = "4", features = ["derive"] }
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 resvg = { version = "0.51", default-features = false }
+svgtypes = "0.16"
 
 [profile.release]
 debug = false

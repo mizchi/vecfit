@@ -5,6 +5,7 @@ mod goalml;
 mod layers;
 mod mlp;
 mod quantize;
+mod raster;
 mod refine;
 mod report;
 mod stroke;
@@ -351,16 +352,36 @@ fn fill_shapes(mask: &[bool], w: usize, h: usize, min_area: f64, prm: &Params, s
 }
 
 fn to_svg(layers: &[Layer], w: usize, h: usize, prec: u32, tol: f64) -> String {
-    let mut s = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}">"#);
-    for l in layers {
-        if !l.shapes.is_empty() {
-            let mut pw = svgout::PathWriter::new(prec, tol);
-            for sh in &l.shapes {
-                pw.shape(sh);
-            }
-            s += &format!(r#"<path fill="{}" d="{}"/>"#, svgout::hex(l.color), pw.d);
+    svg_of(&layers.iter().map(|l| layer_paths(l, prec, tol)).collect::<Vec<_>>(), w, h)
+}
+
+/// レイヤ 1 つ分の書き出し: 塗りの path の d と、太さごとの線の (太さ, d)。
+/// SVG の文字列 (svg_of) と、それを読まずに同じ画素を描くもの (raster::draw) の両方がこれを使う
+pub struct LayerPaths {
+    pub color: [u8; 3],
+    pub fill: Option<String>,
+    pub strokes: Vec<(String, String)>,
+}
+
+fn layer_paths(l: &Layer, prec: u32, tol: f64) -> LayerPaths {
+    let fill = (!l.shapes.is_empty()).then(|| {
+        let mut pw = svgout::PathWriter::new(prec, tol);
+        for sh in &l.shapes {
+            pw.shape(sh);
         }
-        s += &stroke_paths(&l.strokes, &svgout::hex(l.color), prec, tol);
+        pw.d
+    });
+    LayerPaths { color: l.color, fill, strokes: stroke_groups(&l.strokes, prec, tol).into_iter().map(|(wd, pw)| (wd, pw.d)).collect() }
+}
+
+fn svg_of(lps: &[LayerPaths], w: usize, h: usize) -> String {
+    let mut s = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}">"#);
+    for l in lps {
+        let color = svgout::hex(l.color);
+        if let Some(d) = &l.fill {
+            s += &format!(r#"<path fill="{color}" d="{d}"/>"#);
+        }
+        s += &stroke_svg(&l.strokes, &color);
     }
     s + "</svg>"
 }
@@ -368,6 +389,24 @@ fn to_svg(layers: &[Layer], w: usize, h: usize, prec: u32, tol: f64) -> String {
 /// 線画を、書き出す太さ (0.1px 刻み、prec ≥ 2 なら 0.01px) ごとに 1 つの <path> にまとめる。
 /// 太さが 2 種類以上なら、共通の属性を <g> にくくる
 fn stroke_paths(strokes: &[stroke::Stroke], color: &str, prec: u32, tol: f64) -> String {
+    let groups: Vec<(String, String)> = stroke_groups(strokes, prec, tol).into_iter().map(|(wd, pw)| (wd, pw.d)).collect();
+    stroke_svg(&groups, color)
+}
+
+fn stroke_svg(groups: &[(String, String)], color: &str) -> String {
+    let common = format!(r#"fill="none" stroke="{color}" stroke-linecap="round" stroke-linejoin="round""#);
+    match groups {
+        [] => String::new(),
+        [(wd, d)] => format!(r#"<path {common} stroke-width="{wd}" d="{d}"/>"#),
+        _ => {
+            let paths: String = groups.iter().map(|(wd, d)| format!(r#"<path stroke-width="{wd}" d="{d}"/>"#)).collect();
+            format!("<g {common}>{paths}</g>")
+        }
+    }
+}
+
+/// 線を書き出す太さの文字列ごとにまとめる (出てきた順)
+fn stroke_groups(strokes: &[stroke::Stroke], prec: u32, tol: f64) -> Vec<(String, svgout::PathWriter)> {
     let mut by_width: Vec<(String, svgout::PathWriter)> = Vec::new();
     for st in strokes {
         let wd = format!("{:.*}", prec.clamp(1, 2) as usize, st.width);
@@ -381,15 +420,7 @@ fn stroke_paths(strokes: &[stroke::Stroke], color: &str, prec: u32, tol: f64) ->
         };
         by_width[k].1.open(st.start, &st.segs);
     }
-    let common = format!(r#"fill="none" stroke="{color}" stroke-linecap="round" stroke-linejoin="round""#);
-    match by_width.as_slice() {
-        [] => String::new(),
-        [(wd, pw)] => format!(r#"<path {common} stroke-width="{wd}" d="{}"/>"#, pw.d),
-        _ => {
-            let paths: String = by_width.iter().map(|(wd, pw)| format!(r#"<path stroke-width="{wd}" d="{}"/>"#, pw.d)).collect();
-            format!("<g {common}>{paths}</g>")
-        }
-    }
+    by_width
 }
 
 fn to_debug_svg(layers: &[Layer], w: usize, h: usize, base: &str) -> String {
@@ -462,12 +493,8 @@ fn try_render(svg: &str, w: u32, h: u32) -> Option<Vec<[u8; 3]>> {
     try_render_rect(svg, w, h, (0, 0, w, h))
 }
 
-/// w×h で描いたときの、矩形 (x0, y0, 幅, 高さ) の画素だけを描く (局所最適化で、動かす図形の周りだけ描き直すため)。
+/// w×h で描いたときの、矩形 (x0, y0, 幅, 高さ) の画素だけを描く。
 /// tiny-skia は描く範囲によって縁のアンチエイリアスが 1/16 段ほど変わる画素があるので、全体を描いて切り出したものとは少し違うことがある
-fn render_rect(svg: &str, w: u32, h: u32, rect: (u32, u32, u32, u32)) -> Vec<[u8; 3]> {
-    try_render_rect(svg, w, h, rect).expect("svg parse")
-}
-
 fn try_render_rect(svg: &str, w: u32, h: u32, (x0, y0, rw, rh): (u32, u32, u32, u32)) -> Option<Vec<[u8; 3]>> {
     let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).ok()?;
     let mut pm = resvg::tiny_skia::Pixmap::new(rw, rh).unwrap();
