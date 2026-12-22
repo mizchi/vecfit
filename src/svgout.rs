@@ -43,39 +43,81 @@ impl PathWriter {
         ((q.x * self.scale).round() as i64, (q.y * self.scale).round() as i64)
     }
 
-    pub fn fmt(&self, v: i64) -> String {
-        let s = 10i64.pow(self.prec);
-        let (neg, a) = (v < 0, v.abs());
-        let (ip, fp) = (a / s, a % s);
+    #[cfg(test)]
+    fn fmt(&self, v: i64) -> String {
         let mut out = String::new();
-        if neg {
-            out.push('-');
-        }
-        if fp == 0 {
-            out += &ip.to_string();
-        } else {
-            let f = format!("{:0w$}", fp, w = self.prec as usize);
-            let f = f.trim_end_matches('0');
-            if ip != 0 {
-                out += &ip.to_string();
-            }
-            out.push('.');
-            out += f;
-        }
+        self.fmt_into(v, &mut out);
         out
     }
 
+    /// 10^-prec の格子の整数 v を、最短の 10 進表記で out に足す ("0.5" は ".5"、末尾の 0 は書かない)
+    fn fmt_into(&self, v: i64, out: &mut String) {
+        let s = 10i64.pow(self.prec);
+        let (neg, a) = (v < 0, v.unsigned_abs() as i64);
+        let (ip, mut fp) = (a / s, a % s);
+        if neg {
+            out.push('-');
+        }
+        if ip != 0 || fp == 0 {
+            push_uint(out, ip as u64);
+        }
+        if fp != 0 {
+            out.push('.');
+            // 先頭の 0 を残し、末尾の 0 を落とす
+            let mut w = self.prec as usize;
+            while fp % 10 == 0 {
+                fp /= 10;
+                w -= 1;
+            }
+            let digits = fp.ilog10() as usize + 1;
+            for _ in digits..w {
+                out.push('0');
+            }
+            push_uint(out, fp as u64);
+        }
+    }
+
+    /// fmt(v) の長さ (文字列を作らずに)
+    fn fmt_len(&self, v: i64) -> usize {
+        let s = 10i64.pow(self.prec);
+        let a = v.unsigned_abs() as i64;
+        let (ip, mut fp) = (a / s, a % s);
+        let mut n = (v < 0) as usize;
+        if ip != 0 || fp == 0 {
+            n += ip.max(1).ilog10() as usize + 1;
+        }
+        if fp != 0 {
+            let mut w = self.prec as usize;
+            while fp % 10 == 0 {
+                fp /= 10;
+                w -= 1;
+            }
+            n += 1 + w;
+        }
+        n
+    }
+
     fn num(&mut self, v: i64) {
-        let s = self.fmt(v);
-        if !self.after_cmd {
+        let start = self.d.len();
+        // 区切りが要るかは書いた文字列で決まるので、先に仮の空白を置いて、要らなければ外す
+        let sep = !self.after_cmd;
+        if sep {
+            self.d.push(' ');
+        }
+        let body = start + sep as usize;
+        let mut d = std::mem::take(&mut self.d);
+        self.fmt_into(v, &mut d);
+        self.d = d;
+        let s = &self.d[body..];
+        let has_dot = s.contains('.');
+        if sep {
             let no_sep = s.starts_with('-') || (s.starts_with('.') && self.last_num_dot);
-            if !no_sep {
-                self.d.push(' ');
+            if no_sep {
+                self.d.remove(start);
             }
         }
-        self.last_num_dot = s.contains('.');
+        self.last_num_dot = has_dot;
         self.after_cmd = false;
-        self.d += &s;
     }
 
     fn cmd(&mut self, c: char) {
@@ -95,7 +137,7 @@ impl PathWriter {
     }
 
     fn rel_len(&self, d: (i64, i64)) -> usize {
-        self.fmt(d.0).len() + self.fmt(d.1).len()
+        self.fmt_len(d.0) + self.fmt_len(d.1)
     }
 
     fn move_to(&mut self, q: P) {
@@ -234,6 +276,17 @@ impl PathWriter {
 }
 
 impl PathWriter {
+    /// 書き出しの状態だけを写したもの (d は空)。途中から別の図形を書いて、バイト数の差を測るため
+    pub fn snapshot(&self) -> PathWriter {
+        PathWriter { d: String::new(), ..*self }
+    }
+
+    /// d 以外の状態が同じか。同じなら、この先に同じ図形を書いたときの出力も同じになる
+    pub fn same_state(&self, o: &PathWriter) -> bool {
+        (self.last_cmd, self.last_num_dot, self.after_cmd, self.cur, self.sub_start, self.prev_c2, self.first)
+            == (o.last_cmd, o.last_num_dot, o.after_cmd, o.cur, o.sub_start, o.prev_c2, o.first)
+    }
+
     /// 開いたパス (線画の中心線)。z で閉じず、最後の直線も書く
     pub fn open(&mut self, start: P, segs: &[Seg]) {
         self.move_to(start);
@@ -247,10 +300,58 @@ impl PathWriter {
     }
 }
 
+fn push_uint(out: &mut String, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&buf[i..]).unwrap());
+}
+
 pub fn hex(c: [u8; 3]) -> String {
     if c.iter().all(|v| v >> 4 == v & 15) {
         format!("#{:x}{:x}{:x}", c[0] & 15, c[1] & 15, c[2] & 15)
     } else {
         format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 以前の書き方 (format! で 0 埋めしてから末尾の 0 を落とす) と同じ文字列・長さになる
+    #[test]
+    fn number_format_matches_reference() {
+        for prec in 0..=3 {
+            let pw = PathWriter::new(prec, 1.0);
+            let s = 10i64.pow(prec);
+            for v in (-2100..=2100).chain([123456789, -987654321, 10i64.pow(prec + 3), -(10i64.pow(prec + 3)) - 7]) {
+                let (neg, a) = (v < 0, v.abs());
+                let (ip, fp) = (a / s, a % s);
+                let mut want = String::new();
+                if neg {
+                    want.push('-');
+                }
+                if fp == 0 {
+                    want += &ip.to_string();
+                } else {
+                    let f = format!("{:0w$}", fp, w = prec as usize);
+                    if ip != 0 {
+                        want += &ip.to_string();
+                    }
+                    want.push('.');
+                    want += f.trim_end_matches('0');
+                }
+                assert_eq!(pw.fmt(v), want, "prec {prec} v {v}");
+                assert_eq!(pw.fmt_len(v), want.len(), "prec {prec} v {v}");
+            }
+        }
     }
 }

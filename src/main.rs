@@ -832,7 +832,8 @@ fn main() {
                             t0.elapsed().as_secs_f64()
                         )
                     };
-                    let check = goal.then_some(refine::GoalCheck { truth: &orig, palette: &goal_pal, goal: goal_args });
+                    let pre = goal.then(|| eval::TruthPre::new(&orig, w, h, &goal_pal));
+                    let check = pre.as_ref().map(|pre| refine::GoalCheck { truth: &orig, palette: &goal_pal, goal: goal_args, pre });
                     // 目標モードの出発点 (λ の結果と refine の結果。簡約は貪欲で、どちらから始めるかで結果が変わる)
                     let mut starts = Vec::new();
                     if lambda > 0.0 {
@@ -1459,7 +1460,8 @@ fn eval_image(orig: &[[u8; 3]], w: usize, h: usize, reference: Option<&str>, o: 
         }
     };
     let ctx = refine::Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
-    let goal = refine::GoalCheck { truth: orig, palette: &palette, goal: o.goal };
+    let pre = eval::TruthPre::new(orig, w, h, &palette);
+    let goal = refine::GoalCheck { truth: orig, palette: &palette, goal: o.goal, pre: &pre };
     let fills = fit_default(orig, w, h, None);
     let mut res = eval_stages(&ctx, (&fills, None), &goal, &o.lambdas, o, "", &judge);
     // --strokes: 線画を stroke で表した段階を、塗りの段階の後ろに並べる (λ ごとの結果は目標モードの出発点にだけ使う)。
@@ -2201,7 +2203,8 @@ mod tests {
         // 仕上げを短くして、目標から離れた状態から始める
         refine::optimize(&ctx, &mut m, 3, 0.1, true, false, None);
         let palette = eval_palette(&orig);
-        let check = refine::GoalCheck { truth: &orig, palette: &palette, goal: eval::Goal::default() };
+        let pre = eval::TruthPre::new(&orig, w, h, &palette);
+        let check = refine::GoalCheck { truth: &orig, palette: &palette, goal: eval::Goal::default(), pre: &pre };
         let before = check.excess(&ctx, &m);
         assert!(before > 0.0);
         let opts = refine::ReduceOpts {

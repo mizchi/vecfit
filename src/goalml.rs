@@ -37,7 +37,8 @@ pub fn gen_goal_rows(seed: u64, n: usize, size: usize, refine_iters: usize, goal
         let mut m = prepare(&orig, size, size, refine_iters, &target);
         let ctx = refine::Ctx { w: size, h: size, target: &target, prec: 1, tol: 1.0 };
         let palette = eval_palette(&orig);
-        let check = refine::GoalCheck { truth: &orig, palette: &palette, goal };
+        let pre = crate::eval::TruthPre::new(&orig, size, size, &palette);
+        let check = refine::GoalCheck { truth: &orig, palette: &palette, goal, pre: &pre };
         let mut log = Vec::new();
         refine::reduce(&ctx, &mut m, &goal_opts(refine::Oracle::Render, check), Some(&mut log));
         let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -298,7 +299,8 @@ pub fn bench_goal(model: &std::path::Path, o: &BenchGoalOpts) {
         let m0 = prepare(&orig, w, h, o.refine_iters, &target);
         let ctx = refine::Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
         let palette = eval_palette(&orig);
-        let check = refine::GoalCheck { truth: &orig, palette: &palette, goal: o.goal };
+        let pre = crate::eval::TruthPre::new(&orig, w, h, &palette);
+        let check = refine::GoalCheck { truth: &orig, palette: &palette, goal: o.goal, pre: &pre };
         modes
             .iter()
             .map(|(_, margin)| {

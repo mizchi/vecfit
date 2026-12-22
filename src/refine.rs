@@ -349,10 +349,36 @@ impl Ctx<'_> {
     fn render(&self, m: &Model, prec: u32) -> Vec<[f32; 3]> {
         to_f32(&crate::render(&self.svg(m, prec), self.w as u32, self.h as u32))
     }
+    /// 矩形 [x0, x1) × [y0, y1) に触れうる図形と線だけを書き出した SVG。矩形の中の描画は全体の SVG と同じになる
+    /// (矩形に触れない閉じた輪郭は、矩形の中の巻き数に寄与しない)。図形が多いと、全体を書き出して読むより速い
+    fn svg_near(&self, m: &Model, prec: u32, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> String {
+        // AA で輪郭から 1px ほど外まで色が付くので、余裕を持って広げる
+        const PAD: f64 = 2.0;
+        let hit = |part: Part| {
+            m.parts_bbox(&[part]).is_some_and(|(lo, hi)| {
+                hi.x + PAD >= x0 as f64 && lo.x - PAD <= x1 as f64 && hi.y + PAD >= y0 as f64 && lo.y - PAD <= y1 as f64
+            })
+        };
+        let layers: Vec<Layer> = (0..m.colors.len())
+            .filter(|&li| m.live(li))
+            .map(|li| Layer {
+                color: m.colors[li],
+                shapes: (0..m.shapes[li].len()).filter(|&si| hit(Part::Shape(li, si))).map(|si| to_shape(&m.shapes[li][si])).collect(),
+                strokes: (0..m.strokes[li].len()).filter(|&k| hit(Part::Stroke(li, k))).map(|k| m.strokes[li][k].clone()).collect(),
+                groups: Vec::new(),
+            })
+            .collect();
+        crate::to_svg(&layers, self.w, self.h, prec, self.tol)
+    }
     /// 矩形 [x0, x1) × [y0, y1) の画素だけを描き直して img (w×h) に書き込む。ほかの画素は変えない
     fn render_rect(&self, m: &Model, prec: u32, (x0, y0, x1, y1): (usize, usize, usize, usize), img: &mut [[f32; 3]]) {
         let rw = x1 - x0;
-        let px = crate::render_rect(&self.svg(m, prec), self.w as u32, self.h as u32, (x0 as u32, y0 as u32, rw as u32, (y1 - y0) as u32));
+        let px = crate::render_rect(
+            &self.svg_near(m, prec, (x0, y0, x1, y1)),
+            self.w as u32,
+            self.h as u32,
+            (x0 as u32, y0 as u32, rw as u32, (y1 - y0) as u32),
+        );
         for (y, row) in (y0..y1).zip(px.chunks(rw)) {
             for (d, c) in img[y * self.w + x0..y * self.w + x1].iter_mut().zip(row) {
                 *d = c.map(|v| v as f32 / 255.0);
@@ -368,10 +394,15 @@ impl Ctx<'_> {
     }
     /// 最終出力 (指定の小数桁) での 誤差 + λ·バイト数
     pub fn objective(&self, m: &Model, lambda: f64) -> (f64, f64, usize) {
+        let (j, sse, bytes, _) = self.objective_out(m, lambda);
+        (j, sse, bytes)
+    }
+    /// objective と、そのとき描いた画素 (目標の指標を同じ描画で測るため)
+    fn objective_out(&self, m: &Model, lambda: f64) -> (f64, f64, usize, Vec<[u8; 3]>) {
         let svg = self.svg(m, self.prec);
-        let img = to_f32(&crate::render(&svg, self.w as u32, self.h as u32));
-        let sse = self.sse(&img);
-        (sse + lambda * svg.len() as f64, sse, svg.len())
+        let out = crate::render(&svg, self.w as u32, self.h as u32);
+        let sse = self.sse(&to_f32(&out));
+        (sse + lambda * svg.len() as f64, sse, svg.len(), out)
     }
 }
 
@@ -1068,13 +1099,20 @@ pub struct GoalCheck<'a> {
     pub truth: &'a [[u8; 3]],
     pub palette: &'a [[u8; 3]],
     pub goal: crate::eval::Goal,
+    /// 正解の側の前計算 (truth, palette と、Ctx の大きさから作ったもの)
+    pub pre: &'a crate::eval::TruthPre,
 }
 
 impl GoalCheck<'_> {
     /// モデルを出力精度で描画し、目標の指標を測る
     pub fn measure(&self, ctx: &Ctx, m: &Model) -> crate::eval::Metrics {
         let out = crate::render(&ctx.svg(m, ctx.prec), ctx.w as u32, ctx.h as u32);
-        crate::eval::compare(self.truth, &out, ctx.w, ctx.h, self.palette, 1)
+        self.measure_out(ctx, &out)
+    }
+
+    /// 出力精度で描いた画素 out から、目標の指標を測る
+    fn measure_out(&self, ctx: &Ctx, out: &[[u8; 3]]) -> crate::eval::Metrics {
+        crate::eval::compare_goal(self.pre, self.truth, out, ctx.w, ctx.h, self.palette)
     }
 
     /// 目標からのはみ出し (満たしていれば 0)
@@ -1399,7 +1437,14 @@ fn affected(sh: &MShape, kind: Cand) -> Option<Vec<usize>> {
 
 /// 描画せずに計算できる特徴量 (FEATURE_NAMES の順)。rend は現在の描画結果
 /// 候補 (レイヤ li, 図形 si, 種類 kind) の特徴量。trial は候補を当てた後のモデル
-fn cand_features(ctx: &Ctx, rend: &[[f32; 3]], m: &Model, (li, si, kind): (usize, usize, Cand), trial: &Model, dbytes: f64) -> Vec<f64> {
+fn cand_features(
+    ctx: &Ctx,
+    rend: &[[f32; 3]],
+    m: &Model,
+    (li, si, kind): (usize, usize, Cand),
+    new: Option<&MShape>,
+    dbytes: f64,
+) -> Vec<f64> {
     let sh = &m.shapes[li][si];
     let col = m.colors[li].map(|v| v as f32 / 255.0);
     let old = boundary_samples(sh, affected(sh, kind).as_deref());
@@ -1416,12 +1461,20 @@ fn cand_features(ctx: &Ctx, rend: &[[f32; 3]], m: &Model, (li, si, kind): (usize
     let contrast = con / vis.max(1e-9);
     let area = shape_area(sh);
     // 境界がどれだけ動くか: 書き換え前の各サンプルから、書き換え後の境界までの最短距離
-    let (dmax, dmean) = if kind == Cand::Remove {
-        (area.sqrt(), area.sqrt())
-    } else {
-        let new: Vec<P> = boundary_samples(&trial.shapes[li][si], None).into_iter().map(|s| s.0).collect();
-        let ds: Vec<f64> = old.iter().map(|&(x, _, _)| new.iter().map(|&q| (q - x).len()).fold(f64::INFINITY, f64::min)).collect();
-        (ds.iter().copied().fold(0.0, f64::max), ds.iter().sum::<f64>() / ds.len().max(1) as f64)
+    let (dmax, dmean) = match new {
+        None => (area.sqrt(), area.sqrt()),
+        Some(nsh) => {
+            let new: Vec<P> = boundary_samples(nsh, None).into_iter().map(|s| s.0).collect();
+            // 書き換え前のサンプルが多いとき (丸めなど、輪郭全体が動く候補) は、格子に分けて近い升から探す。
+            // どちらも全部と比べるのと同じ値
+            let ds: Vec<f64> = if old.len() <= 16 {
+                old.iter().map(|&(x, _, _)| new.iter().map(|&q| (q - x).len()).fold(f64::INFINITY, f64::min)).collect()
+            } else {
+                let g = PointGrid::new(&new, 2.0);
+                old.iter().map(|&(x, _, _)| g.nearest(x)).collect()
+            };
+            (ds.iter().copied().fold(0.0, f64::max), ds.iter().sum::<f64>() / ds.len().max(1) as f64)
+        }
     };
     let (k, is) = match kind {
         Cand::Merge(_) => (2.0, [1.0, 0.0, 0.0, 0.0]),
@@ -1448,6 +1501,141 @@ fn cand_features(ctx: &Ctx, rend: &[[f32; 3]], m: &Model, (li, si, kind): (usize
         dbytes,
         area.ln_1p(),
     ]
+}
+
+/// 塗りの図形の候補を当てた後の図形 (削除なら None)。線の候補と、当てられない候補は外側の None
+fn apply_shape(m: &Model, li: usize, si: usize, kind: Cand) -> Option<Option<MShape>> {
+    let sh = &m.shapes[li][si];
+    Some(match kind {
+        Cand::Merge(j) => Some(to_mshape(&merge_at(sh, j)?.0)),
+        Cand::Curve(j, k) => Some(to_mshape(&curve_lines(sh, j, k)?.0)),
+        Cand::Remove => None,
+        Cand::Round => {
+            let mut t = sh.clone();
+            round_shape(&mut t);
+            Some(t)
+        }
+        Cand::Unellipse => Some(ellipse_path(sh)?),
+        Cand::StrokeMerge(_) | Cand::StrokePolish | Cand::StrokeSplit(..) | Cand::StrokeFillet(_) | Cand::StrokeRound => return None,
+    })
+}
+
+/// 図形 1 つを書き換えたときの、SVG 全体のバイト数の変化を、全体を書き出さずに求める。
+/// レイヤごとに、各図形を書き出す直前の状態と、そこまでの d の長さを覚えておく。書き換えた図形から書き直し、
+/// 書き出しの状態が元と同じになったところで止める (その先は元と同じ文字列になる)。値は全体を書き出した差と同じ
+struct ByteDelta {
+    /// レイヤごとに (各図形の直前の状態, 各図形の直前の d の長さと全体の長さ, d が空の <path> 要素の長さ)
+    layers: Vec<(Vec<crate::svgout::PathWriter>, Vec<usize>, usize)>,
+}
+
+impl ByteDelta {
+    fn new(ctx: &Ctx, m: &Model) -> Self {
+        let layers = m
+            .shapes
+            .iter()
+            .zip(&m.colors)
+            .map(|(shapes, &c)| {
+                let mut pw = crate::svgout::PathWriter::new(ctx.prec, ctx.tol);
+                let (mut states, mut pre) = (Vec::with_capacity(shapes.len()), Vec::with_capacity(shapes.len() + 1));
+                for sh in shapes {
+                    states.push(pw.snapshot());
+                    pre.push(pw.d.len());
+                    pw.shape(&to_shape(sh));
+                }
+                pre.push(pw.d.len());
+                (states, pre, format!(r#"<path fill="{}" d=""/>"#, crate::svgout::hex(c)).len())
+            })
+            .collect();
+        ByteDelta { layers }
+    }
+
+    /// レイヤ li の図形 si を new に書き換えたとき (None なら削除) のバイト数の変化
+    fn delta(&self, m: &Model, li: usize, si: usize, new: Option<&MShape>) -> f64 {
+        let (states, pre, elem) = &self.layers[li];
+        let n = states.len();
+        if new.is_none() && n == 1 {
+            // 塗りの図形が無くなると <path> 要素ごと消える
+            return -((elem + pre[n]) as f64);
+        }
+        let mut w = states[si].snapshot();
+        if let Some(sh) = new {
+            w.shape(&to_shape(sh));
+        }
+        for k in si + 1..n {
+            if w.same_state(&states[k]) {
+                return w.d.len() as f64 - (pre[k] - pre[si]) as f64;
+            }
+            w.shape(&to_shape(&m.shapes[li][k]));
+        }
+        w.d.len() as f64 - (pre[n] - pre[si]) as f64
+    }
+}
+
+/// 点を一辺 cell の升に分けたもの。最も近い点までの距離を、近い升から順に探して求める
+struct PointGrid {
+    lo: P,
+    cell: f64,
+    nx: usize,
+    ny: usize,
+    /// 升 k の点は pts[start[k]..start[k + 1]]
+    start: Vec<usize>,
+    pts: Vec<P>,
+}
+
+impl PointGrid {
+    fn new(pts: &[P], cell: f64) -> Self {
+        let lo = pts.iter().fold(p(f64::INFINITY, f64::INFINITY), |a, q| p(a.x.min(q.x), a.y.min(q.y)));
+        let hi = pts.iter().fold(p(f64::NEG_INFINITY, f64::NEG_INFINITY), |a, q| p(a.x.max(q.x), a.y.max(q.y)));
+        let (nx, ny) = if pts.is_empty() { (1, 1) } else { (((hi.x - lo.x) / cell) as usize + 1, ((hi.y - lo.y) / cell) as usize + 1) };
+        let mut g = PointGrid { lo, cell, nx, ny, start: vec![0; nx * ny + 1], pts: vec![p(0.0, 0.0); pts.len()] };
+        let ks: Vec<usize> = pts.iter().map(|&q| g.cell_of(q).1).collect();
+        for &k in &ks {
+            g.start[k + 1] += 1;
+        }
+        for k in 0..nx * ny {
+            g.start[k + 1] += g.start[k];
+        }
+        let mut fill = g.start.clone();
+        for (&q, &k) in pts.iter().zip(&ks) {
+            g.pts[fill[k]] = q;
+            fill[k] += 1;
+        }
+        g
+    }
+
+    /// q の升 (格子の外なら一番近い升) の (列, 行) と番号
+    fn cell_of(&self, q: P) -> ((usize, usize), usize) {
+        let c = |v: f64, n: usize| ((v / self.cell).max(0.0) as usize).min(n - 1);
+        let (cx, cy) = (c(q.x - self.lo.x, self.nx), c(q.y - self.lo.y, self.ny));
+        ((cx, cy), cy * self.nx + cx)
+    }
+
+    fn nearest(&self, x: P) -> f64 {
+        let ((cx, cy), _) = self.cell_of(x);
+        let mut best = f64::INFINITY;
+        for r in 0..self.nx.max(self.ny) {
+            // 輪 r 以遠の升の点は、x から少なくとも (r - 1) 升ぶん離れている (x は自分の升のどこにでもありうる)。
+            // 丸めの誤差を見込んで比べる
+            if r >= 1 && best + 1e-9 < (r - 1) as f64 * self.cell {
+                break;
+            }
+            let (x0, x1) = (cx.saturating_sub(r), (cx + r).min(self.nx - 1));
+            let (y0, y1) = (cy.saturating_sub(r), (cy + r).min(self.ny - 1));
+            for gy in y0..=y1 {
+                for gx in x0..=x1 {
+                    // 輪 r の升だけ (内側は前の輪で見た)
+                    if gx.abs_diff(cx) != r && gy.abs_diff(cy) != r {
+                        continue;
+                    }
+                    let k = gy * self.nx + gx;
+                    for &q in &self.pts[self.start[k]..self.start[k + 1]] {
+                        best = best.min((q - x).len());
+                    }
+                }
+            }
+        }
+        best
+    }
 }
 
 fn apply(m: &Model, li: usize, si: usize, kind: Cand) -> Option<Model> {
@@ -1584,6 +1772,8 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
             }
         }
         let mut rend = if need_feat { ctx.render(m, 3) } else { Vec::new() };
+        // 候補ごとのバイト数の変化は、書き換える図形の周りだけ書き出して求める。モデルが変わったら作り直す
+        let mut bd = if need_feat { Some(ByteDelta::new(ctx, m)) } else { None };
 
         // 学習モデルがあれば、予測 ΔJ = 予測 ΔSSE + λ·Δbytes で並べ替え、下がらない候補を捨てる
         if let Oracle::Filter(net, _) | Oracle::Trust(net) = o.oracle {
@@ -1594,9 +1784,9 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
                     scored.push((prio, li, si, kind));
                     continue;
                 }
-                let Some(trial) = apply(m, li, si, kind) else { continue };
-                let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
-                let x = cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes);
+                let Some(new) = apply_shape(m, li, si, kind) else { continue };
+                let dbytes = bd.as_ref().map_or(0.0, |bd| bd.delta(m, li, si, new.as_ref()));
+                let x = cand_features(ctx, &rend, m, (li, si, kind), new.as_ref(), dbytes);
                 let gap = predicted_gap(net, &x, dbytes, kind.source(o), o.lambda);
                 st.predicted += 1;
                 if gap < margin {
@@ -1613,9 +1803,9 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
                 if kind.render_only() {
                     return true;
                 }
-                let Some(trial) = apply(m, li, si, kind) else { return false };
-                let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
-                let x = cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes);
+                let Some(new) = apply_shape(m, li, si, kind) else { return false };
+                let dbytes = bd.as_ref().map_or(0.0, |bd| bd.delta(m, li, si, new.as_ref()));
+                let x = cand_features(ctx, &rend, m, (li, si, kind), new.as_ref(), dbytes);
                 st.predicted += 1;
                 let (ex, db) = predicted_goal(net, &x, dbytes, kind.optimized(o.local_iters), (mc, &g.goal, npx));
                 ex <= *margin && crate::mlp::y_fwd(db) < *margin
@@ -1630,22 +1820,24 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
             if touched.contains(&part) {
                 continue;
             }
-            let Some(mut trial) = apply(m, li, si, kind) else { continue };
             if let Oracle::Trust(net) = o.oracle
                 && accepted > 0
                 && !kind.render_only()
             {
                 // 同じ巡で先に採用した変更が、重なりやバイト数を変えているかもしれない。今のモデルで予測し直す
-                let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
-                let x = cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes);
+                let Some(new) = apply_shape(m, li, si, kind) else { continue };
+                let dbytes = bd.as_ref().map_or(0.0, |bd| bd.delta(m, li, si, new.as_ref()));
+                let x = cand_features(ctx, &rend, m, (li, si, kind), new.as_ref(), dbytes);
                 st.predicted += 1;
                 if predicted_gap(net, &x, dbytes, kind.source(o), o.lambda) >= 0.0 {
                     continue;
                 }
             }
+            let Some(mut trial) = apply(m, li, si, kind) else { continue };
             let feat = (log.is_some() && !kind.render_only()).then(|| {
-                let dbytes = ctx.svg(&trial, ctx.prec).len() as f64 - bytes_cur as f64;
-                cand_features(ctx, &rend, m, (li, si, kind), &trial, dbytes)
+                let new = apply_shape(m, li, si, kind).flatten();
+                let dbytes = bd.as_ref().map_or(0.0, |bd| bd.delta(m, li, si, new.as_ref()));
+                cand_features(ctx, &rend, m, (li, si, kind), new.as_ref(), dbytes)
             });
             if kind.optimized(o.local_iters) {
                 optimize(ctx, &mut trial, o.local_iters, o.lr * 0.5, false, false, Some(&[part]));
@@ -1658,7 +1850,7 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
                 None
             } else {
                 st.tried += 1;
-                let (j_new, sse_new, bytes_new) = ctx.objective(&trial, o.lambda);
+                let (j_new, sse_new, bytes_new, out) = ctx.objective_out(&trial, o.lambda);
                 if debug {
                     eprintln!(
                         "  layer {li} shape {si} {kind:?}: ΔJ {:+.2} (ΔSSE {:+.2}, Δbytes {:+})",
@@ -1669,7 +1861,7 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
                 }
                 // 目標モード: 候補を当てたモデルの目標の指標。採否に要るとき (目標を満たしていないか、バイト数が減るとき) と、記録するときだけ測る
                 let m_new = match &o.goal {
-                    Some(g) if log.is_some() || excess_cur > 0.0 || bytes_new < bytes_cur => Some(g.measure(ctx, &trial)),
+                    Some(g) if log.is_some() || excess_cur > 0.0 || bytes_new < bytes_cur => Some(g.measure_out(ctx, &out)),
                     _ => None,
                 };
                 let better = match (&o.goal, &m_new) {
@@ -1735,7 +1927,9 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
             }
             if need_feat {
                 rend = ctx.render(m, 3);
+                bd = Some(ByteDelta::new(ctx, m));
             }
+
             accepted += 1;
             touched.insert(part);
             match kind {
@@ -1756,6 +1950,7 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
             break;
         }
     }
+
     // 目標を満たせないまま終わったら、線と塗りの残りに分けた成分を 1 つずつ成分ごとの塗りに戻し、
     // 最後まで簡約し直したものと比べて、(はみ出し, bytes) が小さいほうを採る (貪欲に、採れなくなるまで)。
     // 戻した塗りは当てはめのままで、簡約を経ないと目標に届かないので、戻した直後では比べない
@@ -1998,6 +2193,84 @@ mod tests {
     }
 
     /// 図形 1 つの局所最適化 (簡約で使う) は、線の制御点も太さも変えない (太さをそろえるのは全体の仕上げだけ)
+    #[test]
+    fn point_grid_nearest_matches_brute_force() {
+        // 擬似乱数 (線形合同法) で点を作る
+        let mut st = 12345u64;
+        let mut rnd = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for n in [1, 2, 7, 50, 400] {
+            let pts: Vec<P> = (0..n).map(|_| p(rnd() * 40.0 - 5.0, rnd() * 15.0)).collect();
+            let g = PointGrid::new(&pts, 2.0);
+            for _ in 0..200 {
+                let x = p(rnd() * 80.0 - 20.0, rnd() * 50.0 - 15.0);
+                let want = pts.iter().map(|&q| (q - x).len()).fold(f64::INFINITY, f64::min);
+                assert_eq!(g.nearest(x), want, "n {n} x {x:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn byte_delta_matches_full_svg() {
+        let poly = |o: f64, k: usize| {
+            let pts: Vec<P> = (0..k)
+                .map(|i| {
+                    let t = i as f64 / k as f64 * std::f64::consts::TAU;
+                    p(o + 9.3 * t.cos() + 0.37 * i as f64, o * 0.7 + 7.1 * t.sin())
+                })
+                .collect();
+            let mut segs: Vec<Seg> = pts[1..].iter().map(|&q| Seg::Line(q)).collect();
+            segs[1] = Seg::Cubic(pts[1] + p(1.3, 0.2), pts[2] - p(0.4, 1.1), pts[2]);
+            segs.push(Seg::Line(pts[0]));
+            to_mshape(&Shape::Path { start: pts[0], segs })
+        };
+        let m = Model {
+            colors: vec![[255, 255, 255], [17, 34, 51], [200, 10, 10]],
+            shapes: vec![
+                vec![poly(0.0, 6)],
+                vec![
+                    poly(10.0, 5),
+                    MShape::Ellipse { v: [30.25, 20.5, 4.1, 3.0, 0.3], sweep: true },
+                    poly(40.0, 7),
+                    poly(41.0, 4),
+                    poly(12.5, 8),
+                ],
+                vec![poly(25.0, 6)],
+            ],
+            strokes: vec![
+                vec![],
+                vec![],
+                vec![Stroke { start: p(1.0, 1.0), segs: vec![Seg::Line(p(20.0, 5.0))], width: 2.0, closed: false }],
+            ],
+            groups: vec![vec![], vec![], vec![]],
+        };
+        let ctx = Ctx { w: 64, h: 64, target: &[], prec: 1, tol: 1.0 };
+        let bd = ByteDelta::new(&ctx, &m);
+        let base = ctx.svg(&m, ctx.prec).len() as f64;
+        let mut n = 0;
+        for li in 0..m.shapes.len() {
+            for si in 0..m.shapes[li].len() {
+                let ns = match &m.shapes[li][si] {
+                    MShape::Path { segs, .. } => segs.len(),
+                    MShape::Ellipse { .. } => 0,
+                };
+                let kinds = [Cand::Remove, Cand::Round, Cand::Unellipse]
+                    .into_iter()
+                    .chain((0..ns).map(Cand::Merge))
+                    .chain((0..ns).flat_map(|j| (1..=3).map(move |k| Cand::Curve(j, k))));
+                for kind in kinds {
+                    let (Some(new), Some(t)) = (apply_shape(&m, li, si, kind), apply(&m, li, si, kind)) else { continue };
+                    let want = ctx.svg(&t, ctx.prec).len() as f64 - base;
+                    assert_eq!(bd.delta(&m, li, si, new.as_ref()), want, "layer {li} shape {si} {kind:?}");
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 30, "{n}");
+    }
+
     #[test]
     fn local_optimize_keeps_strokes() {
         let (w, h) = (32, 32);

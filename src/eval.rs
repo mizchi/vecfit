@@ -388,6 +388,87 @@ pub fn compare(truth: &[[u8; 3]], out: &[[u8; 3]], w: usize, h: usize, palette: 
     }
 }
 
+/// 正解の側で前もって計算しておけるもの。同じ正解と何度も比べる (目標モードの簡約) ときに使う
+pub struct TruthPre {
+    lab: Vec<[f64; 3]>,
+    lt: Vec<u8>,
+    et: Vec<bool>,
+    dt: Option<Vec<f64>>,
+}
+
+impl TruthPre {
+    pub fn new(truth: &[[u8; 3]], w: usize, h: usize, palette: &[[u8; 3]]) -> Self {
+        let mut cache = std::collections::HashMap::new();
+        let lab = truth.iter().map(|&c| *cache.entry(c).or_insert_with(|| lab(c))).collect();
+        let lt = labels(truth, palette);
+        let et = edges(&lt, w, h);
+        let dt = distance_to(&et, w, h);
+        TruthPre { lab, lt, et, dt }
+    }
+}
+
+/// compare のうち、目標に使う 4 つ (再現度・はっきり違う・輪郭のずれの平均と最大、拡大なし) だけを測る。
+/// 値は compare と同じ。ほかの欄は 0
+pub fn compare_goal(pre: &TruthPre, truth: &[[u8; 3]], out: &[[u8; 3]], w: usize, h: usize, palette: &[[u8; 3]]) -> Metrics {
+    assert_eq!(out.len(), w * h);
+    let n = (w * h) as f64;
+    let mut cache = std::collections::HashMap::new();
+    let (mut repro, mut bad) = (0usize, 0usize);
+    for (i, (&x, &y)) in truth.iter().zip(out).enumerate() {
+        let d = if x == y { 0.0 } else { ciede2000(pre.lab[i], *cache.entry(y).or_insert_with(|| lab(y))) };
+        repro += (d <= DE_JND) as usize;
+        bad += (d > DE_BAD) as usize;
+    }
+    // 正解と同じ色の画素は、正解のラベルをそのまま使う
+    let d2 = |p: [u8; 3], q: [u8; 3]| (0..3).map(|c| (p[c] as i32 - q[c] as i32).pow(2)).sum::<i32>();
+    let lo: Vec<u8> = truth
+        .iter()
+        .zip(out)
+        .zip(&pre.lt)
+        .map(|((&x, &y), &l)| if x == y { l } else { (0..palette.len()).min_by_key(|&i| d2(y, palette[i])).unwrap_or(0) as u8 })
+        .collect();
+    let eo = edges(&lo, w, h);
+    let (edge_dist, edge_max) = match (&pre.dt, eo.iter().any(|&v| v)) {
+        (None, false) => (0.0, 0.0),
+        (Some(dt), true) => {
+            // 正解の境界画素から出力の境界までの距離は、近くを探して見つかればそれ、無ければ距離変換で求める (同じ値)
+            let mut d_o: Option<Vec<f64>> = None;
+            let mut back = Vec::new();
+            for (i, _) in pre.et.iter().enumerate().filter(|(_, e)| **e) {
+                let d = match nearest_within(&eo, w, h, i, 3) {
+                    Some(d) => d,
+                    None => d_o.get_or_insert_with(|| distance_to(&eo, w, h).unwrap())[i],
+                };
+                back.push(d);
+            }
+            let ds: Vec<f64> = eo.iter().zip(dt).filter(|(e, _)| **e).map(|(_, d)| *d).chain(back).collect();
+            (ds.iter().sum::<f64>() / ds.len() as f64, ds.iter().copied().fold(0.0, f64::max))
+        }
+        _ => (f64::INFINITY, f64::INFINITY),
+    };
+    Metrics { repro: repro as f64 / n, bad: bad as f64 / n, edge_dist, edge_max, ..Metrics::default() }
+}
+
+/// 画素 i から、e の立っている画素までのユークリッド距離。チェビシェフ距離 r 以内に無ければ None。
+/// 見つかった最短の距離 d が r 以下なら、それより外の画素は d より遠いので、distance_to と同じ値になる
+fn nearest_within(e: &[bool], w: usize, h: usize, i: usize, r: usize) -> Option<f64> {
+    let (x, y) = ((i % w) as isize, (i / w) as isize);
+    let mut best = usize::MAX;
+    for dy in -(r as isize)..=r as isize {
+        let yy = y + dy;
+        if yy < 0 || yy >= h as isize {
+            continue;
+        }
+        for dx in -(r as isize)..=r as isize {
+            let xx = x + dx;
+            if xx >= 0 && xx < w as isize && e[yy as usize * w + xx as usize] {
+                best = best.min((dx * dx + dy * dy) as usize);
+            }
+        }
+    }
+    (best <= r * r).then(|| (best as f64).sqrt())
+}
+
 /// 誤差の分布図: 正解を薄い灰色で描き、ΔE00 が大きいほど赤くする (2 以下は灰色のまま、20 以上で真っ赤)
 pub fn heatmap(truth: &[[u8; 3]], de: &[f64]) -> Vec<[u8; 3]> {
     truth
@@ -404,6 +485,44 @@ pub fn heatmap(truth: &[[u8; 3]], de: &[f64]) -> Vec<[u8; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compare_goal_matches_compare() {
+        let (w, h) = (23, 17);
+        let mut st = 7u64;
+        let mut rnd = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 33) as u32
+        };
+        let pal = [[255, 255, 255], [20, 40, 200], [200, 30, 30], [10, 10, 10]];
+        let truth: Vec<[u8; 3]> = (0..w * h).map(|i| pal[((i % w) / 6 + (i / w) / 5) % 4]).collect();
+        let pre = TruthPre::new(&truth, w, h, &pal);
+        for k in 0..20 {
+            let out: Vec<[u8; 3]> = truth
+                .iter()
+                .map(|&c| if rnd() % 7 < k % 4 { [(rnd() % 256) as u8, (rnd() % 256) as u8, (rnd() % 256) as u8] } else { c })
+                .collect();
+            let a = compare(&truth, &out, w, h, &pal, 1);
+            let b = compare_goal(&pre, &truth, &out, w, h, &pal);
+            assert_eq!((a.repro, a.bad, a.edge_dist, a.edge_max), (b.repro, b.bad, b.edge_dist, b.edge_max), "k {k}");
+        }
+        // 出力の境界が正解の境界から遠い (近くを探して見つからず、距離変換に戻る) 場合
+        let shifted: Vec<[u8; 3]> = (0..w * h).map(|i| pal[if i % w + 2 >= w { 1 } else { 0 }]).collect();
+        let a = compare(&truth, &shifted, w, h, &pal, 1);
+        let b = compare_goal(&pre, &truth, &shifted, w, h, &pal);
+        assert_eq!((a.repro, a.bad, a.edge_dist, a.edge_max), (b.repro, b.bad, b.edge_dist, b.edge_max));
+        assert!(a.edge_max > 3.0, "{a:?}");
+        let blank = vec![[255, 255, 255]; w * h];
+        let pre = TruthPre::new(&blank, w, h, &pal);
+        let a = compare(&truth, &blank, w, h, &pal, 1);
+        let b = compare_goal(&TruthPre::new(&truth, w, h, &pal), &truth, &blank, w, h, &pal);
+        assert_eq!((a.repro, a.bad, a.edge_dist, a.edge_max), (b.repro, b.bad, b.edge_dist, b.edge_max));
+        for out in [&blank, &truth] {
+            let a = compare(&blank, out, w, h, &pal, 1);
+            let b = compare_goal(&pre, &blank, out, w, h, &pal);
+            assert_eq!((a.repro, a.bad, a.edge_dist, a.edge_max), (b.repro, b.bad, b.edge_dist, b.edge_max));
+        }
+    }
 
     /// Sharma, Wu, Dalal (2005) の検証用データから抜き出した組 (Lab, Lab, ΔE00)
     #[test]
