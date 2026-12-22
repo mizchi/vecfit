@@ -410,7 +410,8 @@ fn sample(img: &[[f32; 3]], w: usize, h: usize, q: P) -> [f32; 3] {
     // 画素中心は (x+0.5, y+0.5)
     let x = (q.x - 0.5).clamp(0.0, (w - 1) as f64);
     let y = (q.y - 0.5).clamp(0.0, (h - 1) as f64);
-    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    // x, y ≥ 0 なので切り捨ては floor と同じ (floor は libm を呼ぶので遅い)
+    let (x0, y0) = (x as usize, y as usize);
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
     let (fx, fy) = ((x - x0 as f64) as f32, (y - y0 as f64) as f32);
     let g = |xx: usize, yy: usize| img[yy * w + xx];
