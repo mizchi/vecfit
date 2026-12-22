@@ -8,10 +8,13 @@ const N8: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), 
 /// 小さい成分と、細い成分のうちアンチエイリアスの中間色リングに見えるものを、
 /// 隣接するラベルのうち元画素の色に一番近いものへ吸収させる。
 /// thin: 面積/周長 がこれ未満の成分を「細い」とみなす (幅 1px の線 ≈ 0.5)。
-/// 細い成分でも、色が隣の 2 色の中間に無いもの (白地の黒い線など) は線として残す
+/// 細い成分でも、色が隣の 2 色の中間に無いもの (白地の黒い線など) は線として残す。
+/// 小さいので消すはずの成分でも、斜めにつなぐ (8 近傍) と細く長い線になり、色が隣の色と
+/// はっきり違うものは残す (斜めにだけつながる 1px の線は、上下左右では 1〜2 画素の成分に分かれる)
 pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usize, h: usize, min_area: f64, thin: f64) -> usize {
     let mut comp = vec![u32::MAX; w * h];
     let mut bad = vec![false; w * h];
+    let mut small = vec![false; w * h]; // 面積が小さいことだけで消す画素
     let mut nbad = 0;
     let mut q = VecDeque::new();
     let mut id = 0u32;
@@ -47,14 +50,17 @@ pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usiz
             }
         }
         let area = members.len() as f64;
-        if area < min_area || (area / perim as f64 * 1.0 < thin && between_any(palette[l as usize], &nbr, palette)) {
+        let thin_between = area / perim as f64 * 1.0 < thin && between_any(palette[l as usize], &nbr, palette);
+        if area < min_area || thin_between {
             for &m in &members {
                 bad[m] = true;
+                small[m] = !thin_between;
             }
             nbad += members.len();
         }
         id += 1;
     }
+    nbad -= rescue_diagonal_lines(labels, &mut bad, &small, palette, (w, h), (min_area, thin));
     // 外側から 1 層ずつ吸収
     let d2 = |a: [u8; 3], b: [u8; 3]| (0..3).map(|c| (a[c] as i32 - b[c] as i32).pow(2)).sum::<i32>();
     loop {
@@ -92,6 +98,73 @@ pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usiz
         }
     }
     nbad
+}
+
+/// 面積が小さいことだけで消すことにした画素を、斜めにもつないだ (8 近傍) 同じ色の成分で見直す。
+/// その成分が min_area 以上・細い (面積/周長 < thin)・色が隣の色の中間にも近くにも無いなら、消さずに残す。
+/// 戻り値は残した画素の数
+fn rescue_diagonal_lines(
+    labels: &[u8],
+    bad: &mut [bool],
+    small: &[bool],
+    palette: &[[u8; 3]],
+    (w, h): (usize, usize),
+    (min_area, thin): (f64, f64),
+) -> usize {
+    let mut seen = vec![false; w * h];
+    let mut kept = 0;
+    for s in 0..w * h {
+        if !small[s] || seen[s] {
+            continue;
+        }
+        let l = labels[s];
+        let mut members = vec![s];
+        seen[s] = true;
+        let (mut perim, mut nbr, mut k) = (0usize, Vec::new(), 0);
+        while k < members.len() {
+            let i = members[k];
+            k += 1;
+            let (x, y) = ((i % w) as i32, (i / w) as i32);
+            for (n, (dx, dy)) in N8.into_iter().enumerate() {
+                let side = n < 4; // 周長と隣の色は辺で接するものだけ数える
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                    perim += side as usize;
+                    continue;
+                }
+                let j = ny as usize * w + nx as usize;
+                if labels[j] != l {
+                    if side {
+                        perim += 1;
+                        if !nbr.contains(&labels[j]) {
+                            nbr.push(labels[j]);
+                        }
+                    }
+                } else if !seen[j] {
+                    seen[j] = true;
+                    members.push(j);
+                }
+            }
+        }
+        let area = members.len() as f64;
+        let c = palette[l as usize];
+        if area >= min_area && area / (perim as f64) < thin && !between_any(c, &nbr, palette) && !near_any(c, &nbr, palette) {
+            for &m in members.iter().filter(|&&m| small[m]) {
+                bad[m] = false;
+                kept += 1;
+            }
+        }
+    }
+    kept
+}
+
+/// 色 c が隣の色のどれかに近い: RGB の距離が 30 以下か、一番遠い隣の色までの距離の 2 割以下。
+/// アンチエイリアスの一番外側・内側の画素 (背景や線の色にごく近い色) は、斜めにつなぐと長く細い成分になる
+fn near_any(c: [u8; 3], nbr: &[u8], palette: &[[u8; 3]]) -> bool {
+    let d: Vec<f64> =
+        nbr.iter().map(|&l| (0..3).map(|k| (c[k] as f64 - palette[l as usize][k] as f64).powi(2)).sum::<f64>().sqrt()).collect();
+    let (lo, hi) = d.iter().fold((f64::MAX, 0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    lo <= 30f64.max(0.2 * hi)
 }
 
 /// 色 c が、隣の色のどれか 2 つ (a, b) を結ぶ線分の中ほど (端から 1 割より内側) の近く (a–b の距離の 1/4 以内) にあるか。
@@ -218,6 +291,25 @@ mod tests {
         let before = labels.clone();
         assert_eq!(cleanup(&mut labels, &orig, &palette, w, h, 4.0, 0.6), 0);
         assert_eq!(labels, before);
+    }
+
+    /// 白地に斜めにだけつながる幅 1px の黒い線 (階段): 上下左右では 1 画素ずつの成分だが、斜めにつないで線として残す
+    #[test]
+    fn cleanup_keeps_diagonal_thin_lines() {
+        let (w, h) = (20, 20);
+        let palette = [[255, 255, 255], [0, 0, 0]];
+        let mut labels: Vec<u8> = (0..w * h).map(|i| (i % w == i / w && (2..18).contains(&(i / w))) as u8).collect();
+        let orig: Vec<[u8; 3]> = labels.iter().map(|&l| palette[l as usize]).collect();
+        let before = labels.clone();
+        assert_eq!(cleanup(&mut labels, &orig, &palette, w, h, 4.0, 0.6), 0);
+        assert_eq!(labels, before);
+        // 孤立した 1〜2 画素の点は今まで通り消す
+        let mut dots = vec![0u8; w * h];
+        dots[3 * w + 3] = 1;
+        dots[10 * w + 10] = 1;
+        dots[11 * w + 11] = 1;
+        let orig: Vec<[u8; 3]> = dots.iter().map(|&l| palette[l as usize]).collect();
+        assert_eq!(cleanup(&mut dots, &orig, &palette, w, h, 4.0, 0.6), 3);
     }
 
     /// 白地の黒い四角の縁にある灰色の 1px のリング (アンチエイリアス): 白と黒の中間の色なので吸収する

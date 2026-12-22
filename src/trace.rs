@@ -55,8 +55,9 @@ pub fn trace_loops(mask: &[bool], w: usize, h: usize) -> Vec<Loop> {
                 while (x, y) != (sx as i32, sy as i32) {
                     verts.push((x, y));
                     let bits = out[idx(x as usize, y as usize)];
-                    // 鞍点では右折を優先 (= 斜めにだけ接する画素を別領域として扱う)
-                    let nd = [(d + 1) % 4, d, (d + 3) % 4].into_iter().find(|&c| bits & (1 << c) != 0).expect("broken boundary");
+                    // 鞍点では左折を優先 (= 斜めにだけ接する画素を 1 つの領域としてつなぐ)。
+                    // 右折を優先すると、斜めにだけつながる 1px の線が 1 画素ずつの輪郭に分かれ、小さい輪郭として捨てられる
+                    let nd = [(d + 3) % 4, d, (d + 1) % 4].into_iter().find(|&c| bits & (1 << c) != 0).expect("broken boundary");
                     out[idx(x as usize, y as usize)] &= !(1 << nd);
                     d = nd;
                     x += DIRS[d].0;
@@ -74,4 +75,26 @@ pub fn trace_loops(mask: &[bool], w: usize, h: usize) -> Vec<Loop> {
         }
     }
     loops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 斜めにだけ接する画素 (1px の斜めの線) は 1 つの輪郭になる。面積は画素の数
+    #[test]
+    fn joins_diagonal_pixels() {
+        let (w, h) = (8, 8);
+        let mask: Vec<bool> = (0..w * h).map(|i| i % w == i / w && (1..7).contains(&(i / w))).collect();
+        let loops = trace_loops(&mask, w, h);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].area, 6.0);
+        // 斜めに接する 2 画素は 1 つの輪郭 (面積 2)、離れた画素は別 (面積 1)
+        let mut m = vec![false; w * h];
+        m[2 * w + 2] = true;
+        m[3 * w + 3] = true;
+        m[2 * w + 5] = true; // 離れた画素は別
+        let loops = trace_loops(&m, w, h);
+        assert_eq!(loops.iter().map(|l| l.area).collect::<Vec<_>>(), vec![2.0, 1.0]);
+    }
 }
