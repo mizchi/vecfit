@@ -6,6 +6,7 @@ mod segment;
 mod tests;
 mod text;
 mod truth;
+mod veil;
 use segment::Class;
 use std::path::PathBuf;
 

@@ -41,6 +41,8 @@ const WHITE: f64 = 244.0;
 const BLACK: f64 = 20.0;
 /// 細い線で切り離された面を探しに行く距離 [px]
 const CUT_REACH: f64 = 16.0;
+/// 透ける面のうち、すでに図形になっている割合がこれ以上なら、そのままにする
+const VEIL_KNOWN: f64 = 0.8;
 /// 縁のにじみとみなす厚みの半分 [px]
 const FRINGE: f64 = 4.0;
 /// 写真とみなす塊の、一番厚い所の厚みの半分の下限 [px]。JPEG は縁から 1 ブロック (色差は 16px) の帯が荒れる
@@ -120,10 +122,26 @@ fn is_veil(z: &Zone, share: f64, neat: bool) -> bool {
 
 pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
     let n = w * h;
-    let zones: Zones = flat::zones(px, w, h);
-    let mut graphic: Vec<bool> = zones.list.iter().map(|z| is_graphic(z, w, h)).collect();
-    drop_sky(&zones, &mut graphic, n);
-    join_cut(&zones, &mut graphic, w, h);
+    let (mut zones, mut graphic) = fills(px, w, h, &[]);
+    // 写真に重ねた透ける面のうち、まだ図形になっていないものは、1 色に塗り直してから、ほかの塗りと同じように扱う
+    let mut veils = super::veil::find(px, w, h);
+    veils.retain(|m| {
+        let known = m.iter().filter(|&&i| zones.id[i] != NONE && graphic[zones.id[i] as usize]).count();
+        (known as f64) < VEIL_KNOWN * m.len() as f64
+    });
+    let mut flattened = Vec::new();
+    if !veils.is_empty() {
+        flattened = px.to_vec();
+        let mut veil = vec![false; n];
+        for m in &veils {
+            let c = text::median_color(px, m);
+            for &i in m {
+                (flattened[i], veil[i]) = (c, true);
+            }
+        }
+        (zones, graphic) = fills(&flattened, w, h, &veil);
+    }
+    let px = if veils.is_empty() { px } else { &flattened };
     let lines = text::detect(px, w, h, &zones, &graphic);
     let mut ink = vec![false; n];
     let mut ground = vec![false; n];
@@ -178,6 +196,15 @@ pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
     Segmented { class, lines }
 }
 
+/// 平らな面と、それぞれが図形の塗りか
+fn fills(px: &[[u8; 3]], w: usize, h: usize, veil: &[bool]) -> (Zones, Vec<bool>) {
+    let zones = flat::zones(px, w, h, veil);
+    let mut graphic: Vec<bool> = zones.list.iter().map(|z| z.veil || is_graphic(z, w, h)).collect();
+    drop_sky(&zones, &mut graphic, w * h);
+    join_cut(&zones, &mut graphic, w, h);
+    (zones, graphic)
+}
+
 /// 狭い勾配の面のうち、色の近い、図形でない面がそばにあるものは、図形から外す。
 /// 写真の空が手前の物で区切られると、小さい方は 1 つの勾配で表せてしまうことがある
 fn drop_sky(zones: &Zones, graphic: &mut [bool], n: usize) {
@@ -210,8 +237,9 @@ fn join_cut(zones: &Zones, graphic: &mut [bool], w: usize, h: usize) {
     let cut: Vec<(usize, usize)> = (0..zs.len())
         .filter(|&k| !graphic[k] && zs[k].area >= 1500 && (is_band(&zs[k]) || is_block(&zs[k])))
         .filter_map(|k| {
-            let of = (0..zs.len())
-                .filter(|&g| graphic[g] && zs[g].area > zs[k].area && zs[g].area as f64 >= WIDE * n as f64 && like(&zs[k], &zs[g]));
+            let of = (0..zs.len()).filter(|&g| {
+                graphic[g] && !zs[g].veil && zs[g].area > zs[k].area && zs[g].area as f64 >= WIDE * n as f64 && like(&zs[k], &zs[g])
+            });
             of.max_by_key(|&g| zs[g].area).map(|g| (k, g))
         })
         .collect();

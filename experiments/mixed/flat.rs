@@ -78,6 +78,8 @@ pub struct Zone {
     pub fill: f64,
     /// 外側の輪郭のうち、画像の外周に沿っていない長さの割合 (outline)。TURNS_MIN より狭い面は 0
     pub free: f64,
+    /// 透ける面 (veil.rs) か
+    pub veil: bool,
 }
 
 pub struct Zones {
@@ -120,7 +122,10 @@ pub fn neighbors(i: usize, w: usize, h: usize) -> impl Iterator<Item = usize> {
 /// 2. 核から GROW px まで、出発点の核の色に近い画素へ広げる (アンチエイリアスの外側と、JPEG のリンギングを取り込む)。
 ///    広げた先で触れた、色の近い面は 1 つにまとめる
 /// 3. 面ごとに特徴量を測る。揺らぎは核だけで、縁は広げた後の形で測る
-pub fn zones(px: &[[u8; 3]], w: usize, h: usize) -> Zones {
+///
+/// veil は、1 色に塗り直した透ける面の画素 (無ければ空)。色が近くても、ほかの面とはまとめない
+pub fn zones(px: &[[u8; 3]], w: usize, h: usize, veil: &[bool]) -> Zones {
+    let veiled = |i: usize| !veil.is_empty() && veil[i];
     let r3 = range3(px, w, h);
     let core = |i: usize| r3[i] <= TAU;
     let mut id = vec![NONE; w * h];
@@ -134,7 +139,7 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize) -> Zones {
         stack.push(s);
         while let Some(i) = stack.pop() {
             for j in neighbors(i, w, h) {
-                if core(j) && id[j] == NONE {
+                if core(j) && id[j] == NONE && veiled(i) == veiled(j) {
                     id[j] = n;
                     stack.push(j);
                 }
@@ -160,6 +165,7 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize) -> Zones {
             id[i] = NONE;
         }
     }
+    let special: Vec<bool> = cores.iter().map(|m| veiled(m[0])).collect();
     // まとめた面の種類 (単色か)。単色の面とそうでない面が、小さい核を介してつながるのも防ぐ
     let mut kind = solid;
     let mut parent: Vec<u32> = (0..n).collect();
@@ -170,7 +176,7 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize) -> Zones {
         for &i in &front {
             for j in neighbors(i, w, h) {
                 if id[j] == NONE {
-                    if cdiff(px[j], from[i]) <= GROW_DIFF {
+                    if cdiff(px[j], from[i]) <= GROW_DIFF && (special[id[i] as usize] || !veiled(j)) {
                         id[j] = id[i];
                         from[j] = from[i];
                         next.push(j);
@@ -181,7 +187,8 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize) -> Zones {
                     let (ca, cb) = (base[a as usize], base[b as usize]);
                     let limit = if ca.is_some() && cb.is_some() { SAME } else { JOIN_DIFF };
                     let close = cdiff(ca.unwrap_or(from[i]), cb.unwrap_or(from[j])) <= limit;
-                    if a != b && close && ka.is_none_or(|x| kb.is_none_or(|y| x == y)) {
+                    let apart = special[a as usize] != special[b as usize];
+                    if a != b && !apart && close && ka.is_none_or(|x| kb.is_none_or(|y| x == y)) {
                         parent[a.max(b) as usize] = a.min(b);
                         kind[a.min(b) as usize] = ka.or(kb);
                         base[a.min(b) as usize] = ca.or(cb);
@@ -224,7 +231,7 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize) -> Zones {
             }
             let seeds: Vec<usize> = m.iter().copied().filter(|&i| core(i)).collect();
             let (turns, fill, free) = if m.len() >= TURNS_MIN { outline(m, w, h) } else { (0.0, 0.0, 0.0) };
-            Zone { area: m.len(), turns, fill, free, ..describe(px, &r3, &seeds, w, edge, crisp) }
+            Zone { area: m.len(), turns, fill, free, veil: veiled(seeds[0]), ..describe(px, &r3, &seeds, w, edge, crisp) }
         })
         .collect();
     Zones { id, list }
@@ -253,6 +260,7 @@ fn describe(px: &[[u8; 3]], r3: &[u8], m: &[usize], w: usize, edge: usize, crisp
         turns: 0.0,
         fill: 0.0,
         free: 0.0,
+        veil: false,
     }
 }
 
@@ -287,6 +295,17 @@ fn outline(m: &[usize], w: usize, h: usize) -> (f64, f64, f64) {
     let on = |i: usize| m.iter().filter(|&&j| [j % w, w - 1 - j % w, j / w, h - 1 - j / w][i] == 0).count();
     let rim: usize = (0..4).map(on).sum();
     (turns, mask.iter().filter(|v| **v).count() as f64 / (iw * ih) as f64, 1.0 - rim as f64 / edge.max(1) as f64)
+}
+
+/// 画像の外周からつながらない所を、すべて塗る
+pub fn fill_inside(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
+    let bw = w + 2;
+    let mut m = vec![false; bw * (h + 2)];
+    for y in 0..h {
+        m[(y + 1) * bw + 1..(y + 1) * bw + 1 + w].copy_from_slice(&mask[y * w..(y + 1) * w]);
+    }
+    let m = fill_holes(&m, bw, h + 2);
+    (0..h).flat_map(|y| m[(y + 1) * bw + 1..(y + 1) * bw + 1 + w].to_vec()).collect()
 }
 
 /// 左上の画素 (塗られていない) からつながらない所を、すべて塗る
