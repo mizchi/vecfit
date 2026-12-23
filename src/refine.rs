@@ -347,11 +347,6 @@ fn unit_rgb(u: &[f32; 256], c: &[u8]) -> [f32; 3] {
     [u[c[0] as usize], u[c[1] as usize], u[c[2] as usize]]
 }
 
-fn to_f32(px: &[[u8; 3]]) -> Vec<[f32; 3]> {
-    let u = &*UNIT;
-    px.iter().map(|c| c.map(|v| u[v as usize])).collect()
-}
-
 impl Ctx<'_> {
     pub fn svg(&self, m: &Model, prec: u32) -> String {
         crate::to_svg(&m.to_layers(), self.w, self.h, prec, self.tol)
@@ -417,7 +412,10 @@ impl Ctx<'_> {
         let svg = crate::svg_of(&lps, self.w, self.h);
         let pm = crate::raster::draw(&lps, (0, 0, self.w as u32, self.h as u32));
         let out: Vec<[u8; 3]> = pm.data().chunks(4).map(|c| [c[0], c[1], c[2]]).collect();
-        let sse = self.sse(&to_f32(&out));
+        // 画素を f32 にしてから sse で測るのと同じ値 (f32 の配列を作らずに)
+        let u = &*UNIT;
+        let sse: f64 =
+            out.iter().zip(self.target).map(|(o, t)| (0..3).map(|c| ((u[o[c] as usize] - t[c]) as f64).powi(2)).sum::<f64>()).sum();
         (sse + lambda * svg.len() as f64, sse, svg.len(), out)
     }
 }

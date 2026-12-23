@@ -5,6 +5,7 @@
 //! ここでも同じ d の文字列を同じ手順で読み、同じ tiny-skia の呼び出しで描くので、画素は同じになる。
 //! 速くなるのは、XML・属性・スタイルの読み込みを省くことと、読んだパスと線の輪郭を d の文字列ごとに覚えておくこと
 //! (局所最適化では、動かさない図形・線の d は反復の間で変わらない)。
+//! また、同じ矩形に前回描いた命令を覚えておき、前から同じ命令が続く所までは、そのとき覚えた画素から描き始める (draw)。
 
 use crate::LayerPaths;
 use resvg::tiny_skia as sk;
@@ -90,55 +91,124 @@ fn stroke_of(wd: &str) -> sk::Stroke {
     sk::Stroke { width, miter_limit: 4.0, line_cap: sk::LineCap::Round, line_join: sk::LineJoin::Round, dash: None }
 }
 
-/// viewBox が 0 0 w h の SVG のうち、矩形 (x0, y0, 幅, 高さ) の画素を白背景に描く (try_render_rect と同じ画素)
-pub fn draw(lps: &[LayerPaths], (x0, y0, rw, rh): (u32, u32, u32, u32)) -> sk::Pixmap {
+/// 描く命令 1 つ: (塗りなら None、線なら太さの文字列, 色, d)
+type Op<'a> = (Option<&'a str>, [u8; 3], &'a str);
+
+/// ある矩形に前回描いた命令と、いくつかの命令を描き終えた時点の画素 (命令の番号の昇順)
+struct Prefix {
+    rect: (u32, u32, u32, u32),
+    ops: Vec<(Option<String>, [u8; 3], String)>,
+    snaps: Vec<(usize, Vec<u8>)>,
+}
+
+/// 矩形ごとに覚える数
+const PREFIX_MAX: usize = 6;
+/// 1 つの矩形で覚える画素の量の上限 (バイト)。超えたら、その先は覚えない
+const PREFIX_BYTES: usize = 8 << 20;
+
+thread_local! {
+    /// 最近描いた矩形 (新しい順)
+    static PREFIXES: RefCell<Vec<Prefix>> = const { RefCell::new(Vec::new()) };
+}
+
+/// viewBox が 0 0 w h の SVG のうち、矩形 (x0, y0, 幅, 高さ) の画素を白背景に描く (try_render_rect と同じ画素)。
+///
+/// 描く命令 (塗り・線) を順に重ねるだけなので、ある命令を描いた後の画素は、矩形とそこまでの命令だけで決まる。
+/// そこで、同じ矩形に前回描いたときの命令と、いくつかの時点の画素を覚えておき、前から同じ命令が続く所までは覚えた画素を使い、
+/// その先だけを描く (局所最適化では、動かす図形より下のレイヤは反復の間で変わらない)。
+/// 画素を覚えるのは、前回と食い違った命令の直前だけ (次もそこで食い違うことが多い。ほかの時点の写しは取らない)
+pub fn draw(lps: &[LayerPaths], rect: (u32, u32, u32, u32)) -> sk::Pixmap {
+    let (x0, y0, rw, rh) = rect;
+    let ops: Vec<Op> = lps
+        .iter()
+        .flat_map(|l| {
+            let fill = l.fill.as_deref().map(|d| (None, l.color, d));
+            fill.into_iter().chain(l.strokes.iter().map(|(wd, d)| (Some(wd.as_str()), l.color, d.as_str())))
+        })
+        .collect();
     let mut pm = sk::Pixmap::new(rw, rh).unwrap();
-    pm.fill(sk::Color::WHITE);
     // try_render_rect と同じ変換 (拡大率は w / w = 1 で、平行移動だけ)
     let tf = sk::Transform::from_translate(-(x0 as f32), -(y0 as f32));
-    CACHE.with_borrow_mut(|c| {
-        if c.paths.len() + c.outlines.len() > CACHE_MAX {
-            c.paths.clear();
-            c.outlines.clear();
-        }
-        for l in lps {
-            let mut paint = sk::Paint::default();
-            paint.set_color_rgba8(l.color[0], l.color[1], l.color[2], 255);
-            if let Some(d) = &l.fill {
-                let path = c.paths.entry(d.clone()).or_insert_with(|| parse_d(d));
-                // resvg の fill_path: 幅か高さが 0 のパスは描かない
-                if let Some(path) = path.as_ref().filter(|p| p.bounds().width() != 0.0 && p.bounds().height() != 0.0) {
-                    match int_rect(path) {
-                        // 背景の全面の長方形など。4×4 の標本で塗らずに、中の画素を埋める
-                        Some(r) => fill_int_rect(&mut pm, r, (tf.tx, tf.ty), l.color),
-                        None => pm.fill_path(path, &paint, sk::FillRule::Winding, tf, None),
-                    }
+    PREFIXES.with_borrow_mut(|prefixes| {
+        // 同じ矩形のうち、前から同じ命令が最も長く続くものを使う (全面の描画は、桁数の違う 2 種類の呼び出しが交互に来る)
+        let common = |p: &Prefix| p.ops.iter().zip(&ops).take_while(|(a, b)| a.0.as_deref() == b.0 && a.1 == b.1 && a.2 == b.2).count();
+        let best = prefixes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.rect == rect)
+            .map(|(k, p)| (common(p), k))
+            .max_by_key(|&(n, k)| (n, usize::MAX - k));
+        let (same, mut pre) = match best {
+            Some((n, k)) if n > 0 => (n, prefixes.remove(k)),
+            _ => (0, Prefix { rect, ops: Vec::new(), snaps: Vec::new() }),
+        };
+        pre.ops.truncate(same);
+        pre.snaps.retain(|(k, _)| *k < same);
+        let start = match pre.snaps.last() {
+            Some((k, px)) => {
+                pm.data_mut().copy_from_slice(px);
+                k + 1
+            }
+            None => {
+                pm.fill(sk::Color::WHITE);
+                0
+            }
+        };
+        let room = pre.snaps.len() * pm.data().len() < PREFIX_BYTES;
+        CACHE.with_borrow_mut(|c| {
+            if c.paths.len() + c.outlines.len() > CACHE_MAX {
+                c.paths.clear();
+                c.outlines.clear();
+            }
+            for (k, op) in ops.iter().enumerate().skip(start) {
+                draw_op(&mut pm, c, *op, tf);
+                if k + 1 == same && room {
+                    pre.snaps.push((k, pm.data().to_vec()));
                 }
             }
-            for (wd, d) in &l.strokes {
-                let stroke = stroke_of(wd);
-                if stroke.width <= 1.0 {
-                    // 1px 以下は tiny-skia が輪郭を作らずに描く (hairline)。そのまま呼ぶ
-                    let path = c.paths.entry(d.clone()).or_insert_with(|| parse_d(d));
-                    if let Some(path) = path {
-                        pm.stroke_path(path, &paint, &stroke, tf, None);
-                    }
-                    continue;
-                }
-                // stroke_path は、平行移動だけの変換では、輪郭 (path.stroke(stroke, 1.0)) を作って nonzero で塗る
-                let key = (wd.clone(), d.clone());
-                if !c.outlines.contains_key(&key) {
-                    let path = c.paths.entry(d.clone()).or_insert_with(|| parse_d(d));
-                    let outline = path.as_ref().and_then(|p| p.stroke(&stroke, 1.0));
-                    c.outlines.insert(key.clone(), outline);
-                }
-                if let Some(outline) = &c.outlines[&key] {
-                    pm.fill_path(outline, &paint, sk::FillRule::Winding, tf, None);
-                }
-            }
-        }
+        });
+        pre.ops.extend(ops[same..].iter().map(|op| (op.0.map(str::to_string), op.1, op.2.to_string())));
+        prefixes.insert(0, pre);
+        prefixes.truncate(PREFIX_MAX);
     });
     pm
+}
+
+/// 命令 1 つを描く (resvg と同じ呼び出し)
+fn draw_op(pm: &mut sk::Pixmap, c: &mut Cache, (wd, color, d): Op, tf: sk::Transform) {
+    let mut paint = sk::Paint::default();
+    paint.set_color_rgba8(color[0], color[1], color[2], 255);
+    let Some(wd) = wd else {
+        let path = c.paths.entry(d.to_string()).or_insert_with(|| parse_d(d));
+        // resvg の fill_path: 幅か高さが 0 のパスは描かない
+        if let Some(path) = path.as_ref().filter(|p| p.bounds().width() != 0.0 && p.bounds().height() != 0.0) {
+            match int_rect(path) {
+                // 背景の全面の長方形など。4×4 の標本で塗らずに、中の画素を埋める
+                Some(r) => fill_int_rect(pm, r, (tf.tx, tf.ty), color),
+                None => pm.fill_path(path, &paint, sk::FillRule::Winding, tf, None),
+            }
+        }
+        return;
+    };
+    let stroke = stroke_of(wd);
+    if stroke.width <= 1.0 {
+        // 1px 以下は tiny-skia が輪郭を作らずに描く (hairline)。そのまま呼ぶ
+        let path = c.paths.entry(d.to_string()).or_insert_with(|| parse_d(d));
+        if let Some(path) = path {
+            pm.stroke_path(path, &paint, &stroke, tf, None);
+        }
+        return;
+    }
+    // stroke_path は、平行移動だけの変換では、輪郭 (path.stroke(stroke, 1.0)) を作って nonzero で塗る
+    let key = (wd.to_string(), d.to_string());
+    if !c.outlines.contains_key(&key) {
+        let path = c.paths.entry(d.to_string()).or_insert_with(|| parse_d(d));
+        let outline = path.as_ref().and_then(|p| p.stroke(&stroke, 1.0));
+        c.outlines.insert(key.clone(), outline);
+    }
+    if let Some(outline) = &c.outlines[&key] {
+        pm.fill_path(outline, &paint, sk::FillRule::Winding, tf, None);
+    }
 }
 
 #[cfg(test)]
@@ -180,6 +250,29 @@ mod tests {
             // 2 回目は覚えたパスで描く
             let again: Vec<[u8; 3]> = draw(&lps, rect).data().chunks(4).map(|c| [c[0], c[1], c[2]]).collect();
             assert_eq!(want, again, "{rect:?}");
+        }
+        // 前回と途中まで同じ命令を続けて描く (覚えた画素から続きを描く) ときも、resvg と同じ画素になる。
+        // 後ろだけ変える・前だけ変える・増やす・減らす・線の太さだけ変える
+        let mut variants = vec![lps.clone()];
+        let mut v = lps.clone();
+        v.last_mut().unwrap().fill = Some("M28 5a7 5 20 1 0 1 0z".into());
+        variants.push(v.clone());
+        v[0].fill = Some("M1 1h30v30h-30z".into());
+        variants.push(v.clone());
+        v.push(LayerPaths { color: [5, 5, 5], fill: None, strokes: vec![("1.5".into(), "M3 3L30 20".into())] });
+        variants.push(v.clone());
+        v.last_mut().unwrap().strokes[0].0 = "2".into();
+        variants.push(v.clone());
+        v.truncate(3);
+        variants.push(v.clone());
+        variants.push(lps.clone());
+        for rect in [(0, 0, w, h), (3, 5, 17, 11)] {
+            for v in &variants {
+                let svg = crate::svg_of(v, w as usize, h as usize);
+                let want = crate::try_render_rect(&svg, w, h, rect).unwrap();
+                let got: Vec<[u8; 3]> = draw(v, rect).data().chunks(4).map(|c| [c[0], c[1], c[2]]).collect();
+                assert_eq!(want, got, "{rect:?}");
+            }
         }
     }
 }

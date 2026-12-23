@@ -360,6 +360,7 @@ fn to_svg(layers: &[Layer], w: usize, h: usize, prec: u32, tol: f64) -> String {
 
 /// レイヤ 1 つ分の書き出し: 塗りの path の d と、太さごとの線の (太さ, d)。
 /// SVG の文字列 (svg_of) と、それを読まずに同じ画素を描くもの (raster::draw) の両方がこれを使う
+#[derive(Clone)]
 pub struct LayerPaths {
     pub color: [u8; 3],
     pub fill: Option<String>,
