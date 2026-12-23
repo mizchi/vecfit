@@ -6,7 +6,7 @@
 //! - 図形と文字: 写真の所を透明にして vecfit でベクタ化したときの、色数・区間の数・バイト数・元の画像との色の差
 
 use super::flat;
-use super::segment::{self, Class, Segmented};
+use super::segment::{Class, Segmented};
 use super::text::{self, Line};
 use std::path::{Path, PathBuf};
 
@@ -260,11 +260,11 @@ fn write_part(path: &Path, px: &[[u8; 3]], keep: impl Fn(usize) -> bool, w: usiz
     image::save_buffer(path, &buf, w as u32, h as u32, image::ColorType::Rgba8).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
-pub fn run(images: &[PathBuf], out_dir: Option<&Path>, k: usize, threads: usize) {
+pub fn run(images: &[PathBuf], out_dir: Option<&Path>, k: usize, model: Option<&super::model::Model>, threads: usize) {
     let names = super::out_names(images);
     let rows = crate::par_map(images.len(), threads, |i| {
         let (px, w, h) = crate::read_image(&images[i]);
-        let s = segment::segment(&px, w, h);
+        let s = super::split(&px, w, h, model);
         let r = measure(&px, w, h, &s, k);
         if let Some(d) = out_dir {
             let d = d.join(&names[i]);
