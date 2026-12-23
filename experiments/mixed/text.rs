@@ -229,6 +229,11 @@ fn median(mut v: Vec<f64>) -> f64 {
     v.get(v.len() / 2).copied().unwrap_or(0.0)
 }
 
+/// 高さ (高い方) がこのとき、同じ行につなぐ隙間の上限 [px]
+fn max_gap(height: f64) -> f64 {
+    0.7 * height + 1.0
+}
+
 /// a と b を同じ行につなぐか (枠は行の向きを x にそろえたもの)
 fn linked(a: &Comp, b: &Comp, vertical: bool) -> bool {
     let (p, q) = (a.frame(vertical), b.frame(vertical));
@@ -236,7 +241,7 @@ fn linked(a: &Comp, b: &Comp, vertical: bool) -> bool {
     let (hi, lo) = (ha.max(hb) as f64, ha.min(hb) as f64);
     let gap = (p[0].max(q[0]) - p[2].min(q[2])) as f64;
     let over = (p[3].min(q[3]) - p[1].max(q[1]) + 1) as f64;
-    gap <= 0.7 * hi + 1.0
+    gap <= max_gap(hi)
         && lo >= 0.35 * hi
         && over >= 0.6 * lo
         && cdiff(a.color, b.color) <= 40
@@ -293,12 +298,12 @@ fn groups(cs: &[Comp], vertical: bool) -> Vec<Vec<usize>> {
     let main = |c: &Comp| !c.used && c.w().max(c.h()) >= 5;
     let mut order: Vec<usize> = (0..cs.len()).filter(|&i| main(&cs[i])).collect();
     order.sort_by_key(|&i| cs[i].frame(vertical)[0]);
-    let longest = order.iter().map(|&i| cs[i].frame(vertical)[2] - cs[i].frame(vertical)[0]).max().unwrap_or(0);
+    let tallest = order.iter().map(|&i| cs[i].frame(vertical)).map(|f| f[3] - f[1] + 1).max().unwrap_or(0);
     for (n, &i) in order.iter().enumerate() {
         let fi = cs[i].frame(vertical);
         for &j in &order[n + 1..] {
-            // 高さは長い辺の上限を超えないので、これより離れたものはつながらない
-            if cs[j].frame(vertical)[0] > fi[2] + longest.max(8) {
+            // 一番背の高いものとでもつながらない距離。並びは手前の端の順なので、この先も全部遠い
+            if (cs[j].frame(vertical)[0] - fi[2]) as f64 > max_gap(tallest as f64) {
                 break;
             }
             if linked(&cs[i], &cs[j], vertical) {

@@ -33,8 +33,12 @@ fn fill(px: &mut Px, [x0, y0, x1, y1]: [usize; 4], mut f: impl FnMut(usize, usiz
 
 /// 文字の代わり: 太さ 3px の「E」に似た形を n 個並べる (1 文字 12×20px、間隔 4px)
 fn letters(px: &mut Px, x0: usize, y0: usize, n: usize, c: [u8; 3]) {
+    letters_every(px, x0, y0, n, 16, c);
+}
+
+fn letters_every(px: &mut Px, x0: usize, y0: usize, n: usize, step: usize, c: [u8; 3]) {
     for k in 0..n {
-        let x = x0 + 16 * k;
+        let x = x0 + step * k;
         fill(px, [x, y0, x + 3, y0 + 20], |_, _| c);
         for y in [y0, y0 + 8, y0 + 17] {
             fill(px, [x, y, x + 12, y + 3], |_, _| c);
@@ -147,6 +151,77 @@ fn blown_out_area_is_not_graphic() {
         if inside { [v, 252, v] } else { [110, 120, 90].map(|c| c + (rng.f64() * 30.0) as u8) }
     });
     assert!(segment(&px, W, H).class.iter().all(|&c| c != Class::Graphic));
+}
+
+/// 輪郭の複雑さは外側だけで測る: 紙面に、縁の入り組んだ写真がいくつ載っていても、紙面は長方形
+#[test]
+fn holes_do_not_make_the_outline_complex() {
+    let mut px = vec![[250, 246, 240]; W * H];
+    let mut photo = grainy(8);
+    for (cx, cy) in [(60.0, 60.0), (160.0, 120.0), (260.0, 180.0)] {
+        for y in 0..H {
+            for x in 0..W {
+                let (dx, dy) = (x as f64 - cx, y as f64 - cy);
+                if dx.hypot(dy) < 34.0 + 9.0 * (dy.atan2(dx) * 13.0).sin() {
+                    px[y * W + x] = photo(x, y);
+                }
+            }
+        }
+    }
+    let zones = super::flat::zones(&px, W, H).list;
+    let page = zones.iter().max_by_key(|z| z.area).unwrap();
+    assert!(page.turns <= 1.0, "{page:?}");
+}
+
+/// 端まで敷いた、透ける (12%) 白い面は、下の写真の濃淡が見えていても図形。
+/// 同じ形でも、ほぼ黒の暗がりは写真のまま
+#[test]
+fn straight_sheet_is_graphic_unless_crushed_black() {
+    for (over, want) in [([255.0; 3], Class::Graphic), ([0.0; 3], Class::Photo)] {
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], |x, y| {
+            let (x, y) = (x as f64, y as f64);
+            [130.0 + 100.0 * (x / 40.0).sin(), 130.0 + 100.0 * (y / 33.0).sin(), 120.0 + 90.0 * ((x + y) / 50.0).cos()].map(|v| v as u8)
+        });
+        let below = px.clone();
+        let a = if want == Class::Graphic { 0.88 } else { 0.94 };
+        fill(&mut px, [0, 140, W, H], |x, y| std::array::from_fn(|c| (a * over[c] + (1.0 - a) * below[y * W + x][c] as f64) as u8));
+        assert!(share(&segment(&px, W, H).class, [0, 146, W, H], want) > 0.99, "{want:?}");
+    }
+}
+
+/// ごく緩い勾配 (JPEG では広い段になる) は、小さな区画では単色に見えるが、端の色を切り離さない
+#[test]
+fn gentle_gradient_stays_whole() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], |x, _| [16, 24, 32].map(|v| v + 3 * (x / 54) as u8));
+    assert_eq!(super::flat::zones(&px, W, H).list.iter().map(|z| z.area).collect::<Vec<_>>(), [W * H]);
+}
+
+/// 縦長の文字が、文字の幅より広く空いていても 1 行につながる (上限は高さの 0.7 倍)
+#[test]
+fn wide_spaced_tall_letters_are_one_line() {
+    for transpose in [false, true] {
+        let mut px = vec![[255; 3]; W * H];
+        letters_every(&mut px, 30, 60, 2, 12 + 14, [20, 20, 20]);
+        if transpose {
+            let src = px.clone();
+            fill(&mut px, [0, 0, H, H], |x, y| src[x * W + y]);
+        }
+        let lines = segment(&px, W, H).lines;
+        let want = if transpose { [60, 30, 79, 67] } else { [30, 60, 67, 79] };
+        assert_eq!(lines.iter().map(|l| l.bbox).collect::<Vec<_>>(), [want]);
+    }
+}
+
+#[test]
+fn output_names_do_not_collide() {
+    let names = |f: &[&str]| super::out_names(&f.iter().map(std::path::PathBuf::from).collect::<Vec<_>>());
+    assert_eq!(names(&["x/a.png", "x/a.jpg"]), ["a_png", "a_jpg"]);
+    assert_eq!(names(&["x/a.png", "y/a.png", "z/a.png"]), ["a_png", "a_png-2", "a_png-3"]);
+    assert_eq!(names(&["a.b.png", "a_b.png"]), ["a_b_png", "a_b_png-2"]);
+    // 番号を付けた名前と同じ名前の画像があるとき
+    assert_eq!(names(&["x/a", "y/a", "a-2"]), ["a", "a-3", "a-2"]);
 }
 
 #[test]

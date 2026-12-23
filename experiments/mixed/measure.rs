@@ -156,8 +156,8 @@ fn vectorize(px: &[[u8; 3]], w: usize, h: usize, s: &Segmented, k: usize) -> Vec
     colors.sort_by_key(|c| std::cmp::Reverse(c.1));
     let [a, b] = groups;
     let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}"><g id="graphic">{a}</g><g id="text">{b}</g></svg>"#);
-    // 写真の縁の画素は、透明な所と混ざるので比べない
-    let photo: Vec<bool> = labels.iter().map(|&l| l == 0).collect();
+    // 写真の縁の画素は、透明な所と混ざるので比べない。掃除で写真のラベルに吸収された図形の画素は、描けなかった分として数える
+    let photo: Vec<bool> = class.iter().map(|&c| c == Class::Photo).collect();
     let far = crate::eval::distance_to(&photo, w, h);
     let inner: Vec<usize> = (0..w * h).filter(|&i| far.as_ref().is_none_or(|d| d[i] > 1.5)).collect();
     let de = (!inner.is_empty()).then(|| {
@@ -242,12 +242,13 @@ fn write_part(path: &Path, px: &[[u8; 3]], class: &[Class], keep: Class, w: usiz
 }
 
 pub fn run(images: &[PathBuf], out_dir: Option<&Path>, k: usize, threads: usize) {
+    let names = super::out_names(images);
     let rows = crate::par_map(images.len(), threads, |i| {
         let (px, w, h) = crate::read_image(&images[i]);
         let s = segment::segment(&px, w, h);
         let r = measure(&px, w, h, &s, k);
         if let Some(d) = out_dir {
-            let d = d.join(super::out_name(&images[i]));
+            let d = d.join(&names[i]);
             std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display()));
             for (name, c) in [("photo", Class::Photo), ("graphic", Class::Graphic), ("text", Class::Text)] {
                 write_part(&d.join(format!("{name}.png")), &px, &s.class, c, w, h);

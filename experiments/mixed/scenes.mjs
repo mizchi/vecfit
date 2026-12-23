@@ -1,15 +1,15 @@
 // 写真・図形・文字が混ざった評価用の画像を、正解つきで作る。
 //
-//   node experiments/mixed/scenes.mjs [出力先 = data/mixed] [split ごとの枚数 = 24]
+//   node experiments/mixed/scenes.mjs [出力先 = data/mixed] [split ごとの枚数 = 24 (test はその倍)]
 //
 // HTML のレイアウトを Chromium (Playwright) で描き、PNG と JPEG (q=80) で保存する。
 // 同じレイアウトを、写真 = 赤・図形 = 緑・文字 = 青で塗り直したものを正解にする (影と半透明の幕は消し、その下のものの種類とする)。
 // 文字の行の枠 (x y 幅 高さ) は、描いた文字の枠を DOM から取る。
 //
-// 出力: <出力先>/<dev|dev2|dev3|test>/NN-<レイアウト>.{png,jpg,truth.png,lines.tsv}
+// 出力: <出力先>/<dev|dev2|…|dev5|test>/NN-<レイアウト>.{png,jpg,truth.png,lines.tsv}
 // 写真は COCO val2017 のうち CC BY 2.0 と「No known copyright restrictions」のもの (photos.tsv に出典)。
-// dev・dev2・dev3 は手法の調整用、test は評価用。写真・レイアウトの一部・字体を分けてある。
-// dev2 と dev3 は、初めは評価用だった (README の「結果」)。
+// dev〜dev5 は手法の調整用、test は評価用。写真・レイアウトの一部・字体を分けてある。
+// dev2〜dev5 は、初めは評価用だった (README の「結果」)。
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,7 +49,9 @@ const FONTS = {
   dev: ["'IPAPGothic'", "'Liberation Sans', 'IPAPGothic'", "'DejaVu Sans', 'WenQuanYi Zen Hei'", "'Liberation Serif', 'IPAPGothic'"],
   dev2: ["'WenQuanYi Zen Hei'", "'Open Sans', 'Lato', 'WenQuanYi Zen Hei'", "'FreeSans', 'IPAGothic'", "'FreeSerif', 'IPAGothic'"],
   dev3: ["'Inter', 'IPAGothic'", "'Caladea', 'IPAPGothic'", "'Carlito', 'WenQuanYi Zen Hei'", "'Unifont'", "'DejaVu Serif', 'IPAGothic'"],
-  test: ["'Bitstream Charter', 'IPAPGothic'", "'Inter', 'WenQuanYi Zen Hei'", "'Liberation Sans', 'IPAGothic'", "'Lato', 'Carlito', 'IPAPGothic'", "'FreeSans', 'WenQuanYi Zen Hei'"],
+  dev4: ["'Bitstream Charter', 'IPAPGothic'", "'Inter', 'WenQuanYi Zen Hei'", "'Liberation Sans', 'IPAGothic'", "'Lato', 'Carlito', 'IPAPGothic'", "'FreeSans', 'WenQuanYi Zen Hei'"],
+  dev5: ["'Loma', 'WenQuanYi Zen Hei'", "'Inter Display', 'IPAPGothic'", "'JetBrains Mono', 'IPAGothic'", "'Courier 10 Pitch', 'WenQuanYi Zen Hei'", "'FreeSerif', 'IPAPGothic'"],
+  test: ["'Liberation Serif', 'IPAGothic'", "'DejaVu Sans', 'IPAPGothic'", "'Carlito', 'IPAGothic'", "'Inter', 'IPAPGothic'", "'Caladea', 'WenQuanYi Zen Hei'", "'Liberation Mono', 'IPAPGothic'"],
 };
 const HEAD = ["高原の朝を歩く", "海辺のまちの記録", "Slow Morning", "野鳥の観察ノート", "Field Guide 2024", "冬の食卓", "町の地図をつくる", "Open Studio", "森とくらす", "旅の準備リスト", "Harvest Notes", "星を見る夜"];
 const SUB = ["標高1200mの気温と湿度を一週間はかる", "A short walk through the northern valley", "全12回・土曜の午後に開催", "みんなで調べてまとめた小さな図鑑", "Photographs and drawings, volume three", "参加は無料です。持ち物は筆記用具だけ。"];
@@ -186,7 +188,7 @@ Object.assign(LAYOUTS, {
     s += text(r.pick(HEAD) + "<br>" + r.pick(HEAD), 36, ph + 6, w - 72, r.i(28, 36), pal[0], { "font-weight": 700, "white-space": "nowrap" });
     return [w, h, s + text(r.pick(SUB), 36, h - 50, w - 72, 14, "#444", { "white-space": "nowrap" }) + badge(r, w - 120, 34, 84, pal[2], pal[2] === "#ffcf33" ? "#222" : "#fff")];
   },
-  // 縦に切った写真を並べ、下に色の違う面と数字 (test だけ)
+  // 縦に切った写真を並べ、下に色の違う面と数字 (dev〜dev3 には無い)
   strips(r, p, pal) {
     const w = 660, h = 460, n = r.i(3, 4), sw = w / n;
     let s = rect(0, 0, w, h, pal[1]);
@@ -196,12 +198,47 @@ Object.assign(LAYOUTS, {
     }
     return [w, h, s + text(r.pick(HEAD), 20, 356, w - 40, 32, "#222", { "font-weight": 700, "white-space": "nowrap" }) + text(r.pick(SUB), 20, 412, w - 40, 16, "#555", { "white-space": "nowrap" })];
   },
-  // 勾配の面に、丸く切った写真と大きな字、細い線の飾り (test だけ)
+  // 勾配の面に、丸く切った写真と大きな字、細い線の飾り (dev〜dev3 には無い)
   disc(r, p, pal) {
     const [w, h] = r.pick([[480, 660], [600, 600]]), d = w * 0.6, x = r.p(0.5) ? w - d * 0.8 : -d * 0.2;
     let s = rect(0, 0, w, h, `linear-gradient(${r.i(90, 270)}deg, ${pal[0]}, ${r.pick(["#ffffff", "#101820", pal[2]])})`) + photo(p[0], x, h * 0.3, d, d, { "border-radius": "50%" });
     s += `<svg class="graphic" style="${box(0, 0, w, h)}" viewBox="0 0 ${w} ${h}"><path d="M20 ${h - 90}H${w - 20}M20 ${h - 84}H${w - 20}" stroke="#fff" stroke-width="2" fill="none"/><circle cx="${x + d / 2}" cy="${h * 0.3 + d / 2}" r="${d / 2 + 10}" stroke="#fff" stroke-width="3" fill="none"/></svg>`;
     return [w, h, s + text(r.pick(HEAD), 22, 28, w - 44, r.i(40, 52), "#fff", { "font-weight": 700, "white-space": "nowrap", ...r.pick([{}, outline(5, "#222"), shadow(2, "rgba(0,0,0,.6)")]) }) + text(r.pick(SUB), 22, h - 66, w - 44, 17, "#fff", { "white-space": "nowrap", ...shadow(1, "rgba(0,0,0,.5)") })];
+  },
+  // 写真の上に、わずかに透ける斜めの帯と丸い写真を載せる (dev〜dev4 には無い)
+  ribbon(r, p, pal) {
+    const [w, h] = r.pick([[620, 440], [480, 640]]), y = h * r.f(0.45, 0.6), b = h * 0.24, c = r.pick([pal[0], pal[1]]), d = 130;
+    let s = photo(p[0], 0, 0, w, h) + rect(0, y - 30, w, b + 60, c, { "clip-path": `polygon(0 60px, 100% 0, 100% ${b}px, 0 100%)`, opacity: r.pick([1, 0.96, 0.92]) });
+    s += text(r.pick(HEAD), 28, y + b * 0.22, w - 56, r.i(30, 38), c === pal[0] ? "#fff" : "#222", { "font-weight": 700, "white-space": "nowrap" });
+    s += rect(w - d - 28, 20, d + 12, d + 12, "#fff", { "border-radius": "50%" }) + photo(p[1], w - d - 22, 26, d, d, { "border-radius": "50%" });
+    return [w, h, s + text(r.pick(SUB), 28, h - 40, w - 56, 16, "#fff", { "white-space": "nowrap", ...outline(3, "#222") })];
+  },
+  // 水玉の面に、少し傾けた白い縁の写真を 2 枚と、矢印・短い文を置く (dev〜dev4 には無い)
+  memo(r, p, pal) {
+    const [w, h] = r.pick([[640, 480], [520, 620]]), a = w * 0.42, y2 = h - a * 0.75 - 60;
+    let s = rect(0, 0, w, h, `radial-gradient(circle at 10px 10px, ${r.pick(["#e4e4dc", pal[2]])} 3px, transparent 3.5px) 0 0/40px 40px, ${pal[1]}`);
+    for (const [i, x, y] of [[0, 30, 90], [1, w - a - 40, y2]]) s += photo(p[i], x, y, a, a * 0.75, { border: "10px solid #fff", "box-sizing": "border-box", outline: "1px solid #ccc", transform: `rotate(${r.f(-6, 6).toFixed(1)}deg)` });
+    s += `<svg class="graphic" style="${box(0, 0, w, h)}" viewBox="0 0 ${w} ${h}"><path d="M${a + 60} ${90 + a * 0.3}Q${w * 0.72} ${90 + a * 0.2} ${w * 0.74} ${y2 - 24}m-14 -12l14 12l8 -16" stroke="${pal[0]}" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    return [w, h, s + text(r.pick(HEAD), 30, 22, w - 60, 34, pal[0], { "font-weight": 700, "white-space": "nowrap" }) + text(r.pick(BODY), 30, h - 130, w - a - 100, 14, "#333")];
+  },
+  // 写真の下側に、透ける色付きの面を端まで敷く (test だけ)
+  sheet(r, p, pal) {
+    const [w, h] = r.pick([[640, 480], [440, 660], [600, 600]]), y = h * r.f(0.52, 0.68), dark = r.p(0.5), bg = dark ? r.pick([pal[0], "#14202c"]) : r.pick([pal[1], "#ffffff"]);
+    let s = photo(p[0], 0, 0, w, h) + rect(0, y, w, h - y, bg, { opacity: r.pick([0.97, 0.92, 0.85]) });
+    s += text(r.pick(HEAD), 26, y + 18, w - 52, r.i(30, 40), dark ? "#fff" : "#222", { "font-weight": 700, "white-space": "nowrap" });
+    s += text(r.pick(BODY), 26, y + 78, w - 52, 15, dark ? "#fff" : "#444", { height: "44px", overflow: "hidden" });
+    return [w, h, s + pill(r, 24, 24, 130, 40, pal[2], pal[2] === "#ffcf33" ? "#222" : "#fff")];
+  },
+  // 写真のますと、無地のますに大きな数字・小さな絵 (test だけ)
+  mosaic(r, p, pal) {
+    const n = 3, c = r.i(170, 200), w = n * c, h = (r.p(0.5) ? 2 : 3) * c;
+    let s = rect(0, 0, w, h, "#fff"), k = 0;
+    for (let y = 0; y < h; y += c) for (let x = 0; x < w; x += c) {
+      if (r.p(0.55) || k === 0) { s += photo(p[k++ % 6], x, y, c, c); continue; }
+      const bg = r.pick(pal), fg = bg === pal[1] || bg === "#ffcf33" ? "#222" : "#fff";
+      s += rect(x, y, c, c, bg) + (r.p(0.5) ? text(String(r.i(2, 98)), x, y + c * 0.22, c, c * 0.36, fg, { "text-align": "center", "font-weight": 700 }) : picto(r, x + c * 0.25, y + c * 0.25, c * 0.5, [fg, , fg]));
+    }
+    return [w, h, s];
   },
   // 罫線の表: 行ごとに小さな写真・見出し・数字 (dev と dev2 には無い)
   table(r, p, pal) {
@@ -219,10 +256,14 @@ const DEV = ["full", "split", "page", "cutout", "band", "full", "grid", "chart",
 const DEV2 = ["full", "split", "page", "cutout", "band", "slant", "grid", "chart", "panel", "plain", "full", "slant", "cutout", "panel"];
 const DEV3 = ["full", "cover", "page", "cutout", "band", "slant", "table", "chart", "panel", "plain", "full", "grid", "split", "cover", "cutout", "panel"];
 
-const TEST = ["panel", "split", "cover", "full", "cutout", "table", "band", "cutout", "page", "strips", "slant", "chart", "disc", "grid", "full", "plain", "panel", "strips", "band", "disc", "cover", "cutout", "split", "page"];
+const DEV4 = ["panel", "split", "cover", "full", "cutout", "table", "band", "cutout", "page", "strips", "slant", "chart", "disc", "grid", "full", "plain", "panel", "strips", "band", "disc", "cover", "cutout", "split", "page"];
+
+const DEV5 = ["ribbon", "panel", "memo", "cover", "full", "strips", "cutout", "page", "disc", "slant", "ribbon", "table", "split", "panel", "grid", "memo", "band", "chart", "full", "cover", "plain", "disc", "page", "panel"];
+
+const TEST = ["sheet", "mosaic", "full", "panel", "page", "ribbon", "cutout", "cover", "sheet", "split", "memo", "disc", "slant", "mosaic", "strips", "band", "chart", "table", "plain", "grid", "full", "panel", "ribbon", "sheet"];
 
 const TRUTH = `
-  .photo{content:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='%23f00'/%3E%3C/svg%3E")!important;object-fit:fill!important;border-color:#0f0!important}
+  .photo{content:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='%23f00'/%3E%3C/svg%3E")!important;object-fit:fill!important;border-color:#0f0!important;outline-color:#0f0!important}
   div.graphic{background:#0f0!important;border-color:#0f0!important}
   div.graphic[style*="background:transparent"]{background:transparent!important}
   svg.graphic [fill]:not([fill=none]){fill:#0f0!important} svg.graphic [stroke]{stroke:#0f0!important}
@@ -231,11 +272,12 @@ const TRUTH = `
 
 const browser = await chromium.launch();
 const page = await browser.newPage();
-for (const [split, order, base] of [["dev", DEV, 1000], ["dev2", DEV2, 5000], ["dev3", DEV3, 9000], ["test", TEST, 20000]]) {
+for (const [split, order, base] of [["dev", DEV, 1000], ["dev2", DEV2, 5000], ["dev3", DEV3, 9000], ["dev4", DEV4, 20000], ["dev5", DEV5, 40000], ["test", TEST, 70000]]) {
   const dir = join(out, split);
   mkdirSync(dir, { recursive: true });
   const ps = photos.filter((p) => p.split === split);
-  for (let k = 0; k < per; k++) {
+  const n = split === "test" ? 2 * per : per;
+  for (let k = 0; k < n; k++) {
     const r = rng(base + k), name = order[k % order.length];
     // 写真は順に使い、同じ画像の中では重ならないようにする
     const p = [...Array(6)].map((_, i) => ps[(k * 3 + i) % ps.length]);
@@ -255,6 +297,6 @@ for (const [split, order, base] of [["dev", DEV, 1000], ["dev2", DEV2, 5000], ["
     await page.waitForTimeout(30);
     await page.screenshot({ path: `${stem}.truth.png` });
   }
-  console.log(`${dir}: ${per} 枚`);
+  console.log(`${dir}: ${n} 枚`);
 }
 await browser.close();

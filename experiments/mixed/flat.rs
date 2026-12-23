@@ -72,8 +72,12 @@ pub struct Zone {
     pub grain: f64,
     /// 1 つの座標だけの関数で表した残差 (ramp_residual)
     pub ramp: f64,
-    /// 輪郭の複雑さ (turns)。TURNS_MIN より狭い面は 0
+    /// 外側の輪郭の複雑さ (outline)。TURNS_MIN より狭い面は 0
     pub turns: f64,
+    /// 外側の輪郭の中の広さの、枠に対する割合 (outline)。TURNS_MIN より狭い面は 0
+    pub fill: f64,
+    /// 外側の輪郭のうち、画像の外周に沿っていない長さの割合 (outline)。TURNS_MIN より狭い面は 0
+    pub free: f64,
 }
 
 pub struct Zones {
@@ -145,18 +149,19 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize) -> Zones {
     }
     let solid: Vec<Option<bool>> =
         cores.iter().map(|m| (m.len() >= JOIN_ANY).then(|| still(&r3, m) >= 0.5 && grain(px, m, w) < SOLID)).collect();
-    // 単色の面のうち、基準の色から離れた所は切り離す (写真の白い所が、なだらかに紙面の白へつながっていることがある)
-    for (m, _) in cores.iter().zip(&solid).filter(|(_, k)| **k == Some(true)) {
-        let base = super::text::median_color(px, m);
+    // 単色の面の基準の色。ごく緩い勾配も小さな区画では単色に見えるので、少ない色に集まっている面だけが持つ。
+    // 少しずつ色の違う面を伝って、離れた色までまとまらないようにする
+    let mut base: Vec<Option<[u8; 3]>> =
+        cores.iter().zip(&solid).map(|(m, k)| (*k == Some(true) && mode(px, m) >= 0.7).then(|| super::text::median_color(px, m))).collect();
+    // 基準の色から離れた所は切り離す (写真の白い所が、なだらかに紙面の白へつながっていることがある)
+    for (m, base) in cores.iter().zip(&base) {
+        let Some(base) = *base else { continue };
         for &i in m.iter().filter(|&&i| cdiff(px[i], base) > JOIN_DIFF) {
             id[i] = NONE;
         }
     }
     // まとめた面の種類 (単色か)。単色の面とそうでない面が、小さい核を介してつながるのも防ぐ
     let mut kind = solid;
-    // 単色の面の基準の色。少しずつ色の違う面を伝って、離れた色までまとまらないようにする
-    let mut base: Vec<Option<[u8; 3]>> =
-        cores.iter().zip(&kind).map(|(m, k)| (*k == Some(true)).then(|| super::text::median_color(px, m))).collect();
     let mut parent: Vec<u32> = (0..n).collect();
     let mut from: Vec<[u8; 3]> = px.to_vec();
     let mut front: Vec<usize> = (0..w * h).filter(|&i| id[i] != NONE).collect();
@@ -218,8 +223,8 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize) -> Zones {
                 }
             }
             let seeds: Vec<usize> = m.iter().copied().filter(|&i| core(i)).collect();
-            let turns = if m.len() >= TURNS_MIN { turns(m, w) } else { 0.0 };
-            Zone { area: m.len(), turns, ..describe(px, &r3, &seeds, w, edge, crisp) }
+            let (turns, fill, free) = if m.len() >= TURNS_MIN { outline(m, w, h) } else { (0.0, 0.0, 0.0) };
+            Zone { area: m.len(), turns, fill, free, ..describe(px, &r3, &seeds, w, edge, crisp) }
         })
         .collect();
     Zones { id, list }
@@ -246,31 +251,64 @@ fn describe(px: &[[u8; 3]], r3: &[u8], m: &[usize], w: usize, edge: usize, crisp
         grain: grain(px, m, w),
         ramp: ramp_residual(px, m, w, b),
         turns: 0.0,
+        fill: 0.0,
+        free: 0.0,
     }
 }
 
-/// 輪郭の複雑さを測る面の広さの下限 [px²] と、輪郭 1 本の広さの下限 (文字の穴などを除く) [px²]
+/// 輪郭の複雑さを測る面の広さの下限 [px²] と、輪郭 1 本の広さの下限 [px²]
 const TURNS_MIN: usize = 1500;
 const LOOP_MIN: f64 = 400.0;
 
-/// 輪郭の複雑さ: 輪郭を vecfit で直線・曲線・楕円に当てはめたときの、100px あたりの区間の数。
+/// 面の外側の輪郭の (複雑さ, 枠に対する広さ, 画像の外周に沿っていない割合)。穴は埋めてから測る。
+/// 紙面やパネルには文字や枠線の分だけ穴があき、JPEG ではその縁が荒れるので、穴も数えると写真と紛れる。
+///
+/// 複雑さは、輪郭を vecfit で直線・曲線・楕円に当てはめたときの、100px あたりの区間の数。
 /// 図形の輪郭は少ない区間で表せる。写真の空や白飛びの輪郭は、木の枝や物の縁に沿って細かく曲がる
-fn turns(m: &[usize], w: usize) -> f64 {
+fn outline(m: &[usize], w: usize, h: usize) -> (f64, f64, f64) {
     let (mut b, pad) = ([usize::MAX, usize::MAX, 0, 0], 1);
     for &i in m {
         b = [b[0].min(i % w), b[1].min(i / w), b[2].max(i % w), b[3].max(i / w)];
     }
-    let (bw, bh) = (b[2] - b[0] + 1 + 2 * pad, b[3] - b[1] + 1 + 2 * pad);
+    let (iw, ih) = (b[2] - b[0] + 1, b[3] - b[1] + 1);
+    let (bw, bh) = (iw + 2 * pad, ih + 2 * pad);
     let mut mask = vec![false; bw * bh];
     for &i in m {
         mask[(i / w - b[1] + pad) * bw + i % w - b[0] + pad] = true;
     }
+    let mask = fill_holes(&mask, bw, bh);
     let prm = crate::fit::Params { tol: 2.0, corner_deg: 50.0 };
     let mut st = crate::fit::Stats::default();
     crate::fill_shapes(&mask, bw, bh, LOOP_MIN, &prm, &mut st);
     let edge: usize = crate::trace::trace_loops(&mask, bw, bh).iter().filter(|l| l.area.abs() >= LOOP_MIN).map(|l| l.verts.len()).sum();
     // 楕円は 2 区間と数える
-    100.0 * (2 * st.ellipses + st.lines + st.cubics + st.quads) as f64 / edge.max(1) as f64
+    let turns = 100.0 * (2 * st.ellipses + st.lines + st.cubics + st.quads) as f64 / edge.max(1) as f64;
+    // 画像の外周は、必ずまっすぐなので手がかりにならない
+    let on = |i: usize| m.iter().filter(|&&j| [j % w, w - 1 - j % w, j / w, h - 1 - j / w][i] == 0).count();
+    let rim: usize = (0..4).map(on).sum();
+    (turns, mask.iter().filter(|v| **v).count() as f64 / (iw * ih) as f64, 1.0 - rim as f64 / edge.max(1) as f64)
+}
+
+/// 左上の画素 (塗られていない) からつながらない所を、すべて塗る
+fn fill_holes(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
+    let mut filled = vec![true; w * h];
+    filled[0] = false;
+    let mut todo = vec![0usize];
+    while let Some(i) = todo.pop() {
+        let (x, y) = ((i % w) as i32, (i / w) as i32);
+        for (dx, dy) in N4 {
+            let (qx, qy) = (x + dx, y + dy);
+            if qx < 0 || qy < 0 || qx >= w as i32 || qy >= h as i32 {
+                continue;
+            }
+            let j = qy as usize * w + qx as usize;
+            if filled[j] && !mask[j] {
+                filled[j] = false;
+                todo.push(j);
+            }
+        }
+    }
+    filled
 }
 
 /// 近傍での色の幅が 1 以下の画素の割合

@@ -53,9 +53,22 @@ fn overlay(px: &[[u8; 3]], s: &segment::Segmented) -> Vec<[u8; 3]> {
         .collect()
 }
 
-/// 書き出す先の名前: 拡張子だけが違う画像 (a.png と a.jpg) が重ならないように、拡張子も残す
-fn out_name(f: &std::path::Path) -> String {
-    f.file_name().unwrap().to_string_lossy().replace('.', "_")
+/// 書き出す先の名前 (画像と同じ順)。拡張子だけが違う画像 (a.png と a.jpg) が重ならないように、拡張子も残す。
+/// それでも重なるもの (x/a.png と y/a.png など) には、2 つ目から番号を付ける
+fn out_names(images: &[std::path::PathBuf]) -> Vec<String> {
+    let base: Vec<String> = images.iter().map(|f| f.file_name().unwrap().to_string_lossy().replace('.', "_")).collect();
+    let mut used: std::collections::HashSet<String> = Default::default();
+    let mut names = base.clone();
+    for (i, b) in base.iter().enumerate() {
+        // 番号を付けた名前が、ほかの画像のもとの名前と重なるのも避ける
+        let mut n = 2;
+        while used.contains(&names[i]) || names[i] != *b && base.contains(&names[i]) {
+            names[i] = format!("{b}-{n}");
+            n += 1;
+        }
+        used.insert(names[i].clone());
+    }
+    names
 }
 
 fn write_png(path: &std::path::Path, px: &[[u8; 3]], w: usize, h: usize) {
@@ -70,6 +83,7 @@ pub fn run(cmd: Cmd) {
             if let Some(d) = &out_dir {
                 std::fs::create_dir_all(d).unwrap();
             }
+            let names = out_names(&images);
             let r = crate::par_map(images.len(), threads, |i| {
                 let f = &images[i];
                 let (px, w, h) = crate::read_image(f);
@@ -77,7 +91,7 @@ pub fn run(cmd: Cmd) {
                 let s = segment::segment(&px, w, h);
                 let sec = t.elapsed().as_secs_f64();
                 if let Some(d) = &out_dir {
-                    write_png(&d.join(format!("{}.png", out_name(f))), &overlay(&px, &s), w, h);
+                    write_png(&d.join(format!("{}.png", names[i])), &overlay(&px, &s), w, h);
                 }
                 (truth::score(&s, w, h, f), sec)
             });
