@@ -224,30 +224,52 @@ impl Model {
         let hi = q.iter().map(|&(x, r)| p(x.x + r, x.y + r)).reduce(|a, b| p(a.x.max(b.x), a.y.max(b.y)))?;
         Some((lo, hi))
     }
+    /// 図形と線を params() と同じ順に並べたもの
+    fn parts(&self) -> Vec<Part> {
+        let shapes = self.shapes.iter().enumerate().flat_map(|(li, ss)| (0..ss.len()).map(move |si| Part::Shape(li, si)));
+        let strokes = self.strokes.iter().enumerate().flat_map(|(li, ss)| (0..ss.len()).map(move |k| Part::Stroke(li, k)));
+        shapes.chain(strokes).collect()
+    }
     fn set_params(&mut self, v: &[f64]) {
         let mut o = 0;
-        for sh in self.shapes.iter_mut().flatten() {
-            match sh {
+        for part in self.parts() {
+            let n = self.part_len(part);
+            self.set_part(part, &v[o..o + n]);
+            o += n;
+        }
+    }
+    /// 部分 1 つのパラメータの数 (params() の中で占める長さ)
+    fn part_len(&self, part: Part) -> usize {
+        match part {
+            Part::Shape(li, si) => match &self.shapes[li][si] {
+                MShape::Path { pts, .. } => 2 * pts.len(),
+                MShape::Ellipse { .. } => 5,
+            },
+            Part::Stroke(li, k) => 2 * stroke_cps(&self.strokes[li][k]).len() + 1,
+        }
+    }
+    /// 部分 1 つにパラメータ (params() のその部分) を書き戻す。楕円の半径と線の太さは 0.5 以上にする
+    fn set_part(&mut self, part: Part, v: &[f64]) {
+        match part {
+            Part::Shape(li, si) => match &mut self.shapes[li][si] {
                 MShape::Path { pts, .. } => {
-                    for q in pts.iter_mut() {
-                        *q = p(v[o], v[o + 1]);
-                        o += 2;
+                    for (k, q) in pts.iter_mut().enumerate() {
+                        *q = p(v[2 * k], v[2 * k + 1]);
                     }
                 }
                 MShape::Ellipse { v: e, .. } => {
-                    e.copy_from_slice(&v[o..o + 5]);
+                    e.copy_from_slice(&v[..5]);
                     e[2] = e[2].max(0.5);
                     e[3] = e[3].max(0.5);
-                    o += 5;
                 }
+            },
+            Part::Stroke(li, k) => {
+                let s = &mut self.strokes[li][k];
+                let n = stroke_cps(s).len();
+                let q: Vec<P> = (0..n).map(|k| p(v[2 * k], v[2 * k + 1])).collect();
+                set_stroke_cps(s, &q);
+                s.width = v[2 * n].max(0.5);
             }
-        }
-        for s in self.strokes.iter_mut().flatten() {
-            let n = stroke_cps(s).len();
-            let q: Vec<P> = (0..n).map(|k| p(v[o + 2 * k], v[o + 2 * k + 1])).collect();
-            set_stroke_cps(s, &q);
-            s.width = v[o + 2 * n].max(0.5);
-            o += 2 * n + 1;
         }
     }
     /// レイヤごとに、太さの差が WIDTH_SNAP 以内の線を同じ太さ (平均) にそろえる。
@@ -364,6 +386,19 @@ impl Ctx<'_> {
         let u = &*UNIT;
         pm.data().chunks_exact(4).map(|c| unit_rgb(u, c)).collect()
     }
+    /// render と同じく全体を描いて、矩形 [x0, x1) × [y0, y1) の画素だけを浮動小数にする (ほかは 0)
+    fn render_within(&self, m: &Model, prec: u32, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> Vec<Px> {
+        let pm = crate::raster::draw(&self.paths(&m.to_layers(), prec), (0, 0, self.w as u32, self.h as u32));
+        let mut img = vec![[0.0; 4]; self.w * self.h];
+        let u = &*UNIT;
+        for y in y0..y1 {
+            let row = &pm.data()[(y * self.w + x0) * 4..(y * self.w + x1) * 4];
+            for (d, c) in img[y * self.w + x0..y * self.w + x1].iter_mut().zip(row.chunks_exact(4)) {
+                *d = unit_rgb(u, c);
+            }
+        }
+        img
+    }
     /// 矩形 [x0, x1) × [y0, y1) に触れうる図形と線だけのレイヤ。矩形の中の描画は全体と同じになる
     /// (矩形に触れない閉じた輪郭は、矩形の中の巻き数に寄与しない)。図形が多いと、全体を描くより速い
     fn layers_near(&self, m: &Model, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> Vec<Layer> {
@@ -415,7 +450,7 @@ impl Ctx<'_> {
         let lps = self.paths(&m.to_layers(), self.prec);
         let svg = crate::svg_of(&lps, self.w, self.h);
         let pm = crate::raster::draw(&lps, (0, 0, self.w as u32, self.h as u32));
-        let out: Vec<[u8; 3]> = pm.data().chunks(4).map(|c| [c[0], c[1], c[2]]).collect();
+        let out: Vec<[u8; 3]> = pm.data().chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect();
         // 画素を f32 にしてから sse で測るのと同じ値 (f32 の配列を作らずに)
         let u = &*UNIT;
         let sse: f64 =
@@ -500,21 +535,18 @@ fn edge_term_in(ctx: &Ctx, rend: &[Px], col: [f32; 3], x: P, n: P, ein: f64) -> 
     Some(d2(col, t) - d2(rout, t))
 }
 
-/// パラメータごとの勾配 (params() と同じ並び)。only があれば、それ以外の図形・線の勾配は 0 のまま計算しない
-fn gradient(ctx: &Ctx, m: &Model, rend: &[Px], only: Option<&[Part]>) -> Vec<f64> {
-    let skip = |part: Part| only.is_some_and(|o| !o.contains(&part));
+/// パラメータごとの勾配 (params() と同じ並び)
+fn gradient(ctx: &Ctx, m: &Model, rend: &[Px]) -> Vec<f64> {
+    m.parts().into_iter().flat_map(|part| part_gradient(ctx, m, rend, part)).collect()
+}
+
+/// 部分 1 つ (図形か線) の勾配 (params() のその部分と同じ並び)
+fn part_gradient(ctx: &Ctx, m: &Model, rend: &[Px], part: Part) -> Vec<f64> {
     let mut g = Vec::new();
-    for (li, shapes) in m.shapes.iter().enumerate() {
-        let col = m.colors[li].map(|v| v as f32 / 255.0);
-        for (si, sh) in shapes.iter().enumerate() {
-            if skip(Part::Shape(li, si)) {
-                let n = match sh {
-                    MShape::Path { pts, .. } => 2 * pts.len(),
-                    MShape::Ellipse { .. } => 5,
-                };
-                g.extend(std::iter::repeat_n(0.0, n));
-                continue;
-            }
+    match part {
+        Part::Shape(li, si) => {
+            let col = m.colors[li].map(|v| v as f32 / 255.0);
+            let sh = &m.shapes[li][si];
             match sh {
                 MShape::Path { pts, segs } => {
                     let mut gp = vec![p(0.0, 0.0); pts.len()];
@@ -577,16 +609,10 @@ fn gradient(ctx: &Ctx, m: &Model, rend: &[Px], only: Option<&[Part]>) -> Vec<f64
                 }
             }
         }
-    }
-    for (li, ss) in m.strokes.iter().enumerate() {
-        let col = m.colors[li].map(|v| v as f32 / 255.0);
-        for (k, s) in ss.iter().enumerate() {
-            if skip(Part::Stroke(li, k)) {
-                g.extend(std::iter::repeat_n(0.0, 2 * stroke_cps(s).len() + 1));
-                continue;
-            }
+        Part::Stroke(li, k) => {
+            let col = m.colors[li].map(|v| v as f32 / 255.0);
             let mut gw = 0.0;
-            let gp = stroke_gradient(ctx, rend, col, s, &mut gw);
+            let gp = stroke_gradient(ctx, rend, col, &m.strokes[li][k], &mut gw);
             g.extend(gp.iter().flat_map(|q| [q.x, q.y]));
             g.push(gw);
         }
@@ -733,13 +759,25 @@ fn update_colors(ctx: &Ctx, m: &mut Model) {
 
 /// Adam で境界を動かす。戻り値は最終 SSE (高精度で描画したもの)
 /// `only` を与えると、その部分 (塗りの図形 1 つか線 1 本) のパラメータだけを動かす (簡約候補の局所最適化用)。
-/// そのときは 2 反復目から、動かす部分の周りだけを描き直す。戻り値の SSE は、その外を最初の描画のまま数えたもの。
+/// そのときは 2 反復目から、動かす部分の周りだけを描き直す。SSE は測らず 0 を返す (log のときだけ、
+/// その外を最初の描画のまま数えた SSE を測って返す)。
 pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, log: bool, only: Option<&[Part]>) -> f64 {
     let (mut v, sc) = m.params();
-    let active: Vec<bool> = match only {
-        None => vec![true; v.len()],
-        Some(o) => m.param_owners().into_iter().map(|w| o.contains(&w)).collect(),
-    };
+    // 一部だけ動かすときは、その部分のパラメータ (params() の中の範囲) だけを扱う。
+    // 勾配・更新・書き戻しをモデル全体にわたって行わない (動かさない部分は値が変わらない)
+    let spans: Option<Vec<(Part, usize, usize)>> = only.map(|o| {
+        let owners = m.param_owners();
+        let mut sp: Vec<(Part, usize, usize)> = Vec::new();
+        for &part in o {
+            if sp.iter().any(|s| s.0 == part) {
+                continue;
+            }
+            if let Some(st) = owners.iter().position(|&w| w == part) {
+                sp.push((part, st, owners[st..].iter().take_while(|&&w| w == part).count()));
+            }
+        }
+        sp
+    });
     let (mut mo, mut ve) = (vec![0.0; v.len()], vec![0.0; v.len()]);
     let (b1, b2) = (0.9f64, 0.999f64);
     let mut sse = 0.0;
@@ -749,40 +787,69 @@ pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, l
             update_colors(ctx, m);
         }
         // 一部だけ動かすときは、その周りだけ描き直す (勾配はその境界の近くの画素しか読まない)
-        match only.and_then(|o| m.parts_bbox(o)) {
-            Some((lo, hi)) if !rend.is_empty() => {
-                let clip = |v: f64, n: usize| (v.max(0.0) as usize).min(n);
-                let r = (
-                    clip((lo.x - RECT_MARGIN).floor(), ctx.w),
-                    clip((lo.y - RECT_MARGIN).floor(), ctx.h),
-                    clip((hi.x + RECT_MARGIN).ceil(), ctx.w),
-                    clip((hi.y + RECT_MARGIN).ceil(), ctx.h),
-                );
+        let rect = only.and_then(|o| m.parts_bbox(o)).map(|(lo, hi)| {
+            let clip = |v: f64, n: usize| (v.max(0.0) as usize).min(n);
+            (
+                clip((lo.x - RECT_MARGIN).floor(), ctx.w),
+                clip((lo.y - RECT_MARGIN).floor(), ctx.h),
+                clip((hi.x + RECT_MARGIN).ceil(), ctx.w),
+                clip((hi.y + RECT_MARGIN).ceil(), ctx.h),
+            )
+        });
+        match rect {
+            Some(r) if !rend.is_empty() => {
                 if r.0 < r.2 && r.1 < r.3 {
                     ctx.render_rect(m, 3, r, &mut rend);
                 }
             }
+            // 1 回目も、画素は全体を描いたものを使う (矩形だけ描くと少し違う)。ただし SSE を測らないなら、
+            // 浮動小数にするのは、勾配が読む矩形の中だけでよい (2 回目からも矩形の外は読まない)
+            Some(r) if !log => rend = ctx.render_within(m, 3, r),
             _ => rend = ctx.render(m, 3),
         }
-        // 一部だけ動かすときは、返す最後の SSE だけ測る
-        if only.is_none() || it + 1 == iters {
+        if only.is_none() || (log && it + 1 == iters) {
             sse = ctx.sse(&rend);
         }
         if log && (it % 50 == 0 || it + 1 == iters) {
             println!("    iter {it:4}  PSNR {:.2} dB", ctx.psnr_of_sse(sse));
         }
-        let g = gradient(ctx, m, &rend, only);
         // コサイン減衰
         let a = lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * it as f64 / iters as f64).cos()));
         let t = (it + 1) as i32;
-        for i in (0..v.len()).filter(|&i| active[i]) {
-            mo[i] = b1 * mo[i] + (1.0 - b1) * g[i];
-            ve[i] = b2 * ve[i] + (1.0 - b2) * g[i] * g[i];
+        let mut step = |i: usize, g: f64| {
+            mo[i] = b1 * mo[i] + (1.0 - b1) * g;
+            ve[i] = b2 * ve[i] + (1.0 - b2) * g * g;
             let mh = mo[i] / (1.0 - b1.powi(t));
             let vh = ve[i] / (1.0 - b2.powi(t));
             v[i] -= a * sc[i] * mh / (vh.sqrt() + 1e-8);
+        };
+        match &spans {
+            None => {
+                for (i, g) in gradient(ctx, m, &rend).into_iter().enumerate() {
+                    step(i, g);
+                }
+                m.set_params(&v);
+            }
+            Some(sp) => {
+                // 勾配は、どの部分も更新前のモデルで測る (書き戻しは全部の更新の後)
+                for &(part, st, len) in sp {
+                    let g = part_gradient(ctx, m, &rend, part);
+                    debug_assert_eq!(g.len(), len);
+                    for (k, g) in g.into_iter().enumerate() {
+                        step(st + k, g);
+                    }
+                }
+                // 1 回目は全体を書き戻す (動かさない楕円の半径・線の太さを 0.5 以上にし、閉じた線の端をそろえるのも、
+                // 全体を書き戻していたときと同じに 1 回目に行う)。その後、動かさない部分は書き戻しても変わらない
+                if it == 0 {
+                    m.set_params(&v);
+                } else {
+                    for &(part, st, len) in sp {
+                        m.set_part(part, &v[st..st + len]);
+                    }
+                }
+            }
         }
-        m.set_params(&v);
     }
     // 太さをそろえるのは全体の仕上げのときだけ。図形 1 つの局所最適化 (only) では、ほかのパラメータを変えない
     if iters > 0 && only.is_none() {

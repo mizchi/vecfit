@@ -126,7 +126,8 @@ pub fn draw(lps: &[LayerPaths], rect: (u32, u32, u32, u32)) -> sk::Pixmap {
             fill.into_iter().chain(l.strokes.iter().map(|(wd, d)| (Some(wd.as_str()), l.color, d.as_str())))
         })
         .collect();
-    let mut pm = sk::Pixmap::new(rw, rh).unwrap();
+    let size = sk::IntSize::from_wh(rw, rh).unwrap();
+    let mut pm = None;
     // try_render_rect と同じ変換 (拡大率は w / w = 1 で、平行移動だけ)
     let tf = sk::Transform::from_translate(-(x0 as f32), -(y0 as f32));
     PREFIXES.with_borrow_mut(|prefixes| {
@@ -144,16 +145,12 @@ pub fn draw(lps: &[LayerPaths], rect: (u32, u32, u32, u32)) -> sk::Pixmap {
         };
         pre.ops.truncate(same);
         pre.snaps.retain(|(k, _)| *k < same);
-        let start = match pre.snaps.last() {
-            Some((k, px)) => {
-                pm.data_mut().copy_from_slice(px);
-                k + 1
-            }
-            None => {
-                pm.fill(sk::Color::WHITE);
-                0
-            }
+        // 0 で埋めてから塗り直さずに、はじめから覚えた画素か白 (乗算済みの RGBA で 4 バイトとも 255) で作る
+        let (data, start) = match pre.snaps.last() {
+            Some((k, px)) => (px.clone(), k + 1),
+            None => (vec![255u8; size.width() as usize * size.height() as usize * 4], 0),
         };
+        let pm = pm.insert(sk::Pixmap::from_vec(data, size).unwrap());
         let room = pre.snaps.len() * pm.data().len() < PREFIX_BYTES;
         CACHE.with_borrow_mut(|c| {
             if c.paths.len() + c.outlines.len() > CACHE_MAX {
@@ -161,7 +158,7 @@ pub fn draw(lps: &[LayerPaths], rect: (u32, u32, u32, u32)) -> sk::Pixmap {
                 c.outlines.clear();
             }
             for (k, op) in ops.iter().enumerate().skip(start) {
-                draw_op(&mut pm, c, *op, tf);
+                draw_op(pm, c, *op, tf);
                 if k + 1 == same && room {
                     pre.snaps.push((k, pm.data().to_vec()));
                 }
@@ -171,7 +168,7 @@ pub fn draw(lps: &[LayerPaths], rect: (u32, u32, u32, u32)) -> sk::Pixmap {
         prefixes.insert(0, pre);
         prefixes.truncate(PREFIX_MAX);
     });
-    pm
+    pm.unwrap()
 }
 
 /// 命令 1 つを描く (resvg と同じ呼び出し)
