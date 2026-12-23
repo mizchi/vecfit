@@ -78,6 +78,8 @@ pub struct Zone {
     pub fill: f64,
     /// 外側の輪郭のうち、画像の外周に沿っていない長さの割合 (outline)。TURNS_MIN より狭い面は 0
     pub free: f64,
+    /// 広い 1 色の面の、凸包に対する広さ (convexity)。そうでない面は 0
+    pub convex: f64,
     /// 透ける面 (veil.rs) か
     pub veil: bool,
 }
@@ -234,7 +236,9 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize, veil: &[bool]) -> Zones {
             }
             let seeds: Vec<usize> = m.iter().copied().filter(|&i| core(i)).collect();
             let (turns, fill, free) = if m.len() >= TURNS_MIN { outline(m, w, h, &beside) } else { (0.0, 0.0, 0.0) };
-            Zone { area: m.len(), turns, fill, free, veil: veiled(seeds[0]), ..describe(px, &r3, &seeds, w, edge, crisp) }
+            let z = describe(px, &r3, &seeds, w, edge, crisp);
+            let convex = if m.len() as f64 >= WIDE_SOLID * (w * h) as f64 && z.mode >= SOLID_MODE { convexity(m, w, h) } else { 0.0 };
+            Zone { area: m.len(), turns, fill, free, convex, veil: veiled(seeds[0]), ..z }
         })
         .collect();
     Zones { id, list }
@@ -263,6 +267,7 @@ fn describe(px: &[[u8; 3]], r3: &[u8], m: &[usize], w: usize, edge: usize, crisp
         turns: 0.0,
         fill: 0.0,
         free: 0.0,
+        convex: 0.0,
         veil: false,
     }
 }
@@ -304,6 +309,10 @@ fn outline(m: &[usize], w: usize, h: usize, beside: &dyn Fn(usize) -> bool) -> (
     let rim: usize = (0..4).map(on).sum::<usize>() + covered;
     (turns, mask.iter().filter(|v| **v).count() as f64 / (iw * ih) as f64, (1.0 - rim as f64 / edge.max(1) as f64).max(0.0))
 }
+
+/// 広い 1 色の面とみなす、画像に対する広さの下限と、上位 4 色が占める割合の下限 (JPEG では、1 色の地でも縁の近くが散る)
+pub const WIDE_SOLID: f64 = 0.02;
+pub const SOLID_MODE: f64 = 0.7;
 
 /// 面の、凸包に対する広さ。穴は埋めてから測る。長方形・帯・楕円は 1 に近く、物が手前に重なってえぐれた面は小さい。
 /// 輪郭の複雑さ (outline) と違って、JPEG で縁ががたついてもほとんど変わらない
