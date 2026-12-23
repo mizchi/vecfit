@@ -1,12 +1,14 @@
 //! 写真と図形・文字が混ざった画像 (mixed raster content) を分けて、種類ごとに量る実験。
 mod flat;
 mod measure;
+mod model;
 mod segment;
 #[cfg(test)]
 mod tests;
 mod text;
 mod truth;
 mod veil;
+mod vit;
 use segment::Class;
 use std::path::PathBuf;
 
@@ -23,6 +25,9 @@ pub enum Cmd {
         /// ベクタ化するときの、図形の色数
         #[arg(short, long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(1..=64))]
         k: u8,
+        /// 学習済みの画像認識モデル (DINOv2-small の model.safetensors)。写真とみた所のうち、描いた絵を図形に直す
+        #[arg(long)]
+        model: Option<PathBuf>,
         #[arg(long, default_value_t = 4, value_parser = crate::positive)]
         threads: usize,
     },
@@ -33,6 +38,9 @@ pub enum Cmd {
         /// 分けた結果を色分けした PNG を書くディレクトリ
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// 学習済みの画像認識モデル (DINOv2-small の model.safetensors)。写真とみた所のうち、描いた絵を図形に直す
+        #[arg(long)]
+        model: Option<PathBuf>,
         #[arg(long, default_value_t = 4, value_parser = crate::positive)]
         threads: usize,
     },
@@ -77,10 +85,26 @@ fn write_png(path: &std::path::Path, px: &[[u8; 3]], w: usize, h: usize) {
     image::save_buffer(path, &buf, w as u32, h as u32, image::ColorType::Rgb8).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
+fn load(path: Option<PathBuf>) -> Option<model::Model> {
+    path.map(|p| model::Model::load(&p))
+}
+
+/// 画像を分ける。モデルがあれば、写真とみた所を直す
+fn split(px: &[[u8; 3]], w: usize, h: usize, model: Option<&model::Model>) -> segment::Segmented {
+    let mut s = segment::segment(px, w, h);
+    if let Some(m) = model {
+        m.fix(px, w, h, &mut s);
+    }
+    s
+}
+
 pub fn run(cmd: Cmd) {
     match cmd {
-        Cmd::Measure { images, out_dir, k, threads } => measure::run(&images, out_dir.as_deref(), k as usize, threads),
-        Cmd::Eval { images, out_dir, threads } => {
+        Cmd::Measure { images, out_dir, k, model, threads } => {
+            measure::run(&images, out_dir.as_deref(), k as usize, load(model).as_ref(), threads)
+        }
+        Cmd::Eval { images, out_dir, model, threads } => {
+            let model = load(model);
             if let Some(d) = &out_dir {
                 std::fs::create_dir_all(d).unwrap();
             }
@@ -89,7 +113,7 @@ pub fn run(cmd: Cmd) {
                 let f = &images[i];
                 let (px, w, h) = crate::read_image(f);
                 let t = std::time::Instant::now();
-                let s = segment::segment(&px, w, h);
+                let s = split(&px, w, h, model.as_ref());
                 let sec = t.elapsed().as_secs_f64();
                 if let Some(d) = &out_dir {
                     write_png(&d.join(format!("{}.png", names[i])), &overlay(&px, &s), w, h);

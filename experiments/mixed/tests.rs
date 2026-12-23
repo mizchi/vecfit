@@ -1,7 +1,9 @@
 //! 手続き的に作った小さな画像での確認。
 
 use super::measure::{self, contrast};
+use super::model::{self, Grid};
 use super::segment::{Class, segment};
+use super::vit::Vit;
 
 const W: usize = 320;
 const H: usize = 240;
@@ -518,4 +520,141 @@ fn contrast_ratio_matches_wcag() {
     assert!((contrast([0; 3], [255; 3]) - 21.0).abs() < 1e-9);
     assert!((contrast([119; 3], [255; 3]) - 4.48).abs() < 0.01);
     assert_eq!(contrast([10, 20, 30], [10, 20, 30]), 1.0);
+}
+
+/// 小さなモデル (特徴 4・attention 2 本・1 層・区画 2px・2×2 区画) の重みのファイル。値は通し番号 i の sin(0.7i)
+fn tiny_weights() -> Vec<u8> {
+    let layer = |s: &str| format!("encoder.layer.0.{s}");
+    let mut list = vec![
+        ("embeddings.cls_token".to_string(), vec![1, 1, 4]),
+        ("embeddings.position_embeddings".into(), vec![1, 5, 4]),
+        ("embeddings.patch_embeddings.projection.weight".into(), vec![4, 3, 2, 2]),
+        ("embeddings.patch_embeddings.projection.bias".into(), vec![4]),
+    ];
+    for (name, output, input) in [
+        ("attention.attention.query", 4, 4),
+        ("attention.attention.key", 4, 4),
+        ("attention.attention.value", 4, 4),
+        ("attention.output.dense", 4, 4),
+        ("mlp.fc1", 16, 4),
+        ("mlp.fc2", 4, 16),
+    ] {
+        list.push((layer(&format!("{name}.weight")), vec![output, input]));
+        list.push((layer(&format!("{name}.bias")), vec![output]));
+    }
+    for name in ["norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias", "layer_scale1.lambda1", "layer_scale2.lambda1"] {
+        list.push((layer(name), vec![4]));
+    }
+    list.push(("layernorm.weight".into(), vec![4]));
+    list.push(("layernorm.bias".into(), vec![4]));
+    let (mut header, mut data) = (vec![r#""__metadata__": {"format": "pt"}"#.to_string()], Vec::new());
+    for (name, shape) in list {
+        let from = data.len();
+        for _ in 0..shape.iter().product() {
+            data.extend(((0.7 * (data.len() / 4) as f64).sin() as f32).to_le_bytes());
+        }
+        header.push(format!(r#""{name}": {{"dtype": "F32", "shape": {shape:?}, "data_offsets": [{from}, {}]}}"#, data.len()));
+    }
+    let header = format!("{{{}}}", header.join(", "));
+    [&(header.len() as u64).to_le_bytes(), header.as_bytes(), &data].concat()
+}
+
+fn read_tiny(file: &[u8]) -> Result<Vit, String> {
+    Vit::read(file, 4, 2, 1, 2, 2)
+}
+
+#[test]
+fn image_model_matches_reference() {
+    // 期待値は、numpy で別に書いた計算の結果。その計算は、本物の重みで onnxruntime と合うことを確かめてある
+    let want = [
+        [-0.0539, 1.8827, 0.3414, 0.1675],
+        [-0.1952, 1.9909, 0.5108, 0.3358],
+        [-0.3583, 1.9281, 0.7132, 0.686],
+        [-0.0735, 1.912, 0.3034, 0.2218],
+        [-0.172, 1.9712, 0.5603, 0.2555],
+        [-0.3085, 1.9381, 0.9041, 0.4089],
+    ];
+    let input: Vec<f32> = (0..3 * 4 * 6).map(|i| (0.3 * i as f64).cos() as f32).collect();
+    let got = read_tiny(&tiny_weights()).unwrap().features(&input, 3, 2);
+    assert_eq!(got.len(), 24);
+    for (g, w) in got.iter().zip(want.as_flattened()) {
+        assert!((g - w).abs() < 2e-4, "{got:?}");
+    }
+}
+
+#[test]
+fn broken_weights_are_errors() {
+    let file = tiny_weights();
+    let error = |f: &[u8]| read_tiny(f).err().unwrap();
+    for f in [&b""[..], b"\x89PNG\r\n\x1a\n    ", &[255; 32], &file[..100]] {
+        assert!(error(f).contains("safetensors のファイルではない"), "{}", error(f));
+    }
+    // 値が途中で切れたファイル
+    assert!(error(&file[..file.len() - 4]).contains("layernorm.bias の値が足りない"));
+    // 層の数・特徴の数の違うモデル
+    assert!(Vit::read(&file, 4, 2, 2, 2, 2).err().unwrap().contains("encoder.layer.1"));
+    assert!(Vit::read(&file, 8, 2, 1, 2, 2).err().unwrap().contains("合わない"));
+}
+
+#[test]
+fn head_has_one_weight_per_feature() {
+    assert_eq!(model::head().len(), 1 + 384);
+}
+
+/// 32px 角の区画ごとの写真らしさ
+fn grid(f: impl Fn(usize, usize) -> f64) -> Grid {
+    let (w, h) = (W / 32, H / 32);
+    Grid { p: (0..w * h).map(|k| f(k % w * 32 + 16, k / w * 32 + 16)).collect(), w, h }
+}
+
+#[test]
+fn model_turns_only_the_drawn_photo_into_graphic() {
+    let mut px = page();
+    fill(&mut px, [180, 140, 300, 230], grainy(2));
+    let first = segment(&px, W, H);
+    let (a, b) = ([30, 30, 150, 130], [190, 150, 290, 220]);
+    assert!(share(&first.class, a, Class::Photo) > 0.99 && share(&first.class, b, Class::Photo) > 0.99);
+
+    // 写真らしさの低い塊だけが図形になり、文字・無地・ほかの写真は変わらない
+    let mut s = segment(&px, W, H);
+    model::redraw(&mut s, W, H, &grid(|x, y| if x > 160 && y > 130 { 0.05 } else { 0.9 }));
+    assert!(share(&s.class, a, Class::Photo) > 0.99 && share(&s.class, b, Class::Graphic) > 0.99);
+    let only_photo = |i: usize| s.class[i] == first.class[i] || first.class[i] == Class::Photo && s.class[i] == Class::Graphic;
+    assert!((0..W * H).all(only_photo) && s.plain == first.plain);
+
+    // どこも写真らしければ、何も変わらない
+    let mut s = segment(&px, W, H);
+    model::redraw(&mut s, W, H, &grid(|_, _| 0.9));
+    assert_eq!(s.class, first.class);
+}
+
+#[test]
+fn model_ignores_small_parts_and_text() {
+    // 全面の写真に文字。文字のある区画の値が低くても、下の写真は写真のまま
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], grainy(3));
+    letters(&mut px, 40, 100, 10, [255; 3]);
+    let first = segment(&px, W, H);
+    assert!(share(&first.class, [0, 0, W, H], Class::Text) > 0.01);
+    let mut s = segment(&px, W, H);
+    model::redraw(&mut s, W, H, &grid(|x, y| if (32..224).contains(&x) && (96..128).contains(&y) { 0.0 } else { 0.9 }));
+    assert_eq!(s.class, first.class);
+
+    // 1 区画だけが少し低いのは、むらとみる。広く低ければ、そこだけを直す
+    let mut s = segment(&px, W, H);
+    model::redraw(&mut s, W, H, &grid(|x, y| if x == 272 && y == 176 { 0.15 } else { 0.9 }));
+    assert_eq!(s.class, first.class);
+    model::redraw(&mut s, W, H, &grid(|x, _| if x > 240 { 0.0 } else { 0.9 }));
+    assert!(share(&s.class, [270, 0, W, H], Class::Graphic) > 0.99 && share(&s.class, [0, 130, 230, H], Class::Photo) > 0.99);
+}
+
+#[test]
+fn text_on_redrawn_photo_is_text_on_graphic() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], grainy(3));
+    letters(&mut px, 40, 100, 10, [255; 3]);
+    let mut s = segment(&px, W, H);
+    assert!(!s.lines.is_empty() && s.lines.iter().all(|l| !l.on_flat));
+    model::redraw(&mut s, W, H, &grid(|_, _| 0.05));
+    assert!(s.lines.iter().all(|l| l.on_flat) && s.class.iter().all(|c| *c != Class::Photo));
 }

@@ -39,7 +39,7 @@ flowchart LR
 | 評価 | `eval.rs` | CIEDE2000 による再現度、輪郭のずれ、目標と採点 | – |
 | 描画 | `raster.rs` | 書き出す path の d を usvg と同じ手順で tiny-skia のパスにして描く（resvg と同じ画素）。読んだパスと線の輪郭を覚えておく | – |
 
-依存は `image`・`resvg`・`svgtypes`（resvg が使う path の読み込み）・`clap`・`flate2` だけで、残りは Rust で自前実装している。描画は tiny-skia（resvg の描画部分）。仕上げと簡約では SVG の文字列を読まずに、resvg と同じ画素を描く。
+依存は `image`・`resvg`・`svgtypes`（resvg が使う path の読み込み）・`clap`・`flate2` と、`experiments/mixed` だけが使う `matrixmultiply`（行列の積）だけで、残りは Rust で自前実装している。描画は tiny-skia（resvg の描画部分）。仕上げと簡約では SVG の文字列を読まずに、resvg と同じ画素を描く。
 
 ## 1. 色の量子化
 
