@@ -422,6 +422,7 @@ pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Vec<usize>> {
         let Some(mut best) = around(&bounds, &block) else { continue };
         // 透けて見える模様の縁を、面の辺と取り違えて、面が切れていることがある。面とみなせなければ、辺を 1 本外して囲み直し、
         // みなせるもののうち一番広いものを採る。みなせるなら、ほかの辺も、外しても面とみなせる限り外して広げる。
+        // 広い面は、どちらの場合も厳しい方の条件で確かめる。
         // 外しても塊が変わらない辺は、外しても結果は変わらない
         let mut found = best.is_veil(&q, false);
         if !found && best.on >= ON_AGAIN {
@@ -440,7 +441,7 @@ pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Vec<usize>> {
                 let l = bounds.remove(k);
                 let wider = gather(px, w, h, &q, &bounds);
                 let more = wider.len() > block.len();
-                match more.then(|| around(&bounds, &wider)).flatten().filter(|r| r.is_veil(&q, false)) {
+                match more.then(|| around(&bounds, &wider)).flatten().filter(|r| r.is_veil(&q, r.area >= BROAD)) {
                     Some(r) if r.body.len() > best.body.len() => (best, block) = (r, wider),
                     _ => bounds.insert(k, l),
                 }
