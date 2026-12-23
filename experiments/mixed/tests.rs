@@ -1,0 +1,179 @@
+//! 手続き的に作った小さな画像での確認。
+
+use super::measure::{self, contrast};
+use super::segment::{Class, segment};
+
+const W: usize = 320;
+const H: usize = 240;
+
+type Px = Vec<[u8; 3]>;
+
+/// 写真の代わり: なだらかな色むらに、細かい揺らぎを乗せたもの
+fn grainy(seed: u64) -> impl FnMut(usize, usize) -> [u8; 3] {
+    let mut rng = crate::quantize::Rng(seed);
+    move |x, y| {
+        let (x, y) = (x as f64, y as f64);
+        let base = [
+            120.0 + 60.0 * (x / 23.0).sin() * (y / 31.0).cos(),
+            110.0 + 50.0 * (x / 17.0 + y / 29.0).sin(),
+            90.0 + 40.0 * (y / 19.0).cos(),
+        ];
+        let n = 24.0 * (rng.f64() - 0.5);
+        base.map(|v| (v + n + 6.0 * (rng.f64() - 0.5)).clamp(0.0, 255.0) as u8)
+    }
+}
+
+fn fill(px: &mut Px, [x0, y0, x1, y1]: [usize; 4], mut f: impl FnMut(usize, usize) -> [u8; 3]) {
+    for y in y0..y1 {
+        for x in x0..x1 {
+            px[y * W + x] = f(x, y);
+        }
+    }
+}
+
+/// 文字の代わり: 太さ 3px の「E」に似た形を n 個並べる (1 文字 12×20px、間隔 4px)
+fn letters(px: &mut Px, x0: usize, y0: usize, n: usize, c: [u8; 3]) {
+    for k in 0..n {
+        let x = x0 + 16 * k;
+        fill(px, [x, y0, x + 3, y0 + 20], |_, _| c);
+        for y in [y0, y0 + 8, y0 + 17] {
+            fill(px, [x, y, x + 12, y + 3], |_, _| c);
+        }
+    }
+}
+
+fn share(class: &[Class], [x0, y0, x1, y1]: [usize; 4], c: Class) -> f64 {
+    let n = (y0..y1).flat_map(|y| (x0..x1).map(move |x| y * W + x)).filter(|&i| class[i] == c).count();
+    n as f64 / ((x1 - x0) * (y1 - y0)) as f64
+}
+
+/// 白地に、写真・単色の四角・文字を並べた画像
+fn page() -> Px {
+    let mut px = vec![[255; 3]; W * H];
+    fill(&mut px, [20, 20, 160, 140], grainy(1));
+    fill(&mut px, [200, 40, 280, 120], |_, _| [20, 99, 200]);
+    letters(&mut px, 30, 180, 8, [40, 40, 40]);
+    px
+}
+
+#[test]
+fn separates_photo_solid_and_text() {
+    let s = segment(&page(), W, H);
+    assert!(share(&s.class, [22, 22, 158, 138], Class::Photo) > 0.99);
+    assert!(share(&s.class, [200, 40, 280, 120], Class::Graphic) > 0.99);
+    assert!(share(&s.class, [165, 0, 195, 170], Class::Graphic) > 0.99);
+    assert_eq!(s.lines.len(), 1, "{:?}", s.lines.iter().map(|l| l.bbox).collect::<Vec<_>>());
+    let l = &s.lines[0];
+    assert_eq!((l.bbox, l.size(), l.on_flat, l.vertical), ([30, 180, 153, 199], 20, true, false));
+    assert_eq!((l.color, l.ground), ([40; 3], [255; 3]));
+}
+
+#[test]
+fn text_on_photo_is_a_line_over_photo() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], grainy(2));
+    letters(&mut px, 40, 100, 8, [255; 3]);
+    let s = segment(&px, W, H);
+    assert_eq!(s.lines.len(), 1);
+    assert!(!s.lines[0].on_flat);
+    assert_eq!(s.lines[0].color, [255; 3]);
+    assert!(share(&s.class, [0, 0, W, 90], Class::Photo) > 0.99);
+}
+
+/// 写真だけ・図形だけの画像に、ほかの種類は出ない
+#[test]
+fn plain_images_have_one_class() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], grainy(3));
+    assert!(segment(&px, W, H).class.iter().all(|&c| c == Class::Photo));
+    let px = vec![[240, 200, 90]; W * H];
+    assert!(segment(&px, W, H).class.iter().all(|&c| c == Class::Graphic));
+}
+
+/// 直線の勾配と円の勾配は図形。勾配にむらと揺らぎを乗せたもの (空のような所) は写真
+#[test]
+fn rendered_gradient_is_graphic_but_uneven_one_is_not() {
+    let mut px = vec![[0; 3]; W * H];
+    let lin = |x: usize, y: usize| (x as f64 * 0.3 + y as f64 * 0.4) as u8;
+    fill(&mut px, [0, 0, W, H], |x, y| [40 + lin(x, y), 90 + lin(x, y) / 2, 200]);
+    assert!(share(&segment(&px, W, H).class, [0, 0, W, H], Class::Graphic) > 0.99);
+    fill(&mut px, [0, 0, W, H], |x, y| {
+        let r = (x as f64 - 100.0).hypot(y as f64 - 90.0);
+        [(250.0 - 0.6 * r) as u8, (220.0 - 0.5 * r) as u8, 160]
+    });
+    assert!(share(&segment(&px, W, H).class, [0, 0, W, H], Class::Graphic) > 0.99);
+    let mut rng = crate::quantize::Rng(4);
+    fill(&mut px, [0, 0, W, H], |x, y| {
+        let (x, y) = (x as f64, y as f64);
+        let v = 0.4 * y + 5.0 * (x / 37.0).sin() * (y / 23.0).cos() + 2.0 * rng.f64();
+        [(90.0 + v) as u8, (140.0 + v) as u8, (200.0 + v / 2.0) as u8]
+    });
+    assert!(share(&segment(&px, W, H).class, [0, 0, W, H], Class::Photo) > 0.99);
+}
+
+/// 薄い 2 色の縞は、隣との色の差が小さくても図形で、文字の行にもならない
+#[test]
+fn pale_stripes_are_graphic() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], |x, y| if (x + y) / 34 % 2 == 0 { [243, 248, 238] } else { [233, 228, 216] });
+    let s = segment(&px, W, H);
+    assert!(s.class.iter().all(|&c| c == Class::Graphic));
+    assert!(s.lines.is_empty());
+}
+
+/// 写真がわずかに (2%) 透ける白い面は図形。透け方が強いと、下の写真の揺らぎが残って写真になる
+#[test]
+fn veil_over_photo_is_graphic() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], grainy(5));
+    let below = px.clone();
+    fill(&mut px, [40, 60, 280, 200], |x, y| below[y * W + x].map(|v| (0.98 * 255.0 + 0.02 * v as f64).round() as u8));
+    let s = segment(&px, W, H);
+    assert!(share(&s.class, [44, 64, 276, 196], Class::Graphic) > 0.99);
+    assert!(share(&s.class, [0, 0, W, 54], Class::Photo) > 0.99);
+}
+
+/// 写真の中の白飛び (輪郭が細かく曲がる、ほぼ白の所) は、同じ色に集まっていても図形にしない
+#[test]
+fn blown_out_area_is_not_graphic() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], grainy(6));
+    let mut rng = crate::quantize::Rng(7);
+    let edge = |t: f64| 9.0 * (t / 5.0).sin() + 7.0 * (t / 2.3).cos() + 5.0 * (t / 1.1).sin();
+    fill(&mut px, [60, 40, 260, 200], |x, y| {
+        let (dx, dy) = (x as f64 - 160.0, y as f64 - 120.0);
+        let inside = dx.hypot(dy) < 60.0 + edge(dy.atan2(dx) * 60.0);
+        let v = 250 + (rng.f64() * 5.0) as u8;
+        if inside { [v, 252, v] } else { [110, 120, 90].map(|c| c + (rng.f64() * 30.0) as u8) }
+    });
+    assert!(segment(&px, W, H).class.iter().all(|&c| c != Class::Graphic));
+}
+
+#[test]
+fn measures_shares_and_vectorizes_only_flat_parts() {
+    let px = page();
+    let s = segment(&px, W, H);
+    let r = measure::measure(&px, W, H, &s, 4);
+    assert_eq!(r.area.iter().sum::<usize>(), W * H);
+    let photo = r.area[0] as f64 / (140.0 * 120.0);
+    assert!((photo - 1.0).abs() < 0.02, "{photo}");
+    assert_eq!(r.photos.len(), 1);
+    // 図形は白地と青の 2 色、文字は 1 色
+    assert_eq!((r.graphic.colors, r.text.colors), (2, 1));
+    assert_eq!(r.colors[0].0, [255; 3]);
+    assert!(r.de.unwrap() < 0.5, "{:?}", r.de);
+    // 写真の所は何も描かない: 描いても背景の白のまま
+    let out = crate::render(&r.svg, W as u32, H as u32);
+    assert!((40..120).all(|y| (40..140).all(|x| out[y * W + x] == [255; 3])));
+    // 塗りの path も写真の所を通らない (白で塗っていない)
+    let black = r.svg.replacen("<g ", r##"<rect width="320" height="240" fill="#000"/><g "##, 1);
+    let out = crate::render(&black, W as u32, H as u32);
+    assert!((40..120).all(|y| (40..140).all(|x| out[y * W + x] == [0; 3])));
+}
+
+#[test]
+fn contrast_ratio_matches_wcag() {
+    assert!((contrast([0; 3], [255; 3]) - 21.0).abs() < 1e-9);
+    assert!((contrast([119; 3], [255; 3]) - 4.48).abs() < 0.01);
+    assert_eq!(contrast([10, 20, 30], [10, 20, 30]), 1.0);
+}

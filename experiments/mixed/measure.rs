@@ -1,0 +1,266 @@
+//! 分けた結果を量る。
+//!
+//! - 面積の割合 (写真・図形・文字)。図形は、一番広い 1 色 (地の色) とそれ以外にも分ける
+//! - 写真: 領域ごとの枠・面積・長方形らしさ・細かさ
+//! - 文字: 行ごとの枠・大きさ・色・地とのコントラスト比・太さ・載っている所
+//! - 図形と文字: 写真の所を透明にして vecfit でベクタ化したときの、色数・区間の数・バイト数・元の画像との色の差
+
+use super::flat;
+use super::segment::{self, Class, Segmented};
+use super::text::{self, Line};
+use std::path::{Path, PathBuf};
+
+/// 写真の領域として数える広さの下限 [px²]
+const REGION_MIN: usize = 900;
+/// 行ごとの文字の色のうち、同じ色とみなす差の上限 (アンチエイリアスと圧縮で、同じ色でも少しずれる)
+const TEXT_SAME: i32 = 32;
+
+pub struct Region {
+    pub bbox: [usize; 4],
+    pub area: usize,
+    /// 平らでない画素 (3×3 の近傍での色の幅が flat::TAU を超える) の割合
+    pub detail: f64,
+}
+
+/// 種類 1 つ分のベクタ化の量
+#[derive(Default)]
+pub struct Cost {
+    pub colors: usize,
+    pub segments: usize,
+    pub bytes: usize,
+}
+
+pub struct Report {
+    pub w: usize,
+    pub h: usize,
+    /// 写真・図形・文字の画素数
+    pub area: [usize; 3],
+    pub photos: Vec<Region>,
+    pub lines: Vec<Line>,
+    /// 図形の色と画素数 (多い順)
+    pub colors: Vec<([u8; 3], usize)>,
+    pub graphic: Cost,
+    pub text: Cost,
+    /// ベクタ化した所の、元の画像との色の差 (ΔE00) の平均。写真に接する画素は除く。写真しか無ければ None
+    pub de: Option<f64>,
+    pub svg: String,
+}
+
+/// WCAG のコントラスト比 (1〜21)
+pub fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+    let lum = |c: [u8; 3]| {
+        let f = |v: u8| {
+            let v = v as f64 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]) + 0.05
+    };
+    let (a, b) = (lum(a), lum(b));
+    a.max(b) / a.min(b)
+}
+
+pub fn measure(px: &[[u8; 3]], w: usize, h: usize, s: &Segmented, k: usize) -> Report {
+    let area = [Class::Photo, Class::Graphic, Class::Text].map(|c| s.class.iter().filter(|&&x| x == c).count());
+    let r3 = flat::range3(px, w, h);
+    let photos = text::components(|i| s.class[i] == Class::Photo, w * h, w)
+        .into_iter()
+        .filter(|m| m.len() >= REGION_MIN)
+        .map(|m| {
+            let mut b = [usize::MAX, usize::MAX, 0, 0];
+            for &i in &m {
+                b = [b[0].min(i % w), b[1].min(i / w), b[2].max(i % w), b[3].max(i / w)];
+            }
+            Region { bbox: b, area: m.len(), detail: m.iter().filter(|&&i| r3[i] > flat::TAU).count() as f64 / m.len() as f64 }
+        })
+        .collect();
+    let v = vectorize(px, w, h, s, k);
+    Report { w, h, area, photos, lines: s.lines.clone(), colors: v.colors, graphic: v.graphic, text: v.text, de: v.de, svg: v.svg }
+}
+
+struct Vectorized {
+    colors: Vec<([u8; 3], usize)>,
+    graphic: Cost,
+    text: Cost,
+    de: Option<f64>,
+    svg: String,
+}
+
+/// 図形は k-means で、文字は行ごとの色 (文字と縁取り) で量子化し、1 つの重ね順にしてベクタ化する。
+/// 小さい文字を k-means で分けると、筆画がにじみの色ごとに割れて切れ切れになる。
+/// 写真は一番下 (ランク 0) の色として扱い、書き出さない。vecfit のレイヤは下の色の上にはみ出さないので、写真の所は透明になる
+fn vectorize(px: &[[u8; 3]], w: usize, h: usize, s: &Segmented, k: usize) -> Vectorized {
+    let class = &s.class;
+    let pick = |c: Class| (0..w * h).filter(|&i| class[i] == c).collect::<Vec<usize>>();
+    let mut palette = vec![text::median_color(px, &pick(Class::Photo))];
+    let mut labels = vec![0u8; w * h];
+    let m = pick(Class::Graphic);
+    if !m.is_empty() {
+        let q = crate::quantize::kmeans(&m.iter().map(|&i| px[i]).collect::<Vec<_>>(), k, 30, 1);
+        for (&i, l) in m.iter().zip(&q.labels) {
+            labels[i] = 1 + l;
+        }
+        palette.extend(q.palette);
+    }
+    let last_graphic = palette.len() - 1;
+    // 縁取りは文字の下に敷くので、先に並べる
+    for c in s.lines.iter().filter_map(|l| l.outline).chain(s.lines.iter().map(|l| l.color)) {
+        if palette.len() < 256 && palette[last_graphic + 1..].iter().all(|p| flat::cdiff(*p, c) > TEXT_SAME) {
+            palette.push(c);
+        }
+    }
+    // 行に入らない文字の画素 (写真の上の太い縁取りなど) に、近い色が無ければ足す
+    let far = |i: &usize| palette[last_graphic + 1..].iter().all(|p| flat::cdiff(*p, px[*i]) > 2 * TEXT_SAME);
+    let rest: Vec<usize> = pick(Class::Text).into_iter().filter(far).collect();
+    if !rest.is_empty() && palette.len() < 256 {
+        palette.insert(last_graphic + 1, text::median_color(px, &rest));
+    }
+    let nearest = |c: [u8; 3], of: &dyn Fn(usize) -> bool| {
+        (last_graphic + 1..palette.len()).filter(|&r| of(r)).min_by_key(|&r| flat::cdiff(palette[r], c)).unwrap_or(0) as u8
+    };
+    for i in pick(Class::Text) {
+        labels[i] = nearest(px[i], &|_| true);
+    }
+    for l in &s.lines {
+        let own = [Some(l.color), l.outline].map(|c| c.map(|c| nearest(c, &|_| true) as usize));
+        for &i in &l.ink {
+            labels[i] = nearest(px[i], &|r| own.contains(&Some(r)));
+        }
+    }
+    crate::layers::cleanup(&mut labels, px, &palette, w, h, 4.0, 0.6);
+    for (l, _) in labels.iter_mut().zip(class).filter(|(_, c)| **c == Class::Photo) {
+        *l = 0;
+    }
+    let prm = crate::fit::Params { tol: 1.0, corner_deg: 50.0 };
+    let (mut groups, mut cost) = ([String::new(), String::new()], [Cost::default(), Cost::default()]);
+    let mut colors = Vec::new();
+    for (rank, &color) in palette.iter().enumerate().skip(1) {
+        let g = (rank > last_graphic) as usize;
+        let mask = crate::layers::layer_mask(&labels, rank as u8, w, h, true);
+        let shapes = crate::fill_shapes(&mask, w, h, 4.0, &prm, &mut Default::default());
+        if shapes.is_empty() {
+            continue;
+        }
+        let layer = [crate::Layer { color, shapes, strokes: Vec::new(), groups: Vec::new() }];
+        let st = crate::count(&layer);
+        let path = crate::svg_of(&[crate::layer_paths(&layer[0], 1, 1.0)], w, h);
+        // <svg …> と </svg> の間
+        let path = &path[path.find('>').unwrap() + 1..path.len() - "</svg>".len()];
+        cost[g].colors += 1;
+        cost[g].segments += st.ellipses + st.lines + st.cubics + st.quads;
+        cost[g].bytes += path.len();
+        groups[g] += path;
+        if g == 0 {
+            colors.push((color, labels.iter().filter(|&&l| l == rank as u8).count()));
+        }
+    }
+    colors.sort_by_key(|c| std::cmp::Reverse(c.1));
+    let [a, b] = groups;
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}"><g id="graphic">{a}</g><g id="text">{b}</g></svg>"#);
+    // 写真の縁の画素は、透明な所と混ざるので比べない
+    let photo: Vec<bool> = labels.iter().map(|&l| l == 0).collect();
+    let far = crate::eval::distance_to(&photo, w, h);
+    let inner: Vec<usize> = (0..w * h).filter(|&i| far.as_ref().is_none_or(|d| d[i] > 1.5)).collect();
+    let de = (!inner.is_empty()).then(|| {
+        let de = crate::eval::de_map(px, &crate::render(&svg, w as u32, h as u32));
+        inner.iter().map(|&i| de[i]).sum::<f64>() / inner.len() as f64
+    });
+    let [graphic, text] = cost;
+    Vectorized { colors, graphic, text, de, svg }
+}
+
+impl Report {
+    fn pct(&self, n: usize) -> f64 {
+        100.0 * n as f64 / (self.w * self.h) as f64
+    }
+
+    const COLUMNS: &str = "画像\t写真%\t図形%\tうち地の色%\t文字%\t写真の領域\t文字の行\tうち写真の上\t文字の大きさ px\t最小コントラスト比\t図形の色数\t図形の区間\t図形 B\t文字 B\tΔE";
+
+    fn row(&self, name: &str) -> String {
+        let [p, g, t] = self.area.map(|n| self.pct(n));
+        let ground = self.pct(self.colors.first().map_or(0, |c| c.1));
+        let sizes = || self.lines.iter().map(Line::size);
+        let size = sizes().min().zip(sizes().max()).map_or("-".into(), |(a, b)| format!("{a}-{b}"));
+        let ratio = self.lines.iter().map(|l| contrast(l.color, l.ground)).reduce(f64::min).map_or("-".into(), |v| format!("{v:.1}"));
+        let de = self.de.map_or("-".into(), |v| format!("{v:.2}"));
+        let over = self.lines.iter().filter(|l| !l.on_flat).count();
+        format!(
+            "{name}\t{p:.1}\t{g:.1}\t{ground:.1}\t{t:.1}\t{}\t{}\t{over}\t{size}\t{ratio}\t{}\t{}\t{}\t{}\t{de}",
+            self.photos.len(),
+            self.lines.len(),
+            self.graphic.colors,
+            self.graphic.segments,
+            self.graphic.bytes,
+            self.text.bytes,
+        )
+    }
+
+    fn json(&self) -> String {
+        let hex = crate::svgout::hex;
+        let list = |v: Vec<String>| if v.is_empty() { "[]".into() } else { format!("[\n    {}\n  ]", v.join(",\n    ")) };
+        let [p, g, t] = self.area.map(|n| self.pct(n));
+        let photos = self.photos.iter().map(|r| {
+            let b = r.bbox;
+            let rect = r.area as f64 / ((b[2] - b[0] + 1) * (b[3] - b[1] + 1)) as f64;
+            format!(r#"{{"bbox": {b:?}, "area_pct": {:.2}, "rectangularity": {rect:.3}, "detail": {:.3}}}"#, self.pct(r.area), r.detail)
+        });
+        let lines = self.lines.iter().map(|l| {
+            format!(
+                r#"{{"bbox": {:?}, "vertical": {}, "on": "{}", "size_px": {}, "size_pct": {:.2}, "stroke_px": {:.1}, "color": "{}", "outline": {}, "ground": "{}", "contrast": {:.2}, "ink_pct": {:.3}}}"#,
+                l.bbox,
+                l.vertical,
+                if l.on_flat { "graphic" } else { "photo" },
+                l.size(),
+                100.0 * l.size() as f64 / self.w.min(self.h) as f64,
+                l.stroke,
+                hex(l.color),
+                l.outline.map_or("null".into(), |c| format!("\"{}\"", hex(c))),
+                hex(l.ground),
+                contrast(l.color, l.ground),
+                self.pct(l.ink.len()),
+            )
+        });
+        let colors = self.colors.iter().map(|(c, n)| format!(r#"{{"color": "{}", "area_pct": {:.2}}}"#, hex(*c), self.pct(*n)));
+        let cost = |c: &Cost| format!(r#"{{"colors": {}, "segments": {}, "bytes": {}}}"#, c.colors, c.segments, c.bytes);
+        format!(
+            "{{\n  \"width\": {}, \"height\": {},\n  \"area_pct\": {{\"photo\": {p:.2}, \"graphic\": {g:.2}, \"text\": {t:.2}}},\n  \"photos\": {},\n  \"lines\": {},\n  \"graphic_colors\": {},\n  \"vector\": {{\"graphic\": {}, \"text\": {}, \"delta_e\": {}}}\n}}\n",
+            self.w,
+            self.h,
+            list(photos.collect()),
+            list(lines.collect()),
+            list(colors.collect()),
+            cost(&self.graphic),
+            cost(&self.text),
+            self.de.map_or("null".into(), |v| format!("{v:.3}")),
+        )
+    }
+}
+
+/// 1 つの種類の画素だけを残し、ほかを透明にした PNG
+fn write_part(path: &Path, px: &[[u8; 3]], class: &[Class], keep: Class, w: usize, h: usize) {
+    let buf: Vec<u8> = px.iter().zip(class).flat_map(|(p, &c)| if c == keep { [p[0], p[1], p[2], 255] } else { [0; 4] }).collect();
+    image::save_buffer(path, &buf, w as u32, h as u32, image::ColorType::Rgba8).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+}
+
+pub fn run(images: &[PathBuf], out_dir: Option<&Path>, k: usize, threads: usize) {
+    let rows = crate::par_map(images.len(), threads, |i| {
+        let (px, w, h) = crate::read_image(&images[i]);
+        let s = segment::segment(&px, w, h);
+        let r = measure(&px, w, h, &s, k);
+        if let Some(d) = out_dir {
+            let d = d.join(super::out_name(&images[i]));
+            std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display()));
+            for (name, c) in [("photo", Class::Photo), ("graphic", Class::Graphic), ("text", Class::Text)] {
+                write_part(&d.join(format!("{name}.png")), &px, &s.class, c, w, h);
+            }
+            super::write_png(&d.join("classes.png"), &super::overlay(&px, &s), w, h);
+            for (name, body) in [("flat.svg", &r.svg), ("report.json", &r.json())] {
+                std::fs::write(d.join(name), body).unwrap_or_else(|e| panic!("{}: {e}", d.join(name).display()));
+            }
+        }
+        r.row(&images[i].file_name().unwrap().to_string_lossy())
+    });
+    println!("{}", Report::COLUMNS);
+    for r in rows {
+        println!("{r}");
+    }
+}
