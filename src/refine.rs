@@ -338,8 +338,18 @@ pub struct Ctx<'a> {
     pub tol: f64,
 }
 
+/// v as f32 / 255.0 の表 (描いた画素を浮動小数にするたびに割り算しないため。値は同じ)
+static UNIT: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| std::array::from_fn(|v| v as f32 / 255.0));
+
+/// RGBA の 1 画素 (tiny-skia の画素) の RGB を 0〜1 に。u は UNIT (呼ぶ側で一度だけ取る)
+#[inline]
+fn unit_rgb(u: &[f32; 256], c: &[u8]) -> [f32; 3] {
+    [u[c[0] as usize], u[c[1] as usize], u[c[2] as usize]]
+}
+
 fn to_f32(px: &[[u8; 3]]) -> Vec<[f32; 3]> {
-    px.iter().map(|c| c.map(|v| v as f32 / 255.0)).collect()
+    let u = &*UNIT;
+    px.iter().map(|c| c.map(|v| u[v as usize])).collect()
 }
 
 impl Ctx<'_> {
@@ -352,7 +362,8 @@ impl Ctx<'_> {
     /// 書き出す SVG を resvg で描いたのと同じ画素 (raster::draw: SVG の文字列を読まずに描く)
     fn render(&self, m: &Model, prec: u32) -> Vec<[f32; 3]> {
         let pm = crate::raster::draw(&self.paths(&m.to_layers(), prec), (0, 0, self.w as u32, self.h as u32));
-        pm.data().chunks(4).map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]).collect()
+        let u = &*UNIT;
+        pm.data().chunks_exact(4).map(|c| unit_rgb(u, c)).collect()
     }
     /// 矩形 [x0, x1) × [y0, y1) に触れうる図形と線だけのレイヤ。矩形の中の描画は全体と同じになる
     /// (矩形に触れない閉じた輪郭は、矩形の中の巻き数に寄与しない)。図形が多いと、全体を描くより速い
@@ -381,9 +392,10 @@ impl Ctx<'_> {
             &self.paths(&self.layers_near(m, (x0, y0, x1, y1)), prec),
             (x0 as u32, y0 as u32, rw as u32, (y1 - y0) as u32),
         );
+        let u = &*UNIT;
         for (y, row) in (y0..y1).zip(pm.data().chunks(rw * 4)) {
-            for (d, c) in img[y * self.w + x0..y * self.w + x1].iter_mut().zip(row.chunks(4)) {
-                *d = [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
+            for (d, c) in img[y * self.w + x0..y * self.w + x1].iter_mut().zip(row.chunks_exact(4)) {
+                *d = unit_rgb(u, c);
             }
         }
     }
@@ -412,12 +424,15 @@ impl Ctx<'_> {
 
 fn sample(img: &[[f32; 3]], w: usize, h: usize, q: P) -> [f32; 3] {
     // 画素中心は (x+0.5, y+0.5)
-    let x = (q.x - 0.5).clamp(0.0, (w - 1) as f64);
-    let y = (q.y - 0.5).clamp(0.0, (h - 1) as f64);
-    // x, y ≥ 0 なので切り捨ては floor と同じ (floor は libm を呼ぶので遅い)
-    let (x0, y0) = (x as usize, y as usize);
+    // 大きさは u32 を経て f64 にする (usize からの変換より命令が少ない。値は同じ)
+    let x = (q.x - 0.5).clamp(0.0, (w - 1) as u32 as f64);
+    let y = (q.y - 0.5).clamp(0.0, (h - 1) as u32 as f64);
+    // x, y ≥ 0 なので切り捨ては floor と同じ (floor は libm を呼ぶので遅い)。
+    // i32 を経るのは、usize との変換 (符号なし 64 bit) より命令が少ないため。値は同じ (0 ≤ x, y < 画像の大きさ)
+    let (xi, yi) = (x as i32, y as i32);
+    let (x0, y0) = (xi as usize, yi as usize);
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-    let (fx, fy) = ((x - x0 as f64) as f32, (y - y0 as f64) as f32);
+    let (fx, fy) = ((x - xi as f64) as f32, (y - yi as f64) as f32);
     let g = |xx: usize, yy: usize| img[yy * w + xx];
     std::array::from_fn(|c| {
         g(x0, y0)[c] * (1.0 - fx) * (1.0 - fy) + g(x1, y0)[c] * fx * (1.0 - fy) + g(x0, y1)[c] * (1.0 - fx) * fy + g(x1, y1)[c] * fx * fy
