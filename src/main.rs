@@ -435,7 +435,7 @@ fn width_str(width: f64, prec: u32) -> String {
 }
 
 /// 線を書き出す太さの文字列ごとにまとめる (出てきた順)
-fn stroke_groups(strokes: &[stroke::Stroke], prec: u32, tol: f64) -> Vec<(String, svgout::PathWriter)> {
+fn stroke_groups<'a>(strokes: impl IntoIterator<Item = &'a stroke::Stroke>, prec: u32, tol: f64) -> Vec<(String, svgout::PathWriter)> {
     let mut by_width: Vec<(String, svgout::PathWriter)> = Vec::new();
     for st in strokes {
         let wd = width_str(st.width, prec);

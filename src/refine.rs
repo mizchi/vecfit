@@ -115,6 +115,26 @@ fn to_mshape(s: &Shape) -> MShape {
     }
 }
 
+/// モデルの図形を決める値を鍵に書く (書き出しの文字列を覚えるため)。Shape の鍵 (svgout) とは頭の数で分ける
+fn mshape_key(k: &mut Vec<u64>, m: &MShape) {
+    match m {
+        MShape::Ellipse { v, sweep } => {
+            k.push(20);
+            k.extend(v.map(f64::to_bits));
+            k.push(*sweep as u64);
+        }
+        MShape::Path { pts, segs } => {
+            k.extend([21, pts.len() as u64]);
+            k.extend(pts.iter().flat_map(|q| [q.x.to_bits(), q.y.to_bits()]));
+            for s in segs {
+                let idx = s.idx();
+                k.push(idx.len() as u64);
+                k.extend(idx.iter().map(|&i| i as u64));
+            }
+        }
+    }
+}
+
 fn to_shape(m: &MShape) -> Shape {
     match m {
         MShape::Ellipse { v, sweep } => Shape::Ellipse { c: p(v[0], v[1]), rx: v[2], ry: v[3], rot: v[4].to_degrees(), sweep: *sweep },
@@ -205,24 +225,30 @@ impl Model {
     }
     /// 部分たちの制御点を含む矩形 (最小, 最大)。線は太さの半分、楕円は長いほうの半径まで広げる
     fn parts_bbox(&self, parts: &[Part]) -> Option<(P, P)> {
-        let mut q: Vec<(P, f64)> = Vec::new();
+        // 点を並べた配列を作らずに、同じ順で最小・最大を取る (値は同じ)
+        let mut b: Option<(P, P)> = None;
+        let mut add = |x: P, r: f64| {
+            let (l, h) = (p(x.x - r, x.y - r), p(x.x + r, x.y + r));
+            b = Some(match b {
+                None => (l, h),
+                Some((lo, hi)) => (p(lo.x.min(l.x), lo.y.min(l.y)), p(hi.x.max(h.x), hi.y.max(h.y))),
+            });
+        };
         for &part in parts {
             match part {
                 Part::Shape(li, si) => match self.shapes.get(li).and_then(|ss| ss.get(si)) {
-                    Some(MShape::Path { pts, .. }) => q.extend(pts.iter().map(|&x| (x, 0.0))),
-                    Some(MShape::Ellipse { v, .. }) => q.push((p(v[0], v[1]), v[2].abs().max(v[3].abs()))),
+                    Some(MShape::Path { pts, .. }) => pts.iter().for_each(|&x| add(x, 0.0)),
+                    Some(MShape::Ellipse { v, .. }) => add(p(v[0], v[1]), v[2].abs().max(v[3].abs())),
                     None => {}
                 },
                 Part::Stroke(li, k) => {
                     if let Some(s) = self.strokes.get(li).and_then(|ss| ss.get(k)) {
-                        q.extend(stroke_cps(s).into_iter().map(|x| (x, s.width / 2.0)));
+                        for_stroke_cps(s, |x| add(x, s.width / 2.0));
                     }
                 }
             }
         }
-        let lo = q.iter().map(|&(x, r)| p(x.x - r, x.y - r)).reduce(|a, b| p(a.x.min(b.x), a.y.min(b.y)))?;
-        let hi = q.iter().map(|&(x, r)| p(x.x + r, x.y + r)).reduce(|a, b| p(a.x.max(b.x), a.y.max(b.y)))?;
-        Some((lo, hi))
+        b
     }
     /// 図形と線を params() と同じ順に並べたもの
     fn parts(&self) -> Vec<Part> {
@@ -311,6 +337,18 @@ impl Model {
 const WIDTH_SNAP: f64 = 0.3;
 
 /// 線の制御点 (始点、続けて各セグメントの制御点と終点)
+/// stroke_cps と同じ順に、制御点ごとに f を呼ぶ (配列を作らない)
+fn for_stroke_cps(s: &Stroke, mut f: impl FnMut(P)) {
+    f(s.start);
+    for sg in &s.segs {
+        match sg {
+            Seg::Line(e) => f(*e),
+            Seg::Quad(c, e) => [*c, *e].into_iter().for_each(&mut f),
+            Seg::Cubic(c1, c2, e) => [*c1, *c2, *e].into_iter().for_each(&mut f),
+        }
+    }
+}
+
 fn stroke_cps(s: &Stroke) -> Vec<P> {
     let mut q = vec![s.start];
     for sg in &s.segs {
@@ -377,18 +415,40 @@ impl Ctx<'_> {
     pub fn svg(&self, m: &Model, prec: u32) -> String {
         crate::to_svg(&m.to_layers(), self.w, self.h, prec, self.tol)
     }
-    fn paths(&self, layers: &[Layer], prec: u32) -> Vec<crate::LayerPaths> {
-        layers.iter().map(|l| crate::layer_paths(l, prec, self.tol)).collect()
+    /// モデルの全体を書き出す path (to_layers してから layer_paths するのと同じ文字列)
+    fn paths(&self, m: &Model, prec: u32) -> Vec<crate::LayerPaths> {
+        self.paths_where(m, prec, |_| true)
+    }
+    /// keep が真の図形・線だけを書き出す path。Layer を作らずに、モデルから直に書く
+    /// (図形ごとの文字列は、モデルの図形を鍵に覚える。同じモデルの図形は同じ Shape になるので、文字列も同じ)
+    fn paths_where(&self, m: &Model, prec: u32, keep: impl Fn(Part) -> bool) -> Vec<crate::LayerPaths> {
+        (0..m.colors.len())
+            .filter(|&li| m.live(li))
+            .map(|li| {
+                let mut shapes = (0..m.shapes[li].len()).filter(|&si| keep(Part::Shape(li, si))).peekable();
+                let fill = shapes.peek().is_some().then(|| {
+                    let mut pw = crate::svgout::PathWriter::new(prec, self.tol);
+                    for si in shapes {
+                        let sh = &m.shapes[li][si];
+                        pw.cached(|k| mshape_key(k, sh), |w| w.shape(&to_shape(sh)));
+                    }
+                    pw.d
+                });
+                let strokes = (0..m.strokes[li].len()).filter(|&k| keep(Part::Stroke(li, k))).map(|k| &m.strokes[li][k]);
+                let strokes = crate::stroke_groups(strokes, prec, self.tol).into_iter().map(|(wd, pw)| (wd, pw.d)).collect();
+                crate::LayerPaths { color: m.colors[li], fill, strokes }
+            })
+            .collect()
     }
     /// 書き出す SVG を resvg で描いたのと同じ画素 (raster::draw: SVG の文字列を読まずに描く)
     fn render(&self, m: &Model, prec: u32) -> Vec<Px> {
-        let pm = crate::raster::draw(&self.paths(&m.to_layers(), prec), (0, 0, self.w as u32, self.h as u32));
+        let pm = crate::raster::draw(&self.paths(m, prec), (0, 0, self.w as u32, self.h as u32));
         let u = &*UNIT;
         pm.data().chunks_exact(4).map(|c| unit_rgb(u, c)).collect()
     }
     /// render と同じく全体を描いて、矩形 [x0, x1) × [y0, y1) の画素だけを浮動小数にする (ほかは 0)
     fn render_within(&self, m: &Model, prec: u32, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> Vec<Px> {
-        let pm = crate::raster::draw(&self.paths(&m.to_layers(), prec), (0, 0, self.w as u32, self.h as u32));
+        let pm = crate::raster::draw(&self.paths(m, prec), (0, 0, self.w as u32, self.h as u32));
         let mut img = vec![[0.0; 4]; self.w * self.h];
         let u = &*UNIT;
         for y in y0..y1 {
@@ -401,7 +461,7 @@ impl Ctx<'_> {
     }
     /// 矩形 [x0, x1) × [y0, y1) に触れうる図形と線だけのレイヤ。矩形の中の描画は全体と同じになる
     /// (矩形に触れない閉じた輪郭は、矩形の中の巻き数に寄与しない)。図形が多いと、全体を描くより速い
-    fn layers_near(&self, m: &Model, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> Vec<Layer> {
+    fn paths_near(&self, m: &Model, (x0, y0, x1, y1): (usize, usize, usize, usize), prec: u32) -> Vec<crate::LayerPaths> {
         // AA で輪郭から 1px ほど外まで色が付くので、余裕を持って広げる
         const PAD: f64 = 2.0;
         let hit = |part: Part| {
@@ -409,23 +469,12 @@ impl Ctx<'_> {
                 hi.x + PAD >= x0 as f64 && lo.x - PAD <= x1 as f64 && hi.y + PAD >= y0 as f64 && lo.y - PAD <= y1 as f64
             })
         };
-        (0..m.colors.len())
-            .filter(|&li| m.live(li))
-            .map(|li| Layer {
-                color: m.colors[li],
-                shapes: (0..m.shapes[li].len()).filter(|&si| hit(Part::Shape(li, si))).map(|si| to_shape(&m.shapes[li][si])).collect(),
-                strokes: (0..m.strokes[li].len()).filter(|&k| hit(Part::Stroke(li, k))).map(|k| m.strokes[li][k].clone()).collect(),
-                groups: Vec::new(),
-            })
-            .collect()
+        self.paths_where(m, prec, hit)
     }
     /// 矩形 [x0, x1) × [y0, y1) の画素だけを描き直して img (w×h) に書き込む。ほかの画素は変えない
     fn render_rect(&self, m: &Model, prec: u32, (x0, y0, x1, y1): (usize, usize, usize, usize), img: &mut [Px]) {
         let rw = x1 - x0;
-        let pm = crate::raster::draw(
-            &self.paths(&self.layers_near(m, (x0, y0, x1, y1)), prec),
-            (x0 as u32, y0 as u32, rw as u32, (y1 - y0) as u32),
-        );
+        let pm = crate::raster::draw(&self.paths_near(m, (x0, y0, x1, y1), prec), (x0 as u32, y0 as u32, rw as u32, (y1 - y0) as u32));
         let u = &*UNIT;
         for (y, row) in (y0..y1).zip(pm.data().chunks(rw * 4)) {
             for (d, c) in img[y * self.w + x0..y * self.w + x1].iter_mut().zip(row.chunks_exact(4)) {
@@ -447,7 +496,7 @@ impl Ctx<'_> {
     }
     /// objective と、そのとき描いた画素 (目標の指標を同じ描画で測るため)
     fn objective_out(&self, m: &Model, lambda: f64) -> (f64, f64, usize, Vec<[u8; 3]>) {
-        let lps = self.paths(&m.to_layers(), self.prec);
+        let lps = self.paths(m, self.prec);
         let svg = crate::svg_of(&lps, self.w, self.h);
         let pm = crate::raster::draw(&lps, (0, 0, self.w as u32, self.h as u32));
         let out: Vec<[u8; 3]> = pm.data().chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect();

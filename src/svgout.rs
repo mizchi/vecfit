@@ -385,7 +385,9 @@ impl PathWriter {
     }
 
     /// write で書くのと同じ文字列を足す。書く前の状態と geom (図形の座標) が前と同じなら、覚えた文字列を使う
-    fn cached(&mut self, geom: impl FnOnce(&mut Vec<u64>), write: impl FnOnce(&mut Self)) {
+    /// 同じ状態から、geom が同じ鍵を書く図形を書くなら、覚えた文字列を使う (なければ write で書いて覚える)。
+    /// 鍵は図形を決めるものでなければならない (同じ鍵なら write が同じ文字列を書く)
+    pub fn cached(&mut self, geom: impl FnOnce(&mut Vec<u64>), write: impl FnOnce(&mut Self)) {
         let st = self.state();
         let hit = PIECES.with_borrow_mut(|(key, map)| {
             key.clear();
