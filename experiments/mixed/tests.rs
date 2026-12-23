@@ -169,6 +169,53 @@ fn text_on_photo_is_a_line_over_photo() {
     assert!(share(&s.class, [0, 0, W, 90], Class::Photo) > 0.99);
 }
 
+/// 写真の上でも、はっきりした色でそろっていれば 2 文字で行になる
+#[test]
+fn two_clear_letters_on_photo_are_a_line() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], grainy(2));
+    letters(&mut px, 40, 100, 2, [220; 3]);
+    let lines = segment(&px, W, H).lines;
+    assert_eq!(lines.iter().map(|l| (l.bbox, l.on_flat)).collect::<Vec<_>>(), [([40, 100, 67, 119], false)]);
+}
+
+/// 明るい線が 5 つ並んでいても、高さも下の端も不ぞろいで色が荒れていれば、写真の模様
+#[test]
+fn uneven_marks_in_photo_are_not_a_line() {
+    let mut rng = crate::quantize::Rng(11);
+    let mut mark = |_, _| {
+        let n = 30.0 * (rng.f64() - 0.5);
+        [195.0, 195.0, 170.0].map(|v| (v + n) as u8)
+    };
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], grainy(2));
+    for (k, (y, h)) in [(100, 20), (105, 12), (98, 17), (104, 21), (101, 13)].into_iter().enumerate() {
+        let x = 40 + 14 * k;
+        fill(&mut px, [x, y, x + 3 + k % 2, y + h], &mut mark);
+        fill(&mut px, [x, y + h / 2, x + 10, y + h / 2 + 3], &mut mark);
+    }
+    assert_eq!(segment(&px, W, H).lines.len(), 0);
+}
+
+/// 写真の上のパネルに引いた枠線が切れていて、枠の外の余白が 2 つの切れ端になっても、パネルまで文字にはしない
+#[test]
+fn broken_frame_does_not_turn_the_panel_into_text() {
+    // 枠の外の余白の幅。4 は塗りの割合で行から外れ、7 は行になっても、中の面は残る
+    for m in [4, 7] {
+        let (yellow, white) = ([255, 230, 27], [255; 3]);
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], grainy(2));
+        fill(&mut px, [40, 20, 130, 170], |_, _| yellow);
+        fill(&mut px, [40 + m, 20 + m, 130 - m, 170 - m], |_, _| white);
+        fill(&mut px, [43 + m, 23 + m, 127 - m, 167 - m], |_, _| yellow);
+        fill(&mut px, [40, 90, 41 + m, 94], |_, _| white);
+        fill(&mut px, [129 - m, 86, 130, 90], |_, _| white);
+        let s = segment(&px, W, H);
+        assert_eq!(share(&s.class, [43 + m, 23 + m, 127 - m, 167 - m], Class::Graphic), 1.0, "余白 {m}");
+        assert!(m == 7 || s.lines.is_empty(), "余白 {m}");
+    }
+}
+
 /// 写真だけ・図形だけの画像に、ほかの種類は出ない
 #[test]
 fn plain_images_have_one_class() {

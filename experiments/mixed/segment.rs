@@ -189,7 +189,7 @@ pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
             }
         }
     }
-    // 写真の上の行の枠に収まる小さな単色の面は、太い縁取りの一部か、拾い損ねた筆画
+    // 写真の上の行の枠に収まる小さな単色の面は、太い縁取りの一部か、拾い損ねた筆画。文字の画素よりずっと広いものは、文字を載せたパネル
     let over_photo: Vec<&Line> = lines.iter().filter(|l| !l.on_flat).collect();
     let trim: Vec<bool> = zones
         .list
@@ -199,7 +199,7 @@ pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
             *g && over_photo.iter().any(|l| {
                 let (b, m) = (l.bbox, 10);
                 let inside = z.bbox[0] + m >= b[0] && z.bbox[1] + m >= b[1] && z.bbox[2] <= b[2] + m && z.bbox[3] <= b[3] + m;
-                inside && z.area < 2 * l.size() * l.size()
+                inside && z.area < (2 * l.size() * l.size()).min(2 * l.ink.len())
             })
         })
         .collect();
