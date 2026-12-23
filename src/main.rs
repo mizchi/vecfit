@@ -3,6 +3,8 @@ mod eval;
 mod fit;
 mod goalml;
 mod layers;
+#[path = "../experiments/mixed/mod.rs"]
+mod mixed;
 mod mlp;
 mod quantize;
 mod raster;
@@ -280,6 +282,9 @@ enum Cmd {
         #[arg(long, value_parser = positive)]
         size: Option<usize>,
     },
+    /// 実験: 写真と図形・文字が混ざった画像を分けて、種類ごとに量る (experiments/mixed)
+    #[command(subcommand)]
+    Mixed(mixed::Cmd),
 }
 
 struct Layer {
@@ -717,6 +722,7 @@ fn read_image(path: &std::path::Path) -> (Vec<[u8; 3]>, usize, usize) {
 
 fn main() {
     match Cli::parse().cmd {
+        Cmd::Mixed(cmd) => mixed::run(cmd),
         Cmd::Synth { out, seed, size } => std::fs::write(out, synth::scene(seed, size)).unwrap(),
         Cmd::GenData { out, n, seed, size, refine, threads, goal, goal_args } => {
             if goal {
