@@ -265,6 +265,77 @@ fn sides_leaving_the_image_do_not_panic() {
     }
 }
 
+/// 木目のような、縁の幅より細かい模様の上に浮いた、角の丸い透ける面も図形にする。
+/// 縁の両側の色は 1 画素ごとには対応しないので、縁 1 本の相関ではなく、囲んだ輪郭の全体で確かめる
+#[test]
+fn translucent_card_over_fine_texture_is_graphic() {
+    // ゆるい濃淡に、横に 2px ・縦に 5px ほどで変わる筋を重ねる
+    let mut rng = crate::quantize::Rng(11);
+    let streaks: Vec<f64> = (0..(W / 2 + 1) * (H / 5 + 1)).map(|_| 90.0 * (rng.f64() - 0.5)).collect();
+    let wood = |x: usize, y: usize| {
+        let v = 34.0 * (x as f64 / 21.0).sin() + 30.0 * (y as f64 / 17.0).cos() + streaks[y / 5 * (W / 2 + 1) + x / 2];
+        [140.0, 105.0, 75.0].map(|c| (c + v).clamp(0.0, 255.0) as u8)
+    };
+    // 角の丸み 20px の長方形
+    let card = |x: usize, y: usize| {
+        let (dx, dy) = ((x as f64 - 160.0).abs() - 90.0, (y as f64 - 125.0).abs() - 45.0);
+        dx.max(0.0).hypot(dy.max(0.0)) <= 20.0
+    };
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], wood);
+    blend(&mut px, 0.85, [235.0, 235.0, 222.0], card);
+    let class = segment(&px, W, H).class;
+    let of = |want: bool, c: Class| {
+        let v: Vec<Class> = (0..W * H).filter(|i| card(i % W, i / W) == want).map(|i| class[i]).collect();
+        v.iter().filter(|v| **v == c).count() as f64 / v.len() as f64
+    };
+    assert!(
+        of(true, Class::Graphic) > 0.95 && of(false, Class::Photo) > 0.97,
+        "{:.3} {:.3}",
+        of(true, Class::Graphic),
+        of(false, Class::Photo)
+    );
+}
+
+/// 写真の中のまっすぐな縁が、たまたま同じ式に合っても (暗い壁の色が、明るい戸口のおよそ 2 割)、そこで透ける面を切らない
+#[test]
+fn straight_edge_in_the_photo_does_not_split_the_sheet() {
+    // 粒の並びによって起きる。直す前に切れていた 3 通り
+    for seed in [2, 3, 13] {
+        let mut rng = crate::quantize::Rng(seed);
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], |x, y| {
+            // 戸口は明るく、模様は弱い。壁の模様は、戸口とは関係が無い
+            let grain = 14.0 * rng.f64();
+            if (90..210).contains(&x) {
+                vivid(x, y).map(|v| 110 + v / 6)
+            } else {
+                vivid(3 * y, x).map(|v| (24.0 + 0.12 * v as f64 + grain) as u8)
+            }
+        });
+        blend(&mut px, 0.8, [0.0; 3], |_, y| y < 90);
+        let class = segment(&px, W, H).class;
+        let (sheet, photo) = (share(&class, [0, 0, W, 84], Class::Graphic), share(&class, [0, 96, W, H], Class::Photo));
+        assert!(sheet > 0.97 && photo > 0.97, "{seed}: {sheet:.3} {photo:.3}");
+    }
+}
+
+/// 暗い写真に暗い面を重ねると、縁の多くは両側の色が近くて見えない。見える所だけで確かめる
+#[test]
+fn dark_sheet_over_dark_photo_is_graphic() {
+    let mut rng = crate::quantize::Rng(5);
+    let mut px = vec![[0; 3]; W * H];
+    // 上の 3 割だけ明るい写真。暗い所は別の模様で、重ねた面とほとんど同じ明るさ
+    fill(&mut px, [0, 0, W, H], |x, y| {
+        let grain = 24.0 * rng.f64();
+        if y < 72 { vivid(x, y) } else { vivid(3 * y, x).map(|v| (2.0 + v as f64 / 6.0 + grain) as u8) }
+    });
+    blend(&mut px, 0.85, [24.0; 3], |x, _| x >= 180);
+    let class = segment(&px, W, H).class;
+    let (sheet, photo) = (share(&class, [186, 0, W, H], Class::Graphic), share(&class, [0, 0, 174, H], Class::Photo));
+    assert!(sheet > 0.97 && photo > 0.97, "{sheet:.3} {photo:.3}");
+}
+
 /// まっすぐな縁で並んだ 2 枚の写真は、縁の両側の色が無関係なので、透ける面とみなさない
 #[test]
 fn photos_side_by_side_are_not_translucent() {
