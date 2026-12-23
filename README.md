@@ -1,6 +1,6 @@
 # vecfit — ラスタ画像 → 小さな SVG（古典的フィッティングの試作）
 
-純 Rust で書いた試作です（依存は `image`, `resvg`, `svgtypes`, `clap`, `flate2` だけ）。
+純 Rust で書いた試作です（依存は `image`, `resvg`, `svgtypes`, `clap`, `flate2` と、実験用の `matrixmultiply` だけ）。
 OpenCV 相当の処理（k-means、輪郭追跡、Douglas–Peucker、直線・楕円・ベジェの当てはめ）は、勉強のためにすべて自前で実装しています。
 
 **手法の全体像**：[docs/pipeline.md](docs/pipeline.md) に、今の main で動いている手法を段階ごとに整理している（このファイルは試したことの経緯と数字の記録）。

@@ -11,6 +11,8 @@ pub struct Score {
     /// 種類ごとの (共通, 正解, 出力) の画素数。順は写真・図形・文字
     pub px: [[f64; 3]; 3],
     pub total: f64,
+    /// 無地の画素数と、そのうち種類が正解と同じもの
+    pub plain: [f64; 2],
     /// 文字の行の枠: (見つけた正解の行, 正解の行, 合っていた出力の行, 出力の行)
     pub lines: [f64; 4],
     /// 種類ごとの面積の割合の誤差の和 (画像ごとの |出力 − 正解|)
@@ -29,6 +31,9 @@ impl Score {
         for (a, b) in self.share_err.iter_mut().zip(o.share_err) {
             *a += b;
         }
+        for (a, b) in self.plain.iter_mut().zip(o.plain) {
+            *a += b;
+        }
         self.total += o.total;
         self.images += o.images;
     }
@@ -38,6 +43,11 @@ impl Score {
     }
     pub fn accuracy(&self) -> f64 {
         self.px.iter().map(|p| p[0]).sum::<f64>() / self.total
+    }
+    /// 無地を除いた画素の正解率
+    pub fn accuracy_outside_plain(&self) -> f64 {
+        let [n, right] = self.plain;
+        if n == self.total { 1.0 } else { (self.px.iter().map(|p| p[0]).sum::<f64>() - right) / (self.total - n) }
     }
     pub fn line_pr(&self) -> (f64, f64) {
         let f = |a: f64, b: f64| if b == 0.0 { 1.0 } else { a / b };
@@ -75,11 +85,15 @@ pub fn score(s: &Segmented, w: usize, h: usize, image: &Path) -> Score {
     let (truth, tw, th) = crate::read_image(Path::new(&format!("{base}.truth.png")));
     assert_eq!((w, h), (tw, th), "{base}: 正解の大きさが違う");
     let mut r = Score { total: (w * h) as f64, images: 1.0, ..Default::default() };
-    for (&c, t) in s.class.iter().zip(&truth) {
+    for ((&c, plain), t) in s.class.iter().zip(&s.plain).zip(&truth) {
         let (c, t) = (c as usize, truth_class(*t) as usize);
         r.px[t][1] += 1.0;
         r.px[c][2] += 1.0;
         r.px[c][0] += (c == t) as u8 as f64;
+        if plain.is_some() {
+            r.plain[0] += 1.0;
+            r.plain[1] += (c == t) as u8 as f64;
+        }
     }
     for c in 0..3 {
         r.share_err[c] = (r.px[c][2] - r.px[c][1]).abs() / r.total;
@@ -154,7 +168,9 @@ mod tests {
             on_flat: true,
             ink: vec![],
         };
-        let r = score(&Segmented { class, lines: vec![line([24, 4, 35, 7]), line([24, 14, 35, 17])] }, w, h, &dir.join("a.png"));
+        // 左上の 10 × 10 は無地 (正解は写真で、種類も写真)
+        let plain = (0..w * h).map(|i| (i % w < 10 && i / w < 10).then_some([255; 3])).collect();
+        let r = score(&Segmented { plain, class, lines: vec![line([24, 4, 35, 7]), line([24, 14, 35, 17])] }, w, h, &dir.join("a.png"));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(r.lines, [1.0, 2.0, 1.0, 2.0]);
         assert_eq!(r.line_pr(), (0.5, 0.5));
@@ -162,6 +178,7 @@ mod tests {
         assert_eq!(r.px, [[352.0, 352.0, 400.0], [304.0, 352.0, 304.0], [48.0, 96.0, 96.0]]);
         assert_eq!(r.iou(0), 0.88);
         assert_eq!(r.accuracy(), 704.0 / 800.0);
+        assert_eq!((r.plain, r.accuracy_outside_plain()), ([100.0, 100.0], 604.0 / 700.0));
         assert_eq!(r.share_err, [0.06, 0.06, 0.0]);
     }
 }

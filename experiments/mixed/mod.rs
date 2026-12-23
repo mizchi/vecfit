@@ -1,27 +1,33 @@
 //! 写真と図形・文字が混ざった画像 (mixed raster content) を分けて、種類ごとに量る実験。
 mod flat;
 mod measure;
+mod model;
 mod segment;
 #[cfg(test)]
 mod tests;
 mod text;
 mod truth;
+mod veil;
+mod vit;
 use segment::Class;
 use std::path::PathBuf;
 
 #[derive(clap::Subcommand)]
 pub enum Cmd {
-    /// 写真・図形・文字に分けて量り、画像ごとに 1 行の TSV を出す
+    /// 写真・図形・文字と、どちらとも決められない無地に分けて量り、画像ごとに 1 行の TSV を出す
     Measure {
         #[arg(required = true)]
         images: Vec<PathBuf>,
-        /// 分けた画像 (photo.png, graphic.png, text.png)、色分け (classes.png)、写真以外のベクタ化 (flat.svg)、
+        /// 分けた画像 (photo.png, graphic.png, text.png, plain.png)、色分け (classes.png)、写真以外のベクタ化 (flat.svg)、
         /// 領域ごと・行ごとの値 (report.json) を、画像ごとのディレクトリに書く
         #[arg(long)]
         out_dir: Option<PathBuf>,
         /// ベクタ化するときの、図形の色数
         #[arg(short, long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(1..=64))]
         k: u8,
+        /// 学習済みの画像認識モデル (DINOv2-small の model.safetensors)。写真とみた所のうち、描いた絵を図形に直す
+        #[arg(long)]
+        model: Option<PathBuf>,
         #[arg(long, default_value_t = 4, value_parser = crate::positive)]
         threads: usize,
     },
@@ -32,22 +38,25 @@ pub enum Cmd {
         /// 分けた結果を色分けした PNG を書くディレクトリ
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// 学習済みの画像認識モデル (DINOv2-small の model.safetensors)。写真とみた所のうち、描いた絵を図形に直す
+        #[arg(long)]
+        model: Option<PathBuf>,
         #[arg(long, default_value_t = 4, value_parser = crate::positive)]
         threads: usize,
     },
 }
 
-/// 種類の色分け: 写真は薄い赤、図形は薄い緑、文字は青を元の画像に重ねる
+/// 種類の色分け: 写真は薄い赤、図形は薄い緑、文字は青、無地は薄い黄を元の画像に重ねる
 fn overlay(px: &[[u8; 3]], s: &segment::Segmented) -> Vec<[u8; 3]> {
-    let tint = |c: Class| match c {
-        Class::Photo => [255, 60, 60],
-        Class::Graphic => [60, 220, 90],
-        Class::Text => [30, 60, 255],
-    };
     px.iter()
-        .zip(&s.class)
-        .map(|(p, &c)| {
-            let (t, a) = (tint(c), if c == Class::Text { 90 } else { 55 });
+        .zip(s.class.iter().zip(&s.plain))
+        .map(|(p, (c, plain))| {
+            let (t, a) = match c {
+                _ if plain.is_some() => ([255, 210, 0], 55),
+                Class::Photo => ([255, 60, 60], 55),
+                Class::Graphic => ([60, 220, 90], 55),
+                Class::Text => ([30, 60, 255], 90),
+            };
             std::array::from_fn(|k| ((p[k] as u32 * (100 - a) + t[k] as u32 * a) / 100) as u8)
         })
         .collect()
@@ -76,10 +85,26 @@ fn write_png(path: &std::path::Path, px: &[[u8; 3]], w: usize, h: usize) {
     image::save_buffer(path, &buf, w as u32, h as u32, image::ColorType::Rgb8).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
+fn load(path: Option<PathBuf>) -> Option<model::Model> {
+    path.map(|p| model::Model::load(&p))
+}
+
+/// 画像を分ける。モデルがあれば、写真とみた所を直す
+fn split(px: &[[u8; 3]], w: usize, h: usize, model: Option<&model::Model>) -> segment::Segmented {
+    let mut s = segment::segment(px, w, h);
+    if let Some(m) = model {
+        m.fix(px, w, h, &mut s);
+    }
+    s
+}
+
 pub fn run(cmd: Cmd) {
     match cmd {
-        Cmd::Measure { images, out_dir, k, threads } => measure::run(&images, out_dir.as_deref(), k as usize, threads),
-        Cmd::Eval { images, out_dir, threads } => {
+        Cmd::Measure { images, out_dir, k, model, threads } => {
+            measure::run(&images, out_dir.as_deref(), k as usize, load(model).as_ref(), threads)
+        }
+        Cmd::Eval { images, out_dir, model, threads } => {
+            let model = load(model);
             if let Some(d) = &out_dir {
                 std::fs::create_dir_all(d).unwrap();
             }
@@ -88,17 +113,24 @@ pub fn run(cmd: Cmd) {
                 let f = &images[i];
                 let (px, w, h) = crate::read_image(f);
                 let t = std::time::Instant::now();
-                let s = segment::segment(&px, w, h);
+                let s = split(&px, w, h, model.as_ref());
                 let sec = t.elapsed().as_secs_f64();
                 if let Some(d) = &out_dir {
                     write_png(&d.join(format!("{}.png", names[i])), &overlay(&px, &s), w, h);
                 }
                 (truth::score(&s, w, h, f), sec)
             });
-            println!("画像\t写真 IoU\t図形 IoU\t文字 IoU\t正解率\t行の適合率\t行の再現率\t秒");
+            println!("画像\t写真 IoU\t図形 IoU\t文字 IoU\t正解率\t無地%\t無地を除く正解率\t行の適合率\t行の再現率\t秒");
             let row = |name: &str, s: &truth::Score, sec: f64| {
                 let (p, r) = s.line_pr();
-                println!("{name}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{p:.2}\t{r:.2}\t{sec:.2}", s.iou(0), s.iou(1), s.iou(2), s.accuracy());
+                let (plain, rest) = (100.0 * s.plain[0] / s.total, s.accuracy_outside_plain());
+                println!(
+                    "{name}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{plain:.1}\t{rest:.3}\t{p:.2}\t{r:.2}\t{sec:.2}",
+                    s.iou(0),
+                    s.iou(1),
+                    s.iou(2),
+                    s.accuracy()
+                );
             };
             let mut all = truth::Score::default();
             let mut sec = 0.0;
