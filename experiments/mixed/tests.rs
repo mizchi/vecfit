@@ -168,24 +168,25 @@ fn holes_do_not_make_the_outline_complex() {
             }
         }
     }
-    let zones = super::flat::zones(&px, W, H).list;
+    let zones = super::flat::zones(&px, W, H, &[]).list;
     let page = zones.iter().max_by_key(|z| z.area).unwrap();
     assert!(page.turns <= 1.0, "{page:?}");
 }
 
 /// 端まで敷いた、透ける (12%) 白い面は、下の写真の濃淡が見えていても図形。
-/// 同じ形でも、ほぼ黒の暗がりは写真のまま
+/// 同じ形でも、上の写真と色の続きの無い、ほぼ黒の暗がりは写真のまま
 #[test]
 fn straight_sheet_is_graphic_unless_crushed_black() {
-    for (over, want) in [([255.0; 3], Class::Graphic), ([0.0; 3], Class::Photo)] {
-        let mut px = vec![[0; 3]; W * H];
-        fill(&mut px, [0, 0, W, H], |x, y| {
-            let (x, y) = (x as f64, y as f64);
-            [130.0 + 100.0 * (x / 40.0).sin(), 130.0 + 100.0 * (y / 33.0).sin(), 120.0 + 90.0 * ((x + y) / 50.0).cos()].map(|v| v as u8)
-        });
-        let below = px.clone();
-        let a = if want == Class::Graphic { 0.88 } else { 0.94 };
-        fill(&mut px, [0, 140, W, H], |x, y| std::array::from_fn(|c| (a * over[c] + (1.0 - a) * below[y * W + x][c] as f64) as u8));
+    let photo = |x: usize, y: usize| {
+        let (x, y) = (x as f64, y as f64);
+        [130.0 + 100.0 * (x / 40.0).sin(), 130.0 + 100.0 * (y / 33.0).sin(), 120.0 + 90.0 * ((x + y) / 50.0).cos()].map(|v| v as u8)
+    };
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], photo);
+    let mut dark = px.clone();
+    blend(&mut px, 0.88, [255.0; 3], |_, y| y >= 140);
+    fill(&mut dark, [0, 140, W, H], |x, y| photo(W - x, 2 * y).map(|v| (v as f64 * 0.06) as u8));
+    for (px, want) in [(px, Class::Graphic), (dark, Class::Photo)] {
         assert!(share(&segment(&px, W, H).class, [0, 146, W, H], want) > 0.99, "{want:?}");
     }
 }
@@ -195,7 +196,116 @@ fn straight_sheet_is_graphic_unless_crushed_black() {
 fn gentle_gradient_stays_whole() {
     let mut px = vec![[0; 3]; W * H];
     fill(&mut px, [0, 0, W, H], |x, _| [16, 24, 32].map(|v| v + 3 * (x / 54) as u8));
-    assert_eq!(super::flat::zones(&px, W, H).list.iter().map(|z| z.area).collect::<Vec<_>>(), [W * H]);
+    assert_eq!(super::flat::zones(&px, W, H, &[]).list.iter().map(|z| z.area).collect::<Vec<_>>(), [W * H]);
+}
+
+/// 写真の代わりに、向きの違う縞を重ねた、色のはっきり変わる模様。2 割に薄めても平らにならないように、画素ごとの粒を乗せる
+fn vivid(x: usize, y: usize) -> [u8; 3] {
+    let grain = (x * 7919 + y * 104729 + x * y * 31) % 61;
+    let (x, y) = (x as f64, y as f64);
+    let v = [(x / 18.0 + y / 80.0).sin(), (x / 28.0 - y / 22.0).sin(), (x / 42.0).cos() * (y / 26.0).sin()];
+    v.map(|v| (98.0 + 95.0 * v + grain as f64) as u8)
+}
+
+/// 色 c の面を、不透明度 a で重ねる
+fn blend(px: &mut Px, a: f64, c: [f64; 3], inside: impl Fn(usize, usize) -> bool) {
+    for (_, p) in px.iter_mut().enumerate().filter(|(i, _)| inside(i % W, i / W)) {
+        *p = std::array::from_fn(|k| (a * c[k] + (1.0 - a) * p[k] as f64).round() as u8);
+    }
+}
+
+/// 下の写真が 2 割透ける面も図形にする。端まで敷いた面・宙に浮いた長方形・斜めの帯のどれでも、載せた文字は文字のまま
+#[test]
+fn translucent_shapes_are_graphic() {
+    for name in ["端まで", "長方形", "斜め"] {
+        let inside = |x: usize, y: usize| match name {
+            "端まで" => y >= 130,
+            "長方形" => (60..260).contains(&x) && (90..210).contains(&y),
+            _ => (90.0..190.0).contains(&(y as f64 - 0.12 * (x as f64 - 160.0))),
+        };
+        for (c, ink) in [([20.0, 40.0, 90.0], [255; 3]), ([250.0, 250.0, 245.0], [30; 3])] {
+            let mut px = vec![[0; 3]; W * H];
+            fill(&mut px, [0, 0, W, H], vivid);
+            blend(&mut px, 0.8, c, inside);
+            letters(&mut px, 100, 145, 7, ink);
+            let s = segment(&px, W, H);
+            let of = |want: bool, c: Class| {
+                let v: Vec<Class> = (0..W * H).filter(|i| inside(i % W, i / W) == want).map(|i| s.class[i]).collect();
+                v.iter().filter(|v| **v == c).count() as f64 / v.len() as f64
+            };
+            assert!(
+                of(true, Class::Photo) < 0.02 && of(false, Class::Photo) > 0.97,
+                "{name} {c:?}: {:.3} {:.3}",
+                of(true, Class::Photo),
+                of(false, Class::Photo)
+            );
+            assert_eq!(s.lines.iter().map(|l| l.bbox).collect::<Vec<_>>(), [[100, 145, 207, 164]], "{name} {c:?}");
+        }
+    }
+}
+
+/// 傾いた辺が画像の外へ抜ける所のすぐそばで、縦の辺と交わる面でも、止まらずに見つける
+#[test]
+fn sides_leaving_the_image_do_not_panic() {
+    for (tilt, row, left, flip) in [(0.055, -5.0, 100, false), (0.055, 1.0, 40, true), (0.11, -6.0, 40, false), (0.11, -5.0, 70, true)] {
+        for (seed, c) in [(0, [20.0, 40.0, 90.0]), (37, [250.0, 250.0, 245.0]), (74, [250.0, 250.0, 245.0])] {
+            let inside = |x: usize, y: usize| {
+                let y = if flip { H - 1 - y } else { y };
+                x >= left && y as f64 >= row + tilt * (x as f64 - left as f64)
+            };
+            let mut px = vec![[0; 3]; W * H];
+            fill(&mut px, [0, 0, W, H], |x, y| vivid(x + seed, y));
+            blend(&mut px, 0.8, c, inside);
+            let mut found = vec![false; W * H];
+            super::veil::find(&px, W, H).iter().flatten().for_each(|&i| found[i] = true);
+            let both = (0..W * H).filter(|&i| found[i] && inside(i % W, i / W)).count() as f64;
+            let either = (0..W * H).filter(|&i| found[i] || inside(i % W, i / W)).count() as f64;
+            assert!(both / either > 0.9, "{tilt} {row} {left} {flip} {seed}: {:.3}", both / either);
+        }
+    }
+}
+
+/// まっすぐな縁で並んだ 2 枚の写真は、縁の両側の色が無関係なので、透ける面とみなさない
+#[test]
+fn photos_side_by_side_are_not_translucent() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, 120], vivid);
+    // 下は、暗くて色の変化の小さい別の写真
+    fill(&mut px, [0, 120, W, H], |x, y| vivid(3 * y, x + 50).map(|v| 30 + v / 5));
+    assert!(super::veil::find(&px, W, H).is_empty());
+    assert!(segment(&px, W, H).class.iter().all(|&c| c == Class::Photo));
+}
+
+/// 写真の空の代わり: 明るく、ゆっくり色の変わる、細かい粒のある所
+fn sky(x: usize, y: usize) -> [u8; 3] {
+    let grain = (x * 7919 + y * 104729 + x * y * 31) % 5;
+    let v = 10.0 * (x as f64 / 60.0 + y as f64 / 90.0).sin() + 14.0 * (y as f64 / 70.0).cos();
+    [206.0, 211.0, 213.0].map(|c| (c + v + grain as f64) as u8)
+}
+
+/// 紙面に載せた長方形の写真は、空だけが写っていて輪郭がまっすぐでも、写真のまま
+#[test]
+fn framed_sky_is_photo() {
+    for page in [[0; 3], [250, 246, 240]] {
+        let mut px = vec![page; W * H];
+        fill(&mut px, [30, 20, 290, 170], sky);
+        let class = segment(&px, W, H).class;
+        let (photo, sheet) = (share(&class, [36, 26, 284, 164], Class::Photo), share(&class, [0, 180, W, H], Class::Graphic));
+        assert!(photo > 0.98 && sheet > 0.98, "{page:?}: {photo:.3} {sheet:.3}");
+    }
+}
+
+/// 透ける面のまっすぐな縁は、その下の写真の輪郭ではない: 上が空だけ、下が細かい絵の写真に幕を敷いても、
+/// 残りの空を、縁が整っているからと図形にしない
+#[test]
+fn edge_of_translucent_sheet_is_not_the_outline_below() {
+    let mut px = vec![[0; 3]; W * H];
+    let wavy = |x: usize, y: usize| sky(x, y).map(|v| (v as f64 - 14.0 * (x as f64 / 24.0).sin()) as u8);
+    fill(&mut px, [0, 0, W, H], |x, y| if y < 165 { wavy(x, y) } else { vivid(x, y) });
+    blend(&mut px, 0.75, [20.0, 40.0, 90.0], |_, y| y >= 150);
+    let class = segment(&px, W, H).class;
+    let (photo, sheet) = (share(&class, [0, 0, W, 144], Class::Photo), share(&class, [0, 156, W, H], Class::Graphic));
+    assert!(photo > 0.98 && sheet > 0.98, "{photo:.3} {sheet:.3}");
 }
 
 /// 縦長の文字が、文字の幅より広く空いていても 1 行につながる (上限は高さの 0.7 倍)

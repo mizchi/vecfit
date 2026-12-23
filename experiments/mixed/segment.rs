@@ -29,9 +29,11 @@ const RAMP_SMALL: f64 = 0.7;
 const RAMP_TURNS: f64 = 7.0;
 /// 広い面の下限 (画像に対する割合)。ここから上は、種類を間違えると面積の割合が大きくずれる
 const WIDE: f64 = 0.08;
+/// 白飛び・黒つぶれを、輪郭の複雑さで厳しく見分ける広さの下限 (画像に対する割合)
+const CLIPPED: f64 = 0.02;
 /// 整った輪郭とみなす、複雑さの上限と、長方形らしさ (枠に対する広さ) の下限。広い面では、図形の 9 割と写真の 0 個が NEAT_TURNS 以下
 const NEAT_TURNS: f64 = 3.5;
-const NEAT_FILL: f64 = 0.92;
+const NEAT_FILL: f64 = 0.9;
 /// ほとんど直線だけの輪郭とみなす複雑さの上限。写真の広い面では 2.3 以上だった
 const STRAIGHT_TURNS: f64 = 1.5;
 /// 整っているかを輪郭の複雑さで決めてよい、画像の外周に沿っていない輪郭の割合の下限
@@ -41,6 +43,8 @@ const WHITE: f64 = 244.0;
 const BLACK: f64 = 20.0;
 /// 細い線で切り離された面を探しに行く距離 [px]
 const CUT_REACH: f64 = 16.0;
+/// 透ける面のうち、すでに図形になっている割合がこれ以上なら、そのままにする
+const VEIL_KNOWN: f64 = 0.8;
 /// 縁のにじみとみなす厚みの半分 [px]
 const FRINGE: f64 = 4.0;
 /// 写真とみなす塊の、一番厚い所の厚みの半分の下限 [px]。JPEG は縁から 1 ブロック (色差は 16px) の帯が荒れる
@@ -57,12 +61,18 @@ fn is_graphic(z: &Zone, w: usize, h: usize) -> bool {
     if z.mode >= 0.98 && z.still >= 0.9 {
         return true;
     }
-    if is_veil(z, share, neat) {
+    if is_veil(z, share, neat, inset(z, w, h)) {
         return true;
     }
     let (white, black) = (is_white(z), is_black(z));
-    // 写真の白飛び・黒つぶれは、輪郭が細かく曲がる
-    if (white || black) && !neat && z.turns >= if share >= WIDE { 6.5 } else { 8.5 } && z.mode < 0.98 {
+    // 写真の白飛び・黒つぶれは、輪郭が細かく曲がる。広い面ほど輪郭が長く、測った値が確かなので厳しくする。
+    // 黒いパネルは、暗い写真に溶けて縁が入り組んで見えるので、白より緩める
+    let rough = match () {
+        _ if share >= WIDE && white => 5.0,
+        _ if share >= CLIPPED => 6.5,
+        _ => 7.5,
+    };
+    if (white || black) && !neat && z.turns >= rough && z.mode < 0.98 {
         return false;
     }
     // 単色 (JPEG では縁の近くだけが荒れる)
@@ -78,9 +88,6 @@ fn is_graphic(z: &Zone, w: usize, h: usize) -> bool {
         _ => 0.7,
     };
     if z.area >= 300 && z.mode >= need && z.ramp <= 1.3 && (z.crisp >= 0.4 || !white && !black && z.area >= 600) {
-        return true;
-    }
-    if z.mode >= 0.35 && z.ramp <= 0.9 && z.crisp >= 0.45 && z.area >= 600 && !black {
         return true;
     }
     // 勾配
@@ -105,25 +112,43 @@ fn is_black(z: &Zone) -> bool {
 }
 
 /// 下の写真がわずかに透ける面か。色は少し動くが、写真の空などより同じ色に集まっていて、縁がくっきりしている
-fn is_veil(z: &Zone, share: f64, neat: bool) -> bool {
+fn is_veil(z: &Zone, share: f64, neat: bool, inset: bool) -> bool {
     let like = |mode: f64, crisp: f64, turns: f64| z.mode >= mode && z.crisp >= crisp && z.ramp <= 3.2 && z.turns <= turns;
     let any = f64::MAX;
     // 色の付いた広い面: 写真では、晴れた空でも上位 4 色は 0.25 まで
     let chroma = z.color.iter().fold(0.0, |a: f64, v| a.max(*v)) - z.color.iter().fold(any, |a, v| a.min(*v));
     // 輪郭がほとんど直線だけの広い面: 下の写真が強く透けていてもよい
-    let straight = share >= WIDE && z.turns <= STRAIGHT_TURNS && z.free >= FREE_MIN && z.crisp >= 0.7;
+    // (縁から離れた矩形は、切り抜いた写真の空かもしれないので、色が 1 つに集まっているときだけ)
+    let straight = share >= WIDE && (!inset || z.mode >= 0.5) && z.turns <= STRAIGHT_TURNS && z.free >= FREE_MIN && z.crisp >= 0.7;
     let tinted = share >= WIDE && chroma >= 35.0 && z.ramp <= 2.6 && like(0.32, 0.5, any);
     let framed = neat && (share >= WIDE && like(0.18, 0.7, any) || share >= 0.03 && like(0.4, 0.7, any));
     // 黒つぶれは、写真でも同じ色に集まる
-    !is_black(z) && (straight || tinted || framed || share >= 0.03 && (like(0.24, 0.83, 6.5) || like(0.15, 0.9, NEAT_TURNS)))
+    !is_black(z) && (straight || tinted || framed)
 }
 
 pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
     let n = w * h;
-    let zones: Zones = flat::zones(px, w, h);
-    let mut graphic: Vec<bool> = zones.list.iter().map(|z| is_graphic(z, w, h)).collect();
-    drop_sky(&zones, &mut graphic, n);
-    join_cut(&zones, &mut graphic, w, h);
+    let (mut zones, mut graphic) = fills(px, w, h, &[]);
+    // 写真に重ねた透ける面のうち、まだ図形になっていないものは、1 色に塗り直してから、ほかの塗りと同じように扱う
+    // 塗り直すのは面の全体。図形と分かった部分を除いて塗ると、1 つの面が割れて、残りが写真に戻ることがある
+    let mut veils = super::veil::find(px, w, h);
+    veils.retain(|m| {
+        let known = m.iter().filter(|&&i| zones.id[i] != NONE && graphic[zones.id[i] as usize]).count();
+        (known as f64) < VEIL_KNOWN * m.len() as f64
+    });
+    let mut flattened = Vec::new();
+    if !veils.is_empty() {
+        flattened = px.to_vec();
+        let mut veil = vec![false; n];
+        for m in &veils {
+            let c = text::median_color(px, m);
+            for &i in m {
+                (flattened[i], veil[i]) = (c, true);
+            }
+        }
+        (zones, graphic) = fills(&flattened, w, h, &veil);
+    }
+    let px = if veils.is_empty() { px } else { &flattened };
     let lines = text::detect(px, w, h, &zones, &graphic);
     let mut ink = vec![false; n];
     let mut ground = vec![false; n];
@@ -178,6 +203,15 @@ pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
     Segmented { class, lines }
 }
 
+/// 平らな面と、それぞれが図形の塗りか
+fn fills(px: &[[u8; 3]], w: usize, h: usize, veil: &[bool]) -> (Zones, Vec<bool>) {
+    let zones = flat::zones(px, w, h, veil);
+    let mut graphic: Vec<bool> = zones.list.iter().map(|z| z.veil || is_graphic(z, w, h)).collect();
+    drop_sky(&zones, &mut graphic, w * h);
+    join_cut(&zones, &mut graphic, w, h);
+    (zones, graphic)
+}
+
 /// 狭い勾配の面のうち、色の近い、図形でない面がそばにあるものは、図形から外す。
 /// 写真の空が手前の物で区切られると、小さい方は 1 つの勾配で表せてしまうことがある
 fn drop_sky(zones: &Zones, graphic: &mut [bool], n: usize) {
@@ -210,8 +244,9 @@ fn join_cut(zones: &Zones, graphic: &mut [bool], w: usize, h: usize) {
     let cut: Vec<(usize, usize)> = (0..zs.len())
         .filter(|&k| !graphic[k] && zs[k].area >= 1500 && (is_band(&zs[k]) || is_block(&zs[k])))
         .filter_map(|k| {
-            let of = (0..zs.len())
-                .filter(|&g| graphic[g] && zs[g].area > zs[k].area && zs[g].area as f64 >= WIDE * n as f64 && like(&zs[k], &zs[g]));
+            let of = (0..zs.len()).filter(|&g| {
+                graphic[g] && !zs[g].veil && zs[g].area > zs[k].area && zs[g].area as f64 >= WIDE * n as f64 && like(&zs[k], &zs[g])
+            });
             of.max_by_key(|&g| zs[g].area).map(|g| (k, g))
         })
         .collect();
