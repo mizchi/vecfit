@@ -400,7 +400,26 @@ pub struct TruthPre {
     lab: Vec<[f64; 3]>,
     lt: Vec<u8>,
     et: Vec<bool>,
+    /// et の立っている画素の数
+    n_et: usize,
     dt: Option<Vec<f64>>,
+    /// 作るたびに違う番号 (compare_goal が覚えた色の組を、別の正解・代表色と取り違えないため)
+    id: u64,
+    palette: Vec<[u8; 3]>,
+}
+
+/// TruthPre に振る番号
+static TRUTH_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 色の組を覚える数の上限 (超えたら捨てる)
+const PAIRS_MAX: usize = 1 << 18;
+
+/// (正解の色, 出力の色) → (ΔE00, 出力の色のラベル)
+type Pairs = std::collections::HashMap<u64, (f64, u8), PairHash>;
+
+thread_local! {
+    /// (TruthPre の番号, 覚えた色の組)。同じ正解と何度も比べるので、呼び出しをまたいで覚える
+    static PAIRS: std::cell::RefCell<(u64, Pairs)> = Default::default();
 }
 
 impl TruthPre {
@@ -410,7 +429,9 @@ impl TruthPre {
         let lt = labels(truth, palette);
         let et = edges(&lt, w, h);
         let dt = distance_to(&et, w, h);
-        TruthPre { lab, lt, et, dt }
+        let n_et = et.iter().filter(|&&e| e).count();
+        let id = TRUTH_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TruthPre { lab, lt, et, n_et, dt, id, palette: palette.to_vec() }
     }
 }
 
@@ -446,45 +467,117 @@ impl std::hash::Hasher for PairHasher {
 pub fn compare_goal(pre: &TruthPre, truth: &[[u8; 3]], out: &[[u8; 3]], w: usize, h: usize, palette: &[[u8; 3]]) -> Metrics {
     assert_eq!(out.len(), w * h);
     let n = (w * h) as f64;
-    // ΔE00 は (正解の色, 出力の色) の組ごとに覚える (同じ組は何度も出てくる)
-    let mut cache: std::collections::HashMap<u64, f64, PairHash> = Default::default();
-    let (mut repro, mut bad) = (0usize, 0usize);
-    for (i, (&x, &y)) in truth.iter().zip(out).enumerate() {
-        let key = |c: [u8; 3]| (c[0] as u64) << 16 | (c[1] as u64) << 8 | c[2] as u64;
-        let d = if x == y { 0.0 } else { *cache.entry(key(x) << 24 | key(y)).or_insert_with(|| ciede2000(pre.lab[i], lab(y))) };
-        repro += (d <= DE_JND) as usize;
-        bad += (d > DE_BAD) as usize;
-    }
-    // 正解と同じ色の画素は、正解のラベルをそのまま使う
+    // ΔE00 と出力の色のラベルは (正解の色, 出力の色) の組ごとに覚える (同じ組は何度も出てくる)。
+    // 正解と同じ色の画素は ΔE00 が 0 で、ラベルも正解のまま。ラベルが正解と違う画素だけを changed に集める
     let d2 = |p: [u8; 3], q: [u8; 3]| (0..3).map(|c| (p[c] as i32 - q[c] as i32).pow(2)).sum::<i32>();
-    let lo: Vec<u8> = truth
-        .iter()
-        .zip(out)
-        .zip(&pre.lt)
-        .map(|((&x, &y), &l)| if x == y { l } else { (0..palette.len()).min_by_key(|&i| d2(y, palette[i])).unwrap_or(0) as u8 })
-        .collect();
-    let eo = edges(&lo, w, h);
-    let (edge_dist, edge_max) = match (&pre.dt, eo.iter().any(|&v| v)) {
+    let key = |c: [u8; 3]| (c[0] as u64) << 16 | (c[1] as u64) << 8 | c[2] as u64;
+    let (mut same, mut repro, mut bad) = (0usize, 0usize, 0usize);
+    let mut changed: Vec<(usize, u8)> = Vec::new();
+    PAIRS.with_borrow_mut(|(id, cache)| {
+        // 覚えたラベルは代表色で決まるので、作ったときと違う代表色で呼ばれたら覚えない (次の呼び出しでも捨てる)
+        let usable = palette == pre.palette.as_slice();
+        if *id != pre.id || !usable || cache.len() >= PAIRS_MAX {
+            *id = if usable { pre.id } else { u64::MAX };
+            cache.clear();
+        }
+        let mut pixel = |i: usize| {
+            let (x, y) = (truth[i], out[i]);
+            if x == y {
+                same += 1;
+                return;
+            }
+            let (d, l) = *cache.entry(key(x) << 24 | key(y)).or_insert_with(|| {
+                (ciede2000(pre.lab[i], lab(y)), (0..palette.len()).min_by_key(|&k| d2(y, palette[k])).unwrap_or(0) as u8)
+            });
+            repro += (d <= DE_JND) as usize;
+            bad += (d > DE_BAD) as usize;
+            if l != pre.lt[i] {
+                changed.push((i, l));
+            }
+        };
+        // 8 画素 (24 バイト) ずつ比べて、全部同じなら飛ばす
+        let (tb, ob) = (truth.as_flattened(), out.as_flattened());
+        let word = |b: &[u8], k: usize| u64::from_le_bytes(b[k..k + 8].try_into().unwrap());
+        let (blocks, mut skipped) = (w * h / 8, 0);
+        for b in 0..blocks {
+            let k = b * 24;
+            if word(tb, k) == word(ob, k) && word(tb, k + 8) == word(ob, k + 8) && word(tb, k + 16) == word(ob, k + 16) {
+                skipped += 8;
+            } else {
+                (b * 8..b * 8 + 8).for_each(&mut pixel);
+            }
+        }
+        (blocks * 8..w * h).for_each(pixel);
+        same += skipped;
+    });
+    let repro = repro + same;
+    // 出力のラベルと境界は、正解のものを写して、ラベルが変わった画素の近くだけ直す
+    // (境界は右と下の画素と比べるので、変わった画素とその左・上が変わりうる)
+    let mut lo = pre.lt.clone();
+    for &(i, l) in &changed {
+        lo[i] = l;
+    }
+    let touched = merge_sorted([
+        changed.iter().filter_map(|&(i, _)| i.checked_sub(w)).collect(),
+        changed.iter().filter(|&&(i, _)| i % w > 0).map(|&(i, _)| i - 1).collect(),
+        changed.iter().map(|&(i, _)| i).collect(),
+    ]);
+    let mut eo = pre.et.clone();
+    let mut n_eo = pre.n_et;
+    for &j in &touched {
+        let (x, y) = (j % w, j / w);
+        let e = (x + 1 < w && lo[j] != lo[j + 1]) || (y + 1 < h && lo[j] != lo[j + w]);
+        n_eo = n_eo + e as usize - pre.et[j] as usize;
+        eo[j] = e;
+    }
+    let (edge_dist, edge_max) = match (&pre.dt, n_eo > 0) {
         (None, false) => (0.0, 0.0),
         (Some(dt), true) => {
+            // 両方の境界に立つ画素の距離は 0 で、和も最大も変えない。0 でないのは境界が変わった画素 (touched の中) だけなので、
+            // 出力の境界から正解の境界まで → 正解の境界から出力の境界まで、の順に、画素の順で足す (全画素を足すのと同じ値)。
             // 正解の境界画素から出力の境界までの距離は、近くを探して見つかればそれ (探す範囲を 3, 6, 12, 24 と広げる)、
             // 無ければ距離変換で求める (同じ値)。遠い画素はふつう数個で、全面の距離変換よりずっと安い
-            let mut d_o: Option<Vec<f64>> = None;
-            let mut back = Vec::new();
-            for (i, _) in pre.et.iter().enumerate().filter(|(_, e)| **e) {
-                let near = [3, 6, 12, 24].into_iter().find_map(|r| nearest_within(&eo, w, h, i, r));
-                let d = match near {
-                    Some(d) => d,
-                    None => d_o.get_or_insert_with(|| distance_to(&eo, w, h).unwrap())[i],
-                };
-                back.push(d);
+            let (mut sum, mut max) = (0.0f64, 0.0f64);
+            for &j in &touched {
+                if eo[j] && !pre.et[j] {
+                    sum += dt[j];
+                    max = max.max(dt[j]);
+                }
             }
-            let ds: Vec<f64> = eo.iter().zip(dt).filter(|(e, _)| **e).map(|(_, d)| *d).chain(back).collect();
-            (ds.iter().sum::<f64>() / ds.len() as f64, ds.iter().copied().fold(0.0, f64::max))
+            let mut d_o: Option<Vec<f64>> = None;
+            for &i in &touched {
+                if pre.et[i] && !eo[i] {
+                    let near = [3, 6, 12, 24].into_iter().find_map(|r| nearest_within(&eo, w, h, i, r));
+                    let d = match near {
+                        Some(d) => d,
+                        None => d_o.get_or_insert_with(|| distance_to(&eo, w, h).unwrap())[i],
+                    };
+                    sum += d;
+                    max = max.max(d);
+                }
+            }
+            (sum / (n_eo + pre.n_et) as f64, max)
         }
         _ => (f64::INFINITY, f64::INFINITY),
     };
     Metrics { repro: repro as f64 / n, bad: bad as f64 / n, edge_dist, edge_max, ..Metrics::default() }
+}
+
+/// 昇順の列を 3 つ合わせて、重なりを除いた昇順の列にする
+fn merge_sorted(lists: [Vec<usize>; 3]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(lists.iter().map(Vec::len).sum());
+    let mut at = [0usize; 3];
+    loop {
+        let next = (0..3).filter_map(|k| lists[k].get(at[k]).copied()).min();
+        let Some(v) = next else { break };
+        for k in 0..3 {
+            if lists[k].get(at[k]) == Some(&v) {
+                at[k] += 1;
+            }
+        }
+        out.push(v);
+    }
+    out
 }
 
 /// 画素 i から、e の立っている画素までのユークリッド距離。チェビシェフ距離 r 以内に無ければ None。
@@ -543,6 +636,16 @@ mod tests {
             let a = compare(&truth, &out, w, h, &pal, 1);
             let b = compare_goal(&pre, &truth, &out, w, h, &pal);
             assert_eq!((a.repro, a.bad, a.edge_dist, a.edge_max), (b.repro, b.bad, b.edge_dist, b.edge_max), "k {k}");
+        }
+        // 正解にも代表色でない色 (にじみ) が混ざる場合
+        let noisy: Vec<[u8; 3]> =
+            truth.iter().map(|&c| if rnd() % 5 == 0 { c.map(|v| v.wrapping_add((rnd() % 90) as u8)) } else { c }).collect();
+        let pre_n = TruthPre::new(&noisy, w, h, &pal);
+        for k in 0..20 {
+            let out: Vec<[u8; 3]> = noisy.iter().map(|&c| if rnd() % 9 < k % 5 { pal[(rnd() % 4) as usize] } else { c }).collect();
+            let a = compare(&noisy, &out, w, h, &pal, 1);
+            let b = compare_goal(&pre_n, &noisy, &out, w, h, &pal);
+            assert_eq!((a.repro, a.bad, a.edge_dist, a.edge_max), (b.repro, b.bad, b.edge_dist, b.edge_max), "noisy k {k}");
         }
         // 出力の境界が正解の境界から遠い (近くを探して見つからず、距離変換に戻る) 場合
         let shifted: Vec<[u8; 3]> = (0..w * h).map(|i| pal[if i % w + 2 >= w { 1 } else { 0 }]).collect();
