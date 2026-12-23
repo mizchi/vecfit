@@ -370,7 +370,7 @@ fn layer_paths(l: &Layer, prec: u32, tol: f64) -> LayerPaths {
     let fill = (!l.shapes.is_empty()).then(|| {
         let mut pw = svgout::PathWriter::new(prec, tol);
         for sh in &l.shapes {
-            pw.shape(sh);
+            pw.shape_cached(sh);
         }
         pw.d
     });
@@ -408,12 +408,31 @@ fn stroke_svg(groups: &[(String, String)], color: &str) -> String {
     }
 }
 
+/// 線の太さの文字列 (0.1px 刻み、prec ≥ 2 なら 0.01px。末尾の 0 は書かない)。
+/// 同じ太さを何度も書くので、(太さ, 桁数) ごとに覚えておく
+fn width_str(width: f64, prec: u32) -> String {
+    thread_local! {
+        static WIDTHS: std::cell::RefCell<std::collections::HashMap<(u64, u32), String>> = Default::default();
+    }
+    let digits = prec.clamp(1, 2);
+    WIDTHS.with_borrow_mut(|m| {
+        if m.len() > 4096 {
+            m.clear();
+        }
+        m.entry((width.to_bits(), digits))
+            .or_insert_with(|| {
+                let wd = format!("{:.*}", digits as usize, width);
+                wd.trim_end_matches('0').trim_end_matches('.').to_string()
+            })
+            .clone()
+    })
+}
+
 /// 線を書き出す太さの文字列ごとにまとめる (出てきた順)
 fn stroke_groups(strokes: &[stroke::Stroke], prec: u32, tol: f64) -> Vec<(String, svgout::PathWriter)> {
     let mut by_width: Vec<(String, svgout::PathWriter)> = Vec::new();
     for st in strokes {
-        let wd = format!("{:.*}", prec.clamp(1, 2) as usize, st.width);
-        let wd = wd.trim_end_matches('0').trim_end_matches('.').to_string();
+        let wd = width_str(st.width, prec);
         let k = match by_width.iter().position(|(w, _)| *w == wd) {
             Some(k) => k,
             None => {
@@ -421,7 +440,7 @@ fn stroke_groups(strokes: &[stroke::Stroke], prec: u32, tol: f64) -> Vec<(String
                 by_width.len() - 1
             }
         };
-        by_width[k].1.open(st.start, &st.segs);
+        by_width[k].1.open_cached(st.start, &st.segs);
     }
     by_width
 }

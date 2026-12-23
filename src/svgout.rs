@@ -11,6 +11,8 @@ pub struct PathWriter {
     pub d: String,
     scale: f64,
     prec: u32,
+    /// 10^prec
+    unit: i64,
     last_cmd: Option<char>,
     last_num_dot: bool,
     after_cmd: bool,
@@ -25,9 +27,11 @@ impl PathWriter {
     pub fn new(prec: u32, tol: f64) -> Self {
         let scale = 10f64.powi(prec as i32);
         PathWriter {
-            d: String::new(),
+            // 伸ばすたびに確保し直さないよう、はじめに少し取っておく
+            d: String::with_capacity(256),
             scale,
             prec,
+            unit: 10i64.pow(prec),
             last_cmd: None,
             last_num_dot: false,
             after_cmd: false,
@@ -45,24 +49,28 @@ impl PathWriter {
 
     #[cfg(test)]
     fn fmt(&self, v: i64) -> String {
-        let mut out = String::new();
-        self.fmt_into(v, &mut out);
-        out
+        let mut buf = [0u8; NUM_BUF];
+        let n = self.fmt_bytes(v, &mut buf);
+        String::from_utf8(buf[..n].to_vec()).unwrap()
     }
 
-    /// 10^-prec の格子の整数 v を、最短の 10 進表記で out に足す ("0.5" は ".5"、末尾の 0 は書かない)
-    fn fmt_into(&self, v: i64, out: &mut String) {
-        let s = 10i64.pow(self.prec);
-        let (neg, a) = (v < 0, v.unsigned_abs() as i64);
+    /// 10^-prec の格子の整数 v を、最短の 10 進表記 ("0.5" は ".5"、末尾の 0 は書かない) で buf に書いて、長さを返す
+    /// (文字列を伸ばさずに、手元の配列で作る)
+    fn fmt_bytes(&self, v: i64, buf: &mut [u8; NUM_BUF]) -> usize {
+        let (neg, a) = (v < 0, v.unsigned_abs());
+        let s = self.unit as u64;
         let (ip, mut fp) = (a / s, a % s);
+        let mut n = 0;
         if neg {
-            out.push('-');
+            buf[0] = b'-';
+            n = 1;
         }
         if ip != 0 || fp == 0 {
-            push_uint(out, ip as u64);
+            n += put_uint(&mut buf[n..], ip);
         }
         if fp != 0 {
-            out.push('.');
+            buf[n] = b'.';
+            n += 1;
             // 先頭の 0 を残し、末尾の 0 を落とす
             let mut w = self.prec as usize;
             while fp % 10 == 0 {
@@ -71,15 +79,17 @@ impl PathWriter {
             }
             let digits = fp.ilog10() as usize + 1;
             for _ in digits..w {
-                out.push('0');
+                buf[n] = b'0';
+                n += 1;
             }
-            push_uint(out, fp as u64);
+            n += put_uint(&mut buf[n..], fp);
         }
+        n
     }
 
     /// fmt(v) の長さ (文字列を作らずに)
     fn fmt_len(&self, v: i64) -> usize {
-        let s = 10i64.pow(self.prec);
+        let s = self.unit;
         let a = v.unsigned_abs() as i64;
         let (ip, mut fp) = (a / s, a % s);
         let mut n = (v < 0) as usize;
@@ -98,25 +108,16 @@ impl PathWriter {
     }
 
     fn num(&mut self, v: i64) {
-        let start = self.d.len();
-        // 区切りが要るかは書いた文字列で決まるので、先に仮の空白を置いて、要らなければ外す
-        let sep = !self.after_cmd;
-        if sep {
+        let mut buf = [0u8; NUM_BUF];
+        let n = self.fmt_bytes(v, &mut buf);
+        let s = &buf[..n];
+        // 区切りは、"-" の前と、小数点を含む数の後の "." の前には要らない
+        if !self.after_cmd && !(s[0] == b'-' || (s[0] == b'.' && self.last_num_dot)) {
             self.d.push(' ');
         }
-        let body = start + sep as usize;
-        let mut d = std::mem::take(&mut self.d);
-        self.fmt_into(v, &mut d);
-        self.d = d;
-        let s = &self.d[body..];
-        let has_dot = s.contains('.');
-        if sep {
-            let no_sep = s.starts_with('-') || (s.starts_with('.') && self.last_num_dot);
-            if no_sep {
-                self.d.remove(start);
-            }
-        }
-        self.last_num_dot = has_dot;
+        // 書いたのは ASCII だけなので、まとめて足す (1 文字ずつ足すより速い)
+        self.d.push_str(std::str::from_utf8(s).unwrap());
+        self.last_num_dot = s.contains(&b'.');
         self.after_cmd = false;
     }
 
@@ -275,7 +276,176 @@ impl PathWriter {
     }
 }
 
+/// 書き出しの状態のうち、この先の出力を左右するもの (d と、書き出しの設定を除く)
+#[derive(Clone, Copy, PartialEq)]
+struct State {
+    last_cmd: Option<char>,
+    last_num_dot: bool,
+    after_cmd: bool,
+    cur: (i64, i64),
+    sub_start: (i64, i64),
+    prev_c2: Option<(i64, i64)>,
+    first: bool,
+}
+
+/// 覚えておく図形・線の数の上限 (超えたら捨てる)
+const PIECES_MAX: usize = 1 << 14;
+
+/// (書き出しの設定, 書く前の状態, 図形の座標) → (書き足す文字列, 書いた後の状態)。
+/// 書き出しは、書く前の状態と図形だけで決まるので、同じなら覚えた文字列を足せばよい
+type Pieces = std::collections::HashMap<Vec<u64>, (String, State), KeyHash>;
+
+thread_local! {
+    /// 鍵を作る作業用の配列と、覚えた文字列
+    static PIECES: std::cell::RefCell<(Vec<u64>, Pieces)> = Default::default();
+}
+
+/// u64 の並びの鍵を混ぜるだけのハッシュ (既定の SipHash より速い)
+#[derive(Default, Clone, Copy)]
+struct KeyHash;
+
+impl std::hash::BuildHasher for KeyHash {
+    type Hasher = KeyHasher;
+    fn build_hasher(&self) -> KeyHasher {
+        KeyHasher(0)
+    }
+}
+
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut it = bytes.chunks_exact(8);
+        for c in &mut it {
+            self.write_u64(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        for &b in it.remainder() {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+}
+
+fn push_p(k: &mut Vec<u64>, q: P) {
+    k.extend([q.x.to_bits(), q.y.to_bits()]);
+}
+
+fn push_segs(k: &mut Vec<u64>, segs: &[Seg]) {
+    for s in segs {
+        match s {
+            Seg::Line(e) => {
+                k.push(1);
+                push_p(k, *e);
+            }
+            Seg::Cubic(c1, c2, e) => {
+                k.push(2);
+                for q in [c1, c2, e] {
+                    push_p(k, *q);
+                }
+            }
+            Seg::Quad(c, e) => {
+                k.push(3);
+                for q in [c, e] {
+                    push_p(k, *q);
+                }
+            }
+        }
+    }
+}
+
 impl PathWriter {
+    fn state(&self) -> State {
+        State {
+            last_cmd: self.last_cmd,
+            last_num_dot: self.last_num_dot,
+            after_cmd: self.after_cmd,
+            cur: self.cur,
+            sub_start: self.sub_start,
+            prev_c2: self.prev_c2,
+            first: self.first,
+        }
+    }
+
+    fn set_state(&mut self, st: State) {
+        self.last_cmd = st.last_cmd;
+        self.last_num_dot = st.last_num_dot;
+        self.after_cmd = st.after_cmd;
+        self.cur = st.cur;
+        self.sub_start = st.sub_start;
+        self.prev_c2 = st.prev_c2;
+        self.first = st.first;
+    }
+
+    /// write で書くのと同じ文字列を足す。書く前の状態と geom (図形の座標) が前と同じなら、覚えた文字列を使う
+    fn cached(&mut self, geom: impl FnOnce(&mut Vec<u64>), write: impl FnOnce(&mut Self)) {
+        let st = self.state();
+        let hit = PIECES.with_borrow_mut(|(key, map)| {
+            key.clear();
+            key.extend([self.prec as u64, self.scale.to_bits(), self.smooth_thr as u64]);
+            key.extend([st.last_cmd.map_or(u64::MAX, |c| c as u64), st.last_num_dot as u64, st.after_cmd as u64, st.first as u64]);
+            key.extend([st.cur.0, st.cur.1, st.sub_start.0, st.sub_start.1].map(|v| v as u64));
+            match st.prev_c2 {
+                Some(c) => key.extend([1, c.0 as u64, c.1 as u64]),
+                None => key.push(0),
+            }
+            geom(key);
+            map.get(key.as_slice()).map(|(piece, after)| {
+                self.d.push_str(piece);
+                *after
+            })
+        });
+        match hit {
+            Some(after) => self.set_state(after),
+            None => {
+                let start = self.d.len();
+                write(self);
+                let piece = self.d[start..].to_string();
+                let after = self.state();
+                PIECES.with_borrow_mut(|(key, map)| {
+                    if map.len() >= PIECES_MAX {
+                        map.clear();
+                    }
+                    map.insert(key.clone(), (piece, after));
+                });
+            }
+        }
+    }
+
+    /// shape と同じ。同じ状態から同じ図形を書くなら、覚えた文字列を使う
+    pub fn shape_cached(&mut self, s: &Shape) {
+        let geom = |k: &mut Vec<u64>| match s {
+            Shape::Ellipse { c, rx, ry, rot, sweep } => {
+                k.push(10);
+                push_p(k, *c);
+                k.extend([rx.to_bits(), ry.to_bits(), rot.to_bits(), *sweep as u64]);
+            }
+            Shape::Path { start, segs } => {
+                k.push(11);
+                push_p(k, *start);
+                push_segs(k, segs);
+            }
+        };
+        self.cached(geom, |w| w.shape(s));
+    }
+
+    /// open と同じ。同じ状態から同じ線を書くなら、覚えた文字列を使う
+    pub fn open_cached(&mut self, start: P, segs: &[Seg]) {
+        let geom = |k: &mut Vec<u64>| {
+            k.push(12);
+            push_p(k, start);
+            push_segs(k, segs);
+        };
+        self.cached(geom, |w| w.open(start, segs));
+    }
+
     /// 書き出しの状態だけを写したもの (d は空)。途中から別の図形を書いて、バイト数の差を測るため
     pub fn snapshot(&self) -> PathWriter {
         PathWriter { d: String::new(), ..*self }
@@ -283,8 +453,7 @@ impl PathWriter {
 
     /// d 以外の状態が同じか。同じなら、この先に同じ図形を書いたときの出力も同じになる
     pub fn same_state(&self, o: &PathWriter) -> bool {
-        (self.last_cmd, self.last_num_dot, self.after_cmd, self.cur, self.sub_start, self.prev_c2, self.first)
-            == (o.last_cmd, o.last_num_dot, o.after_cmd, o.cur, o.sub_start, o.prev_c2, o.first)
+        self.state() == o.state()
     }
 
     /// 開いたパス (線画の中心線)。z で閉じず、最後の直線も書く
@@ -300,18 +469,17 @@ impl PathWriter {
     }
 }
 
-fn push_uint(out: &mut String, mut v: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
+/// 数 1 つを書く配列の大きさ (符号、19 桁の整数、小数点と、小数部の先頭の 0 が入る)
+const NUM_BUF: usize = 48;
+
+/// v の 10 進の数字を out の先頭に書いて、桁数を返す
+fn put_uint(out: &mut [u8], mut v: u64) -> usize {
+    let n = v.max(1).ilog10() as usize + 1;
+    for k in (0..n).rev() {
+        out[k] = b'0' + (v % 10) as u8;
         v /= 10;
-        if v == 0 {
-            break;
-        }
     }
-    out.push_str(std::str::from_utf8(&buf[i..]).unwrap());
+    n
 }
 
 pub fn hex(c: [u8; 3]) -> String {
@@ -325,6 +493,49 @@ pub fn hex(c: [u8; 3]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 覚えた文字列を使って書いても、毎回書くのと同じ文字列になる。同じ図形を違う状態 (前の図形の終わり、
+    /// 直前のコマンド) から書く場合や、ずれた座標・別の精度でも
+    #[test]
+    fn cached_pieces_match_plain_writer() {
+        use crate::fit::p;
+        let tri = |dx: f64| Shape::Path {
+            start: p(1.0 + dx, 2.0),
+            segs: vec![Seg::Line(p(9.25 + dx, 2.0)), Seg::Cubic(p(9.0, 5.0), p(5.0, 8.5), p(3.0, 7.0)), Seg::Line(p(1.0 + dx, 2.0))],
+        };
+        let ell = Shape::Ellipse { c: p(20.0, 10.0), rx: 4.0, ry: 2.5, rot: 30.0, sweep: true };
+        let line: (P, Vec<Seg>) =
+            (p(0.5, 0.5), vec![Seg::Quad(p(3.0, -1.0), p(6.0, 0.5)), Seg::Cubic(p(7.0, 2.0), p(8.0, 2.0), p(9.0, 0.5))]);
+        for prec in [1, 2] {
+            for order in [[0, 1, 2, 0, 3, 0], [2, 0, 0, 1, 3, 2], [3, 3, 1, 0, 2, 1]] {
+                let (mut plain, mut cached) = (PathWriter::new(prec, 1.0), PathWriter::new(prec, 1.0));
+                for round in 0..2 {
+                    for &k in &order {
+                        match k {
+                            0 => {
+                                plain.shape(&tri(0.0));
+                                cached.shape_cached(&tri(0.0));
+                            }
+                            1 => {
+                                plain.shape(&tri(0.05 * round as f64));
+                                cached.shape_cached(&tri(0.05 * round as f64));
+                            }
+                            2 => {
+                                plain.shape(&ell);
+                                cached.shape_cached(&ell);
+                            }
+                            _ => {
+                                plain.open(line.0, &line.1);
+                                cached.open_cached(line.0, &line.1);
+                            }
+                        }
+                        assert_eq!(cached.d, plain.d, "prec {prec} order {order:?}");
+                        assert!(cached.same_state(&plain));
+                    }
+                }
+            }
+        }
+    }
 
     /// 以前の書き方 (format! で 0 埋めしてから末尾の 0 を落とす) と同じ文字列・長さになる
     #[test]
