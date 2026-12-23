@@ -27,9 +27,20 @@ const RAMP_WIDE: f64 = 1.1;
 const RAMP_SMALL: f64 = 0.7;
 /// 勾配の面の輪郭の複雑さの上限 (flat::turns)
 const RAMP_TURNS: f64 = 7.0;
+/// 広い面の下限 (画像に対する割合)。ここから上は、種類を間違えると面積の割合が大きくずれる
+const WIDE: f64 = 0.08;
+/// 整った輪郭とみなす、複雑さの上限と、長方形らしさ (枠に対する広さ) の下限。広い面では、図形の 9 割と写真の 0 個が NEAT_TURNS 以下
+const NEAT_TURNS: f64 = 3.5;
+const NEAT_FILL: f64 = 0.92;
+/// ほとんど直線だけの輪郭とみなす複雑さの上限。写真の広い面では 2.3 以上だった
+const STRAIGHT_TURNS: f64 = 1.5;
+/// 整っているかを輪郭の複雑さで決めてよい、画像の外周に沿っていない輪郭の割合の下限
+const FREE_MIN: f64 = 0.15;
 /// 白飛び・黒つぶれと紛れる色 (全部のチャンネルが WHITE 以上か BLACK 以下)
 const WHITE: f64 = 244.0;
 const BLACK: f64 = 20.0;
+/// 細い線で切り離された面を探しに行く距離 [px]
+const CUT_REACH: f64 = 16.0;
 /// 縁のにじみとみなす厚みの半分 [px]
 const FRINGE: f64 = 4.0;
 /// 写真とみなす塊の、一番厚い所の厚みの半分の下限 [px]。JPEG は縁から 1 ブロック (色差は 16px) の帯が荒れる
@@ -39,18 +50,19 @@ const PHOTO_MIN: f64 = 900.0;
 const PHOTO_MIN_RATIO: f64 = 0.002;
 
 /// 面が図形の塗りか。しきい値は dev の 3 つの split の面 (約 1700 個) で決めた
-fn is_graphic(z: &Zone, n: usize) -> bool {
-    let share = z.area as f64 / n as f64;
+fn is_graphic(z: &Zone, w: usize, h: usize) -> bool {
+    let share = z.area as f64 / (w * h) as f64;
+    let neat = is_neat(z, w, h);
     // ほぼ 1 色。薄い縞のように、隣の面との色の差が小さくてもよい
     if z.mode >= 0.98 && z.still >= 0.9 {
         return true;
     }
-    if is_veil(z, share) {
+    if is_veil(z, share, neat) {
         return true;
     }
     let (white, black) = (is_white(z), is_black(z));
-    // 写真の白飛び・黒つぶれは、輪郭が細かく曲がる。広い紙面は文字や枠線の分だけ輪郭が増えるので、色の集まり方も見る
-    if (white || black) && z.turns >= 8.5 && z.mode < if share >= 0.1 { 0.8 } else { 0.98 } {
+    // 写真の白飛び・黒つぶれは、輪郭が細かく曲がる
+    if (white || black) && !neat && z.turns >= if share >= WIDE { 6.5 } else { 8.5 } && z.mode < 0.98 {
         return false;
     }
     // 単色 (JPEG では縁の近くだけが荒れる)
@@ -58,7 +70,13 @@ fn is_graphic(z: &Zone, n: usize) -> bool {
         return true;
     }
     // JPEG で全体が荒れた単色: 上位 4 色に集まっている。写真でここまで集まるのは、白飛びと黒つぶれだけ
-    let need = if black || white && z.turns > 6.5 || z.area < 600 { 0.85 } else { 0.7 };
+    // (輪郭の整った色付きの面は、散っていてもよい)
+    let need = match () {
+        _ if black || white && z.turns > 6.5 || z.area < 600 => 0.85,
+        _ if neat && !white && z.area >= 1500 => 0.5,
+        _ if neat && z.crisp >= 0.9 && z.area >= 1500 => 0.55,
+        _ => 0.7,
+    };
     if z.area >= 300 && z.mode >= need && z.ramp <= 1.3 && (z.crisp >= 0.4 || !white && !black && z.area >= 600) {
         return true;
     }
@@ -72,6 +90,13 @@ fn is_graphic(z: &Zone, n: usize) -> bool {
     if share >= RAMP_AREA { z.ramp <= RAMP_WIDE && z.crisp >= 0.5 } else { z.area >= 1500 && z.ramp <= RAMP_SMALL && z.crisp >= 0.7 }
 }
 
+/// 外側の輪郭が整っているか: 少ない区間で表せるか、画像の外周に触れない長方形 (JPEG では縁ががたつく)
+fn is_neat(z: &Zone, w: usize, h: usize) -> bool {
+    z.turns <= NEAT_TURNS && z.free >= FREE_MIN || inset(z, w, h) && z.fill >= NEAT_FILL
+}
+fn inset(z: &Zone, w: usize, h: usize) -> bool {
+    z.bbox[0] > 0 && z.bbox[1] > 0 && z.bbox[2] + 1 < w && z.bbox[3] + 1 < h
+}
 fn is_white(z: &Zone) -> bool {
     z.color.iter().all(|v| *v >= WHITE)
 }
@@ -80,17 +105,25 @@ fn is_black(z: &Zone) -> bool {
 }
 
 /// 下の写真がわずかに透ける面か。色は少し動くが、写真の空などより同じ色に集まっていて、縁がくっきりしている
-fn is_veil(z: &Zone, share: f64) -> bool {
-    let like = |mode: f64, crisp: f64, ramp: f64, turns: f64| z.mode >= mode && z.crisp >= crisp && z.ramp <= ramp && z.turns <= turns;
-    let wide = share >= 0.1 && (like(0.2, 0.78, 2.6, 9.0) || like(0.45, 0.83, 3.2, 9.5));
-    wide || share >= 0.03 && (like(0.24, 0.83, 3.2, 6.5) || like(0.15, 0.9, 3.2, 3.5))
+fn is_veil(z: &Zone, share: f64, neat: bool) -> bool {
+    let like = |mode: f64, crisp: f64, turns: f64| z.mode >= mode && z.crisp >= crisp && z.ramp <= 3.2 && z.turns <= turns;
+    let any = f64::MAX;
+    // 色の付いた広い面: 写真では、晴れた空でも上位 4 色は 0.25 まで
+    let chroma = z.color.iter().fold(0.0, |a: f64, v| a.max(*v)) - z.color.iter().fold(any, |a, v| a.min(*v));
+    // 輪郭がほとんど直線だけの広い面: 下の写真が強く透けていてもよい
+    let straight = share >= WIDE && z.turns <= STRAIGHT_TURNS && z.free >= FREE_MIN && z.crisp >= 0.7;
+    let tinted = share >= WIDE && chroma >= 35.0 && z.ramp <= 2.6 && like(0.32, 0.5, any);
+    let framed = neat && (share >= WIDE && like(0.18, 0.7, any) || share >= 0.03 && like(0.4, 0.7, any));
+    // 黒つぶれは、写真でも同じ色に集まる
+    !is_black(z) && (straight || tinted || framed || share >= 0.03 && (like(0.24, 0.83, 6.5) || like(0.15, 0.9, NEAT_TURNS)))
 }
 
 pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
     let n = w * h;
     let zones: Zones = flat::zones(px, w, h);
-    let mut graphic: Vec<bool> = zones.list.iter().map(|z| is_graphic(z, n)).collect();
+    let mut graphic: Vec<bool> = zones.list.iter().map(|z| is_graphic(z, w, h)).collect();
     drop_sky(&zones, &mut graphic, n);
+    join_cut(&zones, &mut graphic, w, h);
     let lines = text::detect(px, w, h, &zones, &graphic);
     let mut ink = vec![false; n];
     let mut ground = vec![false; n];
@@ -163,6 +196,30 @@ fn drop_sky(zones: &Zones, graphic: &mut [bool], n: usize) {
         .collect();
     for k in drop {
         graphic[k] = false;
+    }
+}
+
+/// 枠線や文字の列で切り離された、図形の面の続きを図形にする。色がほとんど同じ面のうち、次のどちらか:
+/// - 縁がくっきりしていて、大半が図形の面のすぐ隣にあるもの (枠線の外側に残る細い帯)
+/// - 図形の面の隣にある、長方形に近いもの (文字の列で分かれたパネルの片側)
+fn join_cut(zones: &Zones, graphic: &mut [bool], w: usize, h: usize) {
+    let (zs, n) = (&zones.list, w * h);
+    let like = |a: &Zone, b: &Zone| (0..3).all(|c| (a.color[c] - b.color[c]).abs() <= 4.0);
+    let is_band = |z: &Zone| z.crisp >= 0.85 && z.turns <= 6.5;
+    let is_block = |z: &Zone| !is_black(z) && z.crisp >= 0.7 && z.mode >= 0.2 && z.fill >= 0.85 && inset(z, w, h);
+    let cut: Vec<(usize, usize)> = (0..zs.len())
+        .filter(|&k| !graphic[k] && zs[k].area >= 1500 && (is_band(&zs[k]) || is_block(&zs[k])))
+        .filter_map(|k| {
+            let of = (0..zs.len())
+                .filter(|&g| graphic[g] && zs[g].area > zs[k].area && zs[g].area as f64 >= WIDE * n as f64 && like(&zs[k], &zs[g]));
+            of.max_by_key(|&g| zs[g].area).map(|g| (k, g))
+        })
+        .collect();
+    for (k, g) in cut {
+        let body: Vec<bool> = zones.id.iter().map(|&i| i == g as u32).collect();
+        let Some(d) = crate::eval::distance_to(&body, w, h) else { continue };
+        let near = (0..n).filter(|&i| zones.id[i] == k as u32 && d[i] <= CUT_REACH).count();
+        graphic[k] = is_band(&zs[k]) && 2 * near >= zs[k].area || is_block(&zs[k]) && near > 0;
     }
 }
 
