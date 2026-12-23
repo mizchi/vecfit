@@ -305,6 +305,42 @@ fn outline(m: &[usize], w: usize, h: usize, beside: &dyn Fn(usize) -> bool) -> (
     (turns, mask.iter().filter(|v| **v).count() as f64 / (iw * ih) as f64, (1.0 - rim as f64 / edge.max(1) as f64).max(0.0))
 }
 
+/// 面の、凸包に対する広さ。穴は埋めてから測る。長方形・帯・楕円は 1 に近く、物が手前に重なってえぐれた面は小さい。
+/// 輪郭の複雑さ (outline) と違って、JPEG で縁ががたついてもほとんど変わらない
+pub fn convexity(m: &[usize], w: usize, h: usize) -> f64 {
+    let mut mask = vec![false; w * h];
+    for &i in m {
+        mask[i] = true;
+    }
+    let mask = fill_inside(&mask, w, h);
+    // 行ごとの左端と右端を、画素の角の座標で並べる (y の順)
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    for (y, row) in mask.chunks(w).enumerate() {
+        if let (Some(a), Some(b)) = (row.iter().position(|v| *v), row.iter().rposition(|v| *v)) {
+            for y in [y, y + 1] {
+                left.push([a as f64, y as f64]);
+                right.push([b as f64 + 1.0, y as f64]);
+            }
+        }
+    }
+    // 上から下へ、内側に曲がる角を除いていく。side は、外側が左なら 1、右なら −1
+    let chain = |v: &[[f64; 2]], side: f64| {
+        let mut o: Vec<[f64; 2]> = Vec::new();
+        for &c in v {
+            while let [.., a, b] = o[..]
+                && side * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) >= 0.0
+            {
+                o.pop();
+            }
+            o.push(c);
+        }
+        o
+    };
+    let area = |v: &[[f64; 2]]| v.windows(2).map(|p| (p[0][0] + p[1][0]) * (p[1][1] - p[0][1]) / 2.0).sum::<f64>();
+    let hull = area(&chain(&right, -1.0)) - area(&chain(&left, 1.0));
+    mask.iter().filter(|v| **v).count() as f64 / hull.max(1.0)
+}
+
 /// 画像の外周からつながらない所を、すべて塗る
 pub fn fill_inside(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
     let bw = w + 2;
