@@ -440,7 +440,9 @@ fn grow(px: &[[u8; 3]], w: usize, h: usize, q: &Cut, bounds: &[Line], marks: &[[
         let near = bounds.iter().map(|b| (b.off(**i, w).abs(), b)).filter(|(d, _)| *d <= 4.0).min_by(|a, b| a.0.total_cmp(&b.0));
         near.is_some_and(|(_, b)| {
             let u = if b.upright { **i / w } else { **i % w };
-            marks[b.upright as usize][!b.below as usize][b.v(u) * b.width + u] == Mark::Hit
+            // 傾いた辺は、延ばすと画像の外へ出る。外には印が無い
+            let row = usize::try_from(b.at as i64 + shift(b.tilt, u, b.width)).ok();
+            row.and_then(|v| marks[b.upright as usize][!b.below as usize].get(v * b.width + u)) == Some(&Mark::Hit)
         })
     };
     let ratio = |n: usize| n as f64 / edge.len().max(1) as f64;

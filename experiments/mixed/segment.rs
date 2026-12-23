@@ -130,6 +130,7 @@ pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
     let n = w * h;
     let (mut zones, mut graphic) = fills(px, w, h, &[]);
     // 写真に重ねた透ける面のうち、まだ図形になっていないものは、1 色に塗り直してから、ほかの塗りと同じように扱う
+    // 塗り直すのは面の全体。図形と分かった部分を除いて塗ると、1 つの面が割れて、残りが写真に戻ることがある
     let mut veils = super::veil::find(px, w, h);
     veils.retain(|m| {
         let known = m.iter().filter(|&&i| zones.id[i] != NONE && graphic[zones.id[i] as usize]).count();

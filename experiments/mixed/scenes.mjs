@@ -10,7 +10,7 @@
 // 写真は COCO val2017 のうち CC BY 2.0 と「No known copyright restrictions」のもの (photos.tsv に出典)。
 // dev〜dev7 と glass (透ける面だけ)・plate (白黒の面だけ) は手法の調整用、test は評価用。写真・レイアウトの一部・字体を分けてある。
 // dev2〜dev7 は、初めは評価用だった (README の「結果」)。
-import { mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -322,6 +322,8 @@ for (const [split, order, base] of [["dev", DEV, 1000], ["dev2", DEV2, 5000], ["
   if (only && !only.split(",").includes(split)) continue;
   const dir = join(out, split);
   mkdirSync(dir, { recursive: true });
+  // 前に作った画像が残っていると、レイアウトの並びを変えたときに混ざる
+  for (const f of readdirSync(dir)) if (/^\d\d-\w+\.(png|jpg|truth\.png|lines\.tsv)$/.test(f)) unlinkSync(join(dir, f));
   // glass と plate の写真は、ほかの split から借りる
   const from = { glass: /^dev[2-6]$/, plate: /^dev[2-7]$/ }[split] ?? new RegExp(`^${split}$`);
   const ps = photos.filter((p) => from.test(p.split));

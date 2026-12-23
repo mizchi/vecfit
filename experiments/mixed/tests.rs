@@ -244,6 +244,27 @@ fn translucent_shapes_are_graphic() {
     }
 }
 
+/// 傾いた辺が画像の外へ抜ける所のすぐそばで、縦の辺と交わる面でも、止まらずに見つける
+#[test]
+fn sides_leaving_the_image_do_not_panic() {
+    for (tilt, row, left, flip) in [(0.055, -5.0, 100, false), (0.055, 1.0, 40, true), (0.11, -6.0, 40, false), (0.11, -5.0, 70, true)] {
+        for (seed, c) in [(0, [20.0, 40.0, 90.0]), (37, [250.0, 250.0, 245.0]), (74, [250.0, 250.0, 245.0])] {
+            let inside = |x: usize, y: usize| {
+                let y = if flip { H - 1 - y } else { y };
+                x >= left && y as f64 >= row + tilt * (x as f64 - left as f64)
+            };
+            let mut px = vec![[0; 3]; W * H];
+            fill(&mut px, [0, 0, W, H], |x, y| vivid(x + seed, y));
+            blend(&mut px, 0.8, c, inside);
+            let mut found = vec![false; W * H];
+            super::veil::find(&px, W, H).iter().flatten().for_each(|&i| found[i] = true);
+            let both = (0..W * H).filter(|&i| found[i] && inside(i % W, i / W)).count() as f64;
+            let either = (0..W * H).filter(|&i| found[i] || inside(i % W, i / W)).count() as f64;
+            assert!(both / either > 0.9, "{tilt} {row} {left} {flip} {seed}: {:.3}", both / either);
+        }
+    }
+}
+
 /// まっすぐな縁で並んだ 2 枚の写真は、縁の両側の色が無関係なので、透ける面とみなさない
 #[test]
 fn photos_side_by_side_are_not_translucent() {
