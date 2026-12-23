@@ -255,6 +255,38 @@ fn photos_side_by_side_are_not_translucent() {
     assert!(segment(&px, W, H).class.iter().all(|&c| c == Class::Photo));
 }
 
+/// 写真の空の代わり: 明るく、ゆっくり色の変わる、細かい粒のある所
+fn sky(x: usize, y: usize) -> [u8; 3] {
+    let grain = (x * 7919 + y * 104729 + x * y * 31) % 5;
+    let v = 10.0 * (x as f64 / 60.0 + y as f64 / 90.0).sin() + 14.0 * (y as f64 / 70.0).cos();
+    [206.0, 211.0, 213.0].map(|c| (c + v + grain as f64) as u8)
+}
+
+/// 紙面に載せた長方形の写真は、空だけが写っていて輪郭がまっすぐでも、写真のまま
+#[test]
+fn framed_sky_is_photo() {
+    for page in [[0; 3], [250, 246, 240]] {
+        let mut px = vec![page; W * H];
+        fill(&mut px, [30, 20, 290, 170], sky);
+        let class = segment(&px, W, H).class;
+        let (photo, sheet) = (share(&class, [36, 26, 284, 164], Class::Photo), share(&class, [0, 180, W, H], Class::Graphic));
+        assert!(photo > 0.98 && sheet > 0.98, "{page:?}: {photo:.3} {sheet:.3}");
+    }
+}
+
+/// 透ける面のまっすぐな縁は、その下の写真の輪郭ではない: 上が空だけ、下が細かい絵の写真に幕を敷いても、
+/// 残りの空を、縁が整っているからと図形にしない
+#[test]
+fn edge_of_translucent_sheet_is_not_the_outline_below() {
+    let mut px = vec![[0; 3]; W * H];
+    let wavy = |x: usize, y: usize| sky(x, y).map(|v| (v as f64 - 14.0 * (x as f64 / 24.0).sin()) as u8);
+    fill(&mut px, [0, 0, W, H], |x, y| if y < 165 { wavy(x, y) } else { vivid(x, y) });
+    blend(&mut px, 0.75, [20.0, 40.0, 90.0], |_, y| y >= 150);
+    let class = segment(&px, W, H).class;
+    let (photo, sheet) = (share(&class, [0, 0, W, 144], Class::Photo), share(&class, [0, 156, W, H], Class::Graphic));
+    assert!(photo > 0.98 && sheet > 0.98, "{photo:.3} {sheet:.3}");
+}
+
 /// 縦長の文字が、文字の幅より広く空いていても 1 行につながる (上限は高さの 0.7 倍)
 #[test]
 fn wide_spaced_tall_letters_are_one_line() {

@@ -210,11 +210,14 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize, veil: &[bool]) -> Zones {
         *k = slot[r];
         members[slot[r] as usize].push(i);
     }
+    let to_veil = if veil.is_empty() { None } else { crate::eval::distance_to(veil, w, h) };
     let list = members
         .iter()
         .enumerate()
         .map(|(k, m)| {
             let (mut edge, mut crisp) = (0usize, 0usize);
+            // 透ける面に接する所は、上に重なった面の縁で、この面の縁ではない
+            let beside = |i: usize| to_veil.as_ref().is_some_and(|d| d[i] <= REACH as f64) && !veiled(m[0]);
             for &i in m {
                 let (x, y) = ((i % w) as i32, (i / w) as i32);
                 for (dx, dy) in N4 {
@@ -222,7 +225,7 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize, veil: &[bool]) -> Zones {
                         let (qx, qy) = (x + dx * t, y + dy * t);
                         (qx >= 0 && qy >= 0 && qx < w as i32 && qy < h as i32).then(|| qy as usize * w + qx as usize)
                     };
-                    if at(1).is_none_or(|j| id[j] == k as u32) {
+                    if at(1).is_none_or(|j| id[j] == k as u32) || beside(i) {
                         continue;
                     }
                     edge += 1;
@@ -230,7 +233,7 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize, veil: &[bool]) -> Zones {
                 }
             }
             let seeds: Vec<usize> = m.iter().copied().filter(|&i| core(i)).collect();
-            let (turns, fill, free) = if m.len() >= TURNS_MIN { outline(m, w, h) } else { (0.0, 0.0, 0.0) };
+            let (turns, fill, free) = if m.len() >= TURNS_MIN { outline(m, w, h, &beside) } else { (0.0, 0.0, 0.0) };
             Zone { area: m.len(), turns, fill, free, veil: veiled(seeds[0]), ..describe(px, &r3, &seeds, w, edge, crisp) }
         })
         .collect();
@@ -273,7 +276,7 @@ const LOOP_MIN: f64 = 400.0;
 ///
 /// 複雑さは、輪郭を vecfit で直線・曲線・楕円に当てはめたときの、100px あたりの区間の数。
 /// 図形の輪郭は少ない区間で表せる。写真の空や白飛びの輪郭は、木の枝や物の縁に沿って細かく曲がる
-fn outline(m: &[usize], w: usize, h: usize) -> (f64, f64, f64) {
+fn outline(m: &[usize], w: usize, h: usize, beside: &dyn Fn(usize) -> bool) -> (f64, f64, f64) {
     let (mut b, pad) = ([usize::MAX, usize::MAX, 0, 0], 1);
     for &i in m {
         b = [b[0].min(i % w), b[1].min(i / w), b[2].max(i % w), b[3].max(i / w)];
@@ -291,10 +294,15 @@ fn outline(m: &[usize], w: usize, h: usize) -> (f64, f64, f64) {
     let edge: usize = crate::trace::trace_loops(&mask, bw, bh).iter().filter(|l| l.area.abs() >= LOOP_MIN).map(|l| l.verts.len()).sum();
     // 楕円は 2 区間と数える
     let turns = 100.0 * (2 * st.ellipses + st.lines + st.cubics + st.quads) as f64 / edge.max(1) as f64;
-    // 画像の外周は、必ずまっすぐなので手がかりにならない
+    // 画像の外周と、上に重なった透ける面の縁は、この面の輪郭ではないので手がかりにならない
     let on = |i: usize| m.iter().filter(|&&j| [j % w, w - 1 - j % w, j / w, h - 1 - j / w][i] == 0).count();
-    let rim: usize = (0..4).map(on).sum();
-    (turns, mask.iter().filter(|v| **v).count() as f64 / (iw * ih) as f64, 1.0 - rim as f64 / edge.max(1) as f64)
+    let inside = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3] && mask[(y - b[1] + pad) * bw + x - b[0] + pad]
+    };
+    let covered = m.iter().filter(|&&i| beside(i) && neighbors(i, w, h).any(|j| !inside(j))).count();
+    let rim: usize = (0..4).map(on).sum::<usize>() + covered;
+    (turns, mask.iter().filter(|v| **v).count() as f64 / (iw * ih) as f64, (1.0 - rim as f64 / edge.max(1) as f64).max(0.0))
 }
 
 /// 画像の外周からつながらない所を、すべて塗る
