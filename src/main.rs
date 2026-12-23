@@ -552,7 +552,7 @@ fn fit_default(orig: &[[u8; 3]], w: usize, h: usize, strokes: Option<stroke::Str
 }
 
 /// 画像 1 枚を、量子化 → 当てはめ → 微分可能レンダリングまで進める (gen-data と bench 用、既定値で)
-fn prepare(orig: &[[u8; 3]], w: usize, h: usize, refine_iters: usize, target: &[[f32; 3]]) -> refine::Model {
+fn prepare(orig: &[[u8; 3]], w: usize, h: usize, refine_iters: usize, target: &[refine::Px]) -> refine::Model {
     let layers = fit_default(orig, w, h, None);
     let ctx = refine::Ctx { w, h, target, prec: 1, tol: 1.0 };
     let mut m = refine::Model::from_layers(&layers);
@@ -565,8 +565,9 @@ fn synth_image(seed: u64, size: usize) -> Vec<[u8; 3]> {
     render(&synth::scene(seed, size), size as u32, size as u32)
 }
 
-fn to_target(orig: &[[u8; 3]]) -> Vec<[f32; 3]> {
-    orig.iter().map(|c| c.map(|v| v as f32 / 255.0)).collect()
+/// 元の画像を、局所最適化が読む画素 (0〜1、4 つ目は 0 の詰め物) にする
+fn to_target(orig: &[[u8; 3]]) -> Vec<refine::Px> {
+    orig.iter().map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.0]).collect()
 }
 
 /// 目標: 出力が満たすべきズレの上限 (既定値は eval::Goal::default と同じ)
@@ -870,7 +871,7 @@ fn main() {
                 };
                 let mut svg = row("fit", &layers);
                 if refine > 0 {
-                    let target: Vec<[f32; 3]> = orig.iter().map(|c| c.map(|v| v as f32 / 255.0)).collect();
+                    let target = to_target(&orig);
                     let ctx = refine::Ctx { w, h, target: &target, prec, tol: t };
                     let mut m = refine::Model::from_layers(&layers);
                     let t0 = std::time::Instant::now();

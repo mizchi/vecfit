@@ -333,7 +333,7 @@ fn set_stroke_cps(s: &mut Stroke, q: &[P]) {
 pub struct Ctx<'a> {
     pub w: usize,
     pub h: usize,
-    pub target: &'a [[f32; 3]],
+    pub target: &'a [Px],
     pub prec: u32,
     pub tol: f64,
 }
@@ -341,10 +341,14 @@ pub struct Ctx<'a> {
 /// v as f32 / 255.0 の表 (描いた画素を浮動小数にするたびに割り算しないため。値は同じ)
 static UNIT: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| std::array::from_fn(|v| v as f32 / 255.0));
 
+/// 描いた画素 (RGB を 0〜1 に。4 つ目は 0 の詰め物)。
+/// 4 つにそろえると、境界の色を読む双線形補間 (sample) を 3 色まとめて SIMD で計算できる (各色の値は 3 つのときと同じ)
+pub type Px = [f32; 4];
+
 /// RGBA の 1 画素 (tiny-skia の画素) の RGB を 0〜1 に。u は UNIT (呼ぶ側で一度だけ取る)
 #[inline]
-fn unit_rgb(u: &[f32; 256], c: &[u8]) -> [f32; 3] {
-    [u[c[0] as usize], u[c[1] as usize], u[c[2] as usize]]
+fn unit_rgb(u: &[f32; 256], c: &[u8]) -> Px {
+    [u[c[0] as usize], u[c[1] as usize], u[c[2] as usize], 0.0]
 }
 
 impl Ctx<'_> {
@@ -355,7 +359,7 @@ impl Ctx<'_> {
         layers.iter().map(|l| crate::layer_paths(l, prec, self.tol)).collect()
     }
     /// 書き出す SVG を resvg で描いたのと同じ画素 (raster::draw: SVG の文字列を読まずに描く)
-    fn render(&self, m: &Model, prec: u32) -> Vec<[f32; 3]> {
+    fn render(&self, m: &Model, prec: u32) -> Vec<Px> {
         let pm = crate::raster::draw(&self.paths(&m.to_layers(), prec), (0, 0, self.w as u32, self.h as u32));
         let u = &*UNIT;
         pm.data().chunks_exact(4).map(|c| unit_rgb(u, c)).collect()
@@ -381,7 +385,7 @@ impl Ctx<'_> {
             .collect()
     }
     /// 矩形 [x0, x1) × [y0, y1) の画素だけを描き直して img (w×h) に書き込む。ほかの画素は変えない
-    fn render_rect(&self, m: &Model, prec: u32, (x0, y0, x1, y1): (usize, usize, usize, usize), img: &mut [[f32; 3]]) {
+    fn render_rect(&self, m: &Model, prec: u32, (x0, y0, x1, y1): (usize, usize, usize, usize), img: &mut [Px]) {
         let rw = x1 - x0;
         let pm = crate::raster::draw(
             &self.paths(&self.layers_near(m, (x0, y0, x1, y1)), prec),
@@ -394,7 +398,7 @@ impl Ctx<'_> {
             }
         }
     }
-    fn sse(&self, img: &[[f32; 3]]) -> f64 {
+    fn sse(&self, img: &[Px]) -> f64 {
         img.iter().zip(self.target).map(|(a, b)| (0..3).map(|c| ((a[c] - b[c]) as f64).powi(2)).sum::<f64>()).sum()
     }
     pub fn psnr_of_sse(&self, sse: f64) -> f64 {
@@ -420,7 +424,10 @@ impl Ctx<'_> {
     }
 }
 
-fn sample(img: &[[f32; 3]], w: usize, h: usize, q: P) -> [f32; 3] {
+/// 画素 (N 色。描いた画素は 4 つ目が詰め物) を双線形補間で読む (使うのは最初の 3 色)。
+/// 呼ぶ側に埋め込むと、4 つ目の結果を使わないので色ごとの計算に戻され、かえって遅い (命令数で確かめた)
+#[inline(never)]
+fn sample<const N: usize>(img: &[[f32; N]], w: usize, h: usize, q: P) -> [f32; N] {
     // 画素中心は (x+0.5, y+0.5)
     // 大きさは u32 を経て f64 にする (usize からの変換より命令が少ない。値は同じ)
     let x = (q.x - 0.5).clamp(0.0, (w - 1) as u32 as f64);
@@ -432,12 +439,13 @@ fn sample(img: &[[f32; 3]], w: usize, h: usize, q: P) -> [f32; 3] {
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
     let (fx, fy) = ((x - xi as f64) as f32, (y - yi as f64) as f32);
     let g = |xx: usize, yy: usize| img[yy * w + xx];
-    std::array::from_fn(|c| {
-        g(x0, y0)[c] * (1.0 - fx) * (1.0 - fy) + g(x1, y0)[c] * fx * (1.0 - fy) + g(x0, y1)[c] * (1.0 - fx) * fy + g(x1, y1)[c] * fx * fy
-    })
+    let (a, b, c, d) = (g(x0, y0), g(x1, y0), g(x0, y1), g(x1, y1));
+    // 各色の式と計算の順は色ごとに同じ (4 色なら 1 回の SIMD 演算になる)
+    std::array::from_fn(|k| a[k] * (1.0 - fx) * (1.0 - fy) + b[k] * fx * (1.0 - fy) + c[k] * (1.0 - fx) * fy + d[k] * fx * fy)
 }
 
-fn d2(a: [f32; 3], b: [f32; 3]) -> f64 {
+/// 最初の 3 色の差の 2 乗和
+fn d2<const A: usize, const B: usize>(a: [f32; A], b: [f32; B]) -> f64 {
     (0..3).map(|c| ((a[c] - b[c]) as f64).powi(2)).sum()
 }
 
@@ -477,12 +485,12 @@ const STEP: f64 = 0.5; // 境界のサンプル間隔 (px)
 const RECT_MARGIN: f64 = EPS + 2.0;
 
 /// 境界上の点 x での dL/d(外向き変位)。隠れている境界は None
-fn edge_term(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], x: P, n: P) -> Option<f64> {
+fn edge_term(ctx: &Ctx, rend: &[Px], col: [f32; 3], x: P, n: P) -> Option<f64> {
     edge_term_in(ctx, rend, col, x, n, EPS)
 }
 
 /// edge_term の、内側の色を読む距離 ein を指定する版 (細い線では線の中心より奥を読まない)
-fn edge_term_in(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], x: P, n: P, ein: f64) -> Option<f64> {
+fn edge_term_in(ctx: &Ctx, rend: &[Px], col: [f32; 3], x: P, n: P, ein: f64) -> Option<f64> {
     let rin = sample(rend, ctx.w, ctx.h, x - n * ein);
     if d2(rin, col) > 0.02 {
         return None; // 内側に自分の色が見えない = 上のレイヤに隠れている
@@ -493,7 +501,7 @@ fn edge_term_in(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], x: P, n: P, ein: f6
 }
 
 /// パラメータごとの勾配 (params() と同じ並び)。only があれば、それ以外の図形・線の勾配は 0 のまま計算しない
-fn gradient(ctx: &Ctx, m: &Model, rend: &[[f32; 3]], only: Option<&[Part]>) -> Vec<f64> {
+fn gradient(ctx: &Ctx, m: &Model, rend: &[Px], only: Option<&[Part]>) -> Vec<f64> {
     let skip = |part: Part| only.is_some_and(|o| !o.contains(&part));
     let mut g = Vec::new();
     for (li, shapes) in m.shapes.iter().enumerate() {
@@ -589,7 +597,7 @@ fn gradient(ctx: &Ctx, m: &Model, rend: &[[f32; 3]], only: Option<&[Part]>) -> V
 /// 線 1 本の、制御点ごとの勾配。太さの勾配は gw に足す。
 /// 線の輪郭は中心線を左右に太さの半分ずらした 2 本と、両端の半円 (round cap)、区間の継ぎ目で向きが変わる所の円弧 (round join)。
 /// 中心線の点を δ 動かすと輪郭も δ 動き、太さを δ 増やすと輪郭は外向きに δ/2 動く
-fn stroke_gradient(ctx: &Ctx, rend: &[[f32; 3]], col: [f32; 3], s: &Stroke, gw: &mut f64) -> Vec<P> {
+fn stroke_gradient(ctx: &Ctx, rend: &[Px], col: [f32; 3], s: &Stroke, gw: &mut f64) -> Vec<P> {
     let cps = stroke_cps(s);
     let mut gp = vec![p(0.0, 0.0); cps.len()];
     let hw = s.width / 2.0;
@@ -708,7 +716,7 @@ fn update_colors(ctx: &Ctx, m: &mut Model) {
             if id >= layers.len() || [i - 1, i + 1, i - ctx.w, i + ctx.w].iter().any(|&j| ids[j] != id) {
                 continue;
             }
-            for (s, &t) in sum[id].iter_mut().zip(&ctx.target[i]) {
+            for (s, &t) in sum[id].iter_mut().zip(&ctx.target[i][..3]) {
                 *s += t as f64;
             }
             sum[id][3] += 1.0;
@@ -1455,14 +1463,7 @@ fn affected(sh: &MShape, kind: Cand) -> Option<Vec<usize>> {
 
 /// 描画せずに計算できる特徴量 (FEATURE_NAMES の順)。rend は現在の描画結果
 /// 候補 (レイヤ li, 図形 si, 種類 kind) の特徴量。trial は候補を当てた後のモデル
-fn cand_features(
-    ctx: &Ctx,
-    rend: &[[f32; 3]],
-    m: &Model,
-    (li, si, kind): (usize, usize, Cand),
-    new: Option<&MShape>,
-    dbytes: f64,
-) -> Vec<f64> {
+fn cand_features(ctx: &Ctx, rend: &[Px], m: &Model, (li, si, kind): (usize, usize, Cand), new: Option<&MShape>, dbytes: f64) -> Vec<f64> {
     let sh = &m.shapes[li][si];
     let col = m.colors[li].map(|v| v as f32 / 255.0);
     let old = boundary_samples(sh, affected(sh, kind).as_deref());
@@ -2377,7 +2378,7 @@ mod tests {
     #[test]
     fn local_optimize_keeps_strokes() {
         let (w, h) = (32, 32);
-        let target = vec![[1.0f32; 3]; w * h];
+        let target = vec![[1.0f32, 1.0, 1.0, 0.0]; w * h];
         let ctx = Ctx { w, h, target: &target, prec: 1, tol: 1.0 };
         let line = |x: f64, width: f64| Stroke { start: p(x, 2.0), segs: vec![Seg::Line(p(x, 30.0))], width, closed: false };
         let mut m = Model {
