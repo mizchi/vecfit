@@ -23,12 +23,8 @@ pub struct Segmented {
     pub plain: Vec<Option<[u8; 3]>>,
 }
 
-/// 無地とする面の広さの下限 (画像に対する割合)。0.01〜0.08 のどこに置いても、残りの正解率はほとんど変わらない
-const PLAIN: f64 = 0.02;
-/// 1 色とみなす、上位 4 色が占める割合の下限。JPEG では、1 色の地でも縁の近くが散る
-const PLAIN_MODE: f64 = 0.7;
 /// 描いた図形とみなす、凸包に対する広さ (flat::convexity) の下限
-const PLAIN_CONVEX: f64 = 0.92;
+const CONVEX: f64 = 0.92;
 /// 同じ色の地とみなす色の差の上限
 const PLAIN_SAME: i32 = 4;
 
@@ -84,6 +80,10 @@ fn is_graphic(z: &Zone, w: usize, h: usize) -> bool {
         _ if share >= CLIPPED => 6.5,
         _ => 7.5,
     };
+    // 凸形の広い白は、縁ががたついていても紙面やカード (JPEG)。狭いものには、写真の白い窓や電灯の笠もある
+    if white && share >= WIDE && z.mode >= 0.85 && z.convex >= CONVEX {
+        return true;
+    }
     if (white || black) && !neat && z.turns >= rough && z.mode < 0.98 {
         return false;
     }
@@ -175,7 +175,10 @@ pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
         if l.on_flat {
             // 図形の面に載った文字の周り (JPEG のリンギングを含む) は、写真の手がかりにしない
             let b = l.bbox;
-            let plain = plains.iter().flatten().find(|c| flat::cdiff(**c, l.ground) <= PLAIN_SAME).copied();
+            // 行に重なる無地の色。離れた所にある同じ色の無地は見ない
+            let under = |z: &Zone| z.bbox[0] <= b[2] && z.bbox[1] <= b[3] && z.bbox[2] >= b[0] && z.bbox[3] >= b[1];
+            let near = zones.list.iter().zip(&plains).filter(|(z, _)| under(z)).filter_map(|(_, c)| *c);
+            let plain = near.into_iter().find(|c| flat::cdiff(*c, l.ground) <= PLAIN_SAME);
             for y in b[1].saturating_sub(8)..=(b[3] + 8).min(h - 1) {
                 for x in b[0].saturating_sub(8)..=(b[2] + 8).min(w - 1) {
                     covered[y * w + x] = true;
@@ -227,15 +230,8 @@ pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
 /// 図形とみた面のうち、無地の枠の中にある同じ色のもの (線や文字で切り離された続き) も含める
 fn plains(zones: &Zones, graphic: &[bool], w: usize, h: usize) -> Vec<Option<[u8; 3]>> {
     let color = |z: &Zone| z.color.map(|v| v.round() as u8);
-    let is_plain = |k: usize| {
-        let z = &zones.list[k];
-        let body = || (0..w * h).filter(|&i| zones.id[i] == k as u32).collect::<Vec<_>>();
-        z.area as f64 >= PLAIN * (w * h) as f64
-            && z.mode >= PLAIN_MODE
-            && !z.veil
-            && (z.bbox == [0, 0, w - 1, h - 1] || flat::convexity(&body(), w, h) < PLAIN_CONVEX)
-    };
-    let mut plain: Vec<usize> = (0..zones.list.len()).filter(|&k| is_plain(k)).collect();
+    let is_plain = |z: &Zone| z.convex > 0.0 && !z.veil && (z.bbox == [0, 0, w - 1, h - 1] || z.convex < CONVEX);
+    let mut plain: Vec<usize> = (0..zones.list.len()).filter(|&k| is_plain(&zones.list[k])).collect();
     plain.sort_by_key(|&k| std::cmp::Reverse(zones.list[k].area));
     let within = |a: [usize; 4], b: [usize; 4]| a[0] >= b[0] && a[1] >= b[1] && a[2] <= b[2] && a[3] <= b[3];
     let of = |k: usize| {

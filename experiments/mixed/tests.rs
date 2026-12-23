@@ -118,6 +118,26 @@ fn plain_ground_continues_inside_a_frame() {
     let s = segment(&px, W, H);
     assert!(s.plain[20 * W + 170].is_some());
     assert!(s.plain[120 * W + 60].is_none());
+    // パネルの文字の周りが荒れていても (JPEG)、離れた所の無地とは数えない
+    fill(&mut px, [18, 58, 118, 84], |x, y| [255 - 9 * ((x + y) % 2) as u8; 3]);
+    letters(&mut px, 22, 62, 6, [40, 40, 40]);
+    let s = segment(&px, W, H);
+    assert!(s.plain[20 * W + 170].is_some());
+    assert_eq!((0..W * H).filter(|&i| i % W < 128 && s.plain[i].is_some()).count(), 0);
+}
+
+/// 写真の横の白い紙面は、JPEG で縁ががたつき、縁の近くの色が散っていても図形
+#[test]
+fn white_card_with_ragged_edge_is_graphic() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], grainy(11));
+    let mut rng = crate::quantize::Rng(2);
+    let edge: Vec<usize> = (0..H).map(|_| 150 + (12.0 * rng.f64()) as usize).collect();
+    for y in 0..H {
+        let e = edge[y / 6];
+        fill(&mut px, [0, y, e, y + 1], |x, _| [if x + 24 > e { 250 + ((x / 3 + y / 3) % 4) as u8 } else { 255 }; 3]);
+    }
+    assert!(share(&segment(&px, W, H).class, [0, 0, 145, H], Class::Graphic) > 0.99);
 }
 
 #[test]
