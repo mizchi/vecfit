@@ -4,6 +4,7 @@
 //! 2. 文字の行を探す (text.rs)
 //! 3. どちらでもない画素のうち、縁のにじみより厚みがあって十分に広い塊を写真とする
 //! 4. 残りの画素 (縁のにじみなど) は、色の変わり目を越えずに届く方の種類にする
+//! 5. 写真の背景か図形の地かを画素から決められない、広い 1 色の面 (無地) に印を付ける。種類は付けたまま残す
 
 use super::flat::{self, NONE, Zone, Zones};
 use super::text::{self, Line};
@@ -18,7 +19,18 @@ pub enum Class {
 pub struct Segmented {
     pub class: Vec<Class>,
     pub lines: Vec<Line>,
+    /// 無地の所の、地の色 (plains)。class は、強いて決めればどちらかを表す
+    pub plain: Vec<Option<[u8; 3]>>,
 }
+
+/// 無地とする面の広さの下限 (画像に対する割合)。0.01〜0.08 のどこに置いても、残りの正解率はほとんど変わらない
+const PLAIN: f64 = 0.02;
+/// 1 色とみなす、上位 4 色が占める割合の下限。JPEG では、1 色の地でも縁の近くが散る
+const PLAIN_MODE: f64 = 0.7;
+/// 描いた図形とみなす、凸包に対する広さ (flat::convexity) の下限
+const PLAIN_CONVEX: f64 = 0.92;
+/// 同じ色の地とみなす色の差の上限
+const PLAIN_SAME: i32 = 4;
 
 /// 勾配とみなす、1 つの座標の関数からの残差の上限 (画像の RAMP_AREA 以上の広い面・それより狭い面)。
 /// 狭い面では写真の一部でも関数 1 つで表せてしまうので、厳しくする
@@ -150,8 +162,10 @@ pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
     }
     let px = if veils.is_empty() { px } else { &flattened };
     let lines = text::detect(px, w, h, &zones, &graphic);
+    let plains = plains(&zones, &graphic, w, h);
     let mut ink = vec![false; n];
-    let mut ground = vec![false; n];
+    // 図形の面に載った文字の周りの、地の色に近い画素。値は、その地が無地ならその色
+    let mut ground: Vec<Option<Option<[u8; 3]>>> = vec![None; n];
     let mut covered: Vec<bool> = zones.id.iter().map(|&k| k != NONE && graphic[k as usize]).collect();
     for l in &lines {
         for &i in &l.ink {
@@ -161,10 +175,13 @@ pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
         if l.on_flat {
             // 図形の面に載った文字の周り (JPEG のリンギングを含む) は、写真の手がかりにしない
             let b = l.bbox;
+            let plain = plains.iter().flatten().find(|c| flat::cdiff(**c, l.ground) <= PLAIN_SAME).copied();
             for y in b[1].saturating_sub(8)..=(b[3] + 8).min(h - 1) {
                 for x in b[0].saturating_sub(8)..=(b[2] + 8).min(w - 1) {
                     covered[y * w + x] = true;
-                    ground[y * w + x] |= flat::cdiff(px[y * w + x], l.ground) <= 40;
+                    if flat::cdiff(px[y * w + x], l.ground) <= 40 {
+                        ground[y * w + x] = Some(plain);
+                    }
                 }
             }
         }
@@ -189,18 +206,44 @@ pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
     let photo = photo_cores(&covered, w, h);
     let mut class = vec![None; n];
     for i in 0..n {
-        let g = zones.id[i] != NONE && graphic[zones.id[i] as usize];
+        let zone = (zones.id[i] != NONE).then(|| zones.id[i] as usize);
+        let plain = zone.map_or(ground[i].flatten(), |k| plains[k]);
         class[i] = if photo[i] {
-            Some(Class::Photo)
-        } else if (g || ground[i]) && !ink[i] {
-            Some(Class::Graphic)
+            Some((Class::Photo, plain))
+        } else if (zone.is_some_and(|k| graphic[k]) || ground[i].is_some()) && !ink[i] {
+            Some((Class::Graphic, plain))
         } else {
             None
         };
     }
     spread(px, w, h, &mut class);
-    let class = (0..n).map(|i| if ink[i] { Class::Text } else { class[i].unwrap_or(Class::Photo) }).collect();
-    Segmented { class, lines }
+    let (class, plain) = (0..n).map(|i| if ink[i] { (Class::Text, None) } else { class[i].unwrap_or((Class::Photo, None)) }).unzip();
+    Segmented { class, lines, plain }
+}
+
+/// 無地の面と、その地の色。
+/// 白い背景で撮った写真の白と、その下の白い地のように、広い 1 色の面は、どちらのものかが画素に残らない。手がかりは形だけで、
+/// 長方形や帯のように凸形なら、描いた図形と分かる。手前の物や絵の形にえぐれているものと、画像いっぱいに広がるものを無地とする。
+/// 図形とみた面のうち、無地の枠の中にある同じ色のもの (線や文字で切り離された続き) も含める
+fn plains(zones: &Zones, graphic: &[bool], w: usize, h: usize) -> Vec<Option<[u8; 3]>> {
+    let color = |z: &Zone| z.color.map(|v| v.round() as u8);
+    let is_plain = |k: usize| {
+        let z = &zones.list[k];
+        let body = || (0..w * h).filter(|&i| zones.id[i] == k as u32).collect::<Vec<_>>();
+        z.area as f64 >= PLAIN * (w * h) as f64
+            && z.mode >= PLAIN_MODE
+            && !z.veil
+            && (z.bbox == [0, 0, w - 1, h - 1] || flat::convexity(&body(), w, h) < PLAIN_CONVEX)
+    };
+    let mut plain: Vec<usize> = (0..zones.list.len()).filter(|&k| is_plain(k)).collect();
+    plain.sort_by_key(|&k| std::cmp::Reverse(zones.list[k].area));
+    let within = |a: [usize; 4], b: [usize; 4]| a[0] >= b[0] && a[1] >= b[1] && a[2] <= b[2] && a[3] <= b[3];
+    let of = |k: usize| {
+        let (z, own) = (&zones.list[k], plain.contains(&k));
+        let like = |p: &&Zone| flat::cdiff(color(p), color(z)) <= PLAIN_SAME && (own || graphic[k] && !z.veil && within(z.bbox, p.bbox));
+        plain.iter().map(|&p| &zones.list[p]).find(like).map(color)
+    };
+    (0..zones.list.len()).map(of).collect()
 }
 
 /// 平らな面と、それぞれが図形の塗りか
@@ -260,10 +303,10 @@ fn join_cut(zones: &Zones, graphic: &mut [bool], w: usize, h: usize) {
 
 /// 種類の決まった画素から、色の変わり目を越えるほど高くつく道のりで広げて、残りの画素を埋める。
 /// 文字の画素も通り抜ける。縁のにじみは近い色の側に付き、JPEG で荒れた塗りの縁に写真が食い込まない
-fn spread(px: &[[u8; 3]], w: usize, h: usize, class: &mut [Option<Class>]) {
+fn spread<T: Copy>(px: &[[u8; 3]], w: usize, h: usize, class: &mut [Option<T>]) {
     // 道のりは整数なので、値ごとの桶に入れて小さい順に取り出す
-    let mut buckets: std::collections::BTreeMap<u32, Vec<(usize, Class)>> = Default::default();
-    let push = |b: &mut std::collections::BTreeMap<u32, Vec<(usize, Class)>>, i: usize, d: u32, c: Class, class: &[Option<Class>]| {
+    let mut buckets: std::collections::BTreeMap<u32, Vec<(usize, T)>> = Default::default();
+    let push = |b: &mut std::collections::BTreeMap<u32, Vec<(usize, T)>>, i: usize, d: u32, c: T, class: &[Option<T>]| {
         for j in flat::neighbors(i, w, h) {
             if class[j].is_none() {
                 b.entry(d + 1 + flat::cdiff(px[i], px[j]) as u32).or_default().push((j, c));

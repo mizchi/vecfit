@@ -12,11 +12,11 @@ use std::path::PathBuf;
 
 #[derive(clap::Subcommand)]
 pub enum Cmd {
-    /// 写真・図形・文字に分けて量り、画像ごとに 1 行の TSV を出す
+    /// 写真・図形・文字と、どちらとも決められない無地に分けて量り、画像ごとに 1 行の TSV を出す
     Measure {
         #[arg(required = true)]
         images: Vec<PathBuf>,
-        /// 分けた画像 (photo.png, graphic.png, text.png)、色分け (classes.png)、写真以外のベクタ化 (flat.svg)、
+        /// 分けた画像 (photo.png, graphic.png, text.png, plain.png)、色分け (classes.png)、写真以外のベクタ化 (flat.svg)、
         /// 領域ごと・行ごとの値 (report.json) を、画像ごとのディレクトリに書く
         #[arg(long)]
         out_dir: Option<PathBuf>,
@@ -38,17 +38,17 @@ pub enum Cmd {
     },
 }
 
-/// 種類の色分け: 写真は薄い赤、図形は薄い緑、文字は青を元の画像に重ねる
+/// 種類の色分け: 写真は薄い赤、図形は薄い緑、文字は青、無地は薄い黄を元の画像に重ねる
 fn overlay(px: &[[u8; 3]], s: &segment::Segmented) -> Vec<[u8; 3]> {
-    let tint = |c: Class| match c {
-        Class::Photo => [255, 60, 60],
-        Class::Graphic => [60, 220, 90],
-        Class::Text => [30, 60, 255],
-    };
     px.iter()
-        .zip(&s.class)
-        .map(|(p, &c)| {
-            let (t, a) = (tint(c), if c == Class::Text { 90 } else { 55 });
+        .zip(s.class.iter().zip(&s.plain))
+        .map(|(p, (c, plain))| {
+            let (t, a) = match c {
+                _ if plain.is_some() => ([255, 210, 0], 55),
+                Class::Photo => ([255, 60, 60], 55),
+                Class::Graphic => ([60, 220, 90], 55),
+                Class::Text => ([30, 60, 255], 90),
+            };
             std::array::from_fn(|k| ((p[k] as u32 * (100 - a) + t[k] as u32 * a) / 100) as u8)
         })
         .collect()
@@ -96,10 +96,17 @@ pub fn run(cmd: Cmd) {
                 }
                 (truth::score(&s, w, h, f), sec)
             });
-            println!("画像\t写真 IoU\t図形 IoU\t文字 IoU\t正解率\t行の適合率\t行の再現率\t秒");
+            println!("画像\t写真 IoU\t図形 IoU\t文字 IoU\t正解率\t無地%\t無地を除く正解率\t行の適合率\t行の再現率\t秒");
             let row = |name: &str, s: &truth::Score, sec: f64| {
                 let (p, r) = s.line_pr();
-                println!("{name}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{p:.2}\t{r:.2}\t{sec:.2}", s.iou(0), s.iou(1), s.iou(2), s.accuracy());
+                let (plain, rest) = (100.0 * s.plain[0] / s.total, s.accuracy_outside_plain());
+                println!(
+                    "{name}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{plain:.1}\t{rest:.3}\t{p:.2}\t{r:.2}\t{sec:.2}",
+                    s.iou(0),
+                    s.iou(1),
+                    s.iou(2),
+                    s.accuracy()
+                );
             };
             let mut all = truth::Score::default();
             let mut sec = 0.0;

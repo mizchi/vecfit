@@ -1,6 +1,6 @@
 //! 分けた結果を量る。
 //!
-//! - 面積の割合 (写真・図形・文字)。図形は、一番広い 1 色 (地の色) とそれ以外にも分ける
+//! - 面積の割合 (写真・図形・文字・無地)。無地は、写真の背景か図形の地かを決められない 1 色の面 (segment.rs) で、ほかの 3 つには含めない
 //! - 写真: 領域ごとの枠・面積・長方形らしさ・細かさ
 //! - 文字: 行ごとの枠・大きさ・色・地とのコントラスト比・太さ・載っている所
 //! - 図形と文字: 写真の所を透明にして vecfit でベクタ化したときの、色数・区間の数・バイト数・元の画像との色の差
@@ -33,11 +33,13 @@ pub struct Cost {
 pub struct Report {
     pub w: usize,
     pub h: usize,
-    /// 写真・図形・文字の画素数
+    /// 写真・図形・文字の画素数 (無地を除く)
     pub area: [usize; 3],
+    /// 無地の色ごとの、画素数と、そのうち写真寄りとみた画素数 (広い順)
+    pub plain: Vec<([u8; 3], [usize; 2])>,
     pub photos: Vec<Region>,
     pub lines: Vec<Line>,
-    /// 図形の色と画素数 (多い順)
+    /// ベクタ化した図形の色と画素数 (多い順)。図形寄りとみた無地も含む
     pub colors: Vec<([u8; 3], usize)>,
     pub graphic: Cost,
     pub text: Cost,
@@ -60,9 +62,19 @@ pub fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
 }
 
 pub fn measure(px: &[[u8; 3]], w: usize, h: usize, s: &Segmented, k: usize) -> Report {
-    let area = [Class::Photo, Class::Graphic, Class::Text].map(|c| s.class.iter().filter(|&&x| x == c).count());
+    let is = |i: usize, c: Class| s.class[i] == c && s.plain[i].is_none();
+    let area = [Class::Photo, Class::Graphic, Class::Text].map(|c| (0..w * h).filter(|&i| is(i, c)).count());
+    let mut plain: std::collections::BTreeMap<[u8; 3], [usize; 2]> = Default::default();
+    for (c, p) in s.class.iter().zip(&s.plain) {
+        if let Some(p) = p {
+            let n = plain.entry(*p).or_default();
+            *n = [n[0] + 1, n[1] + (*c == Class::Photo) as usize];
+        }
+    }
+    let mut plain: Vec<_> = plain.into_iter().collect();
+    plain.sort_by_key(|p| std::cmp::Reverse(p.1[0]));
     let r3 = flat::range3(px, w, h);
-    let photos = text::components(|i| s.class[i] == Class::Photo, w * h, w)
+    let photos = text::components(|i| is(i, Class::Photo), w * h, w)
         .into_iter()
         .filter(|m| m.len() >= REGION_MIN)
         .map(|m| {
@@ -74,7 +86,7 @@ pub fn measure(px: &[[u8; 3]], w: usize, h: usize, s: &Segmented, k: usize) -> R
         })
         .collect();
     let v = vectorize(px, w, h, s, k);
-    Report { w, h, area, photos, lines: s.lines.clone(), colors: v.colors, graphic: v.graphic, text: v.text, de: v.de, svg: v.svg }
+    Report { w, h, area, plain, photos, lines: s.lines.clone(), colors: v.colors, graphic: v.graphic, text: v.text, de: v.de, svg: v.svg }
 }
 
 struct Vectorized {
@@ -173,18 +185,19 @@ impl Report {
         100.0 * n as f64 / (self.w * self.h) as f64
     }
 
-    const COLUMNS: &str = "画像\t写真%\t図形%\tうち地の色%\t文字%\t写真の領域\t文字の行\tうち写真の上\t文字の大きさ px\t最小コントラスト比\t図形の色数\t図形の区間\t図形 B\t文字 B\tΔE";
+    const COLUMNS: &str = "画像\t写真%\t図形%\t文字%\t無地%\t無地の色\t写真の領域\t文字の行\tうち写真の上\t文字の大きさ px\t最小コントラスト比\t図形の色数\t図形の区間\t図形 B\t文字 B\tΔE";
 
     fn row(&self, name: &str) -> String {
         let [p, g, t] = self.area.map(|n| self.pct(n));
-        let ground = self.pct(self.colors.first().map_or(0, |c| c.1));
+        let plain = self.pct(self.plain.iter().map(|p| p.1[0]).sum());
+        let color = self.plain.first().map_or("-".into(), |p| crate::svgout::hex(p.0));
         let sizes = || self.lines.iter().map(Line::size);
         let size = sizes().min().zip(sizes().max()).map_or("-".into(), |(a, b)| format!("{a}-{b}"));
         let ratio = self.lines.iter().map(|l| contrast(l.color, l.ground)).reduce(f64::min).map_or("-".into(), |v| format!("{v:.1}"));
         let de = self.de.map_or("-".into(), |v| format!("{v:.2}"));
         let over = self.lines.iter().filter(|l| !l.on_flat).count();
         format!(
-            "{name}\t{p:.1}\t{g:.1}\t{ground:.1}\t{t:.1}\t{}\t{}\t{over}\t{size}\t{ratio}\t{}\t{}\t{}\t{}\t{de}",
+            "{name}\t{p:.1}\t{g:.1}\t{t:.1}\t{plain:.1}\t{color}\t{}\t{}\t{over}\t{size}\t{ratio}\t{}\t{}\t{}\t{}\t{de}",
             self.photos.len(),
             self.lines.len(),
             self.graphic.colors,
@@ -198,6 +211,11 @@ impl Report {
         let hex = crate::svgout::hex;
         let list = |v: Vec<String>| if v.is_empty() { "[]".into() } else { format!("[\n    {}\n  ]", v.join(",\n    ")) };
         let [p, g, t] = self.area.map(|n| self.pct(n));
+        let plain = self.plain.iter().map(|(c, [n, photo])| {
+            let guess = if 2 * photo > *n { "photo" } else { "graphic" };
+            format!(r#"{{"color": "{}", "area_pct": {:.2}, "guess": "{guess}"}}"#, hex(*c), self.pct(*n))
+        });
+        let plain_pct = self.pct(self.plain.iter().map(|p| p.1[0]).sum());
         let photos = self.photos.iter().map(|r| {
             let b = r.bbox;
             let rect = r.area as f64 / ((b[2] - b[0] + 1) * (b[3] - b[1] + 1)) as f64;
@@ -222,9 +240,10 @@ impl Report {
         let colors = self.colors.iter().map(|(c, n)| format!(r#"{{"color": "{}", "area_pct": {:.2}}}"#, hex(*c), self.pct(*n)));
         let cost = |c: &Cost| format!(r#"{{"colors": {}, "segments": {}, "bytes": {}}}"#, c.colors, c.segments, c.bytes);
         format!(
-            "{{\n  \"width\": {}, \"height\": {},\n  \"area_pct\": {{\"photo\": {p:.2}, \"graphic\": {g:.2}, \"text\": {t:.2}}},\n  \"photos\": {},\n  \"lines\": {},\n  \"graphic_colors\": {},\n  \"vector\": {{\"graphic\": {}, \"text\": {}, \"delta_e\": {}}}\n}}\n",
+            "{{\n  \"width\": {}, \"height\": {},\n  \"area_pct\": {{\"photo\": {p:.2}, \"graphic\": {g:.2}, \"text\": {t:.2}, \"plain\": {plain_pct:.2}}},\n  \"plain\": {},\n  \"photos\": {},\n  \"lines\": {},\n  \"graphic_colors\": {},\n  \"vector\": {{\"graphic\": {}, \"text\": {}, \"delta_e\": {}}}\n}}\n",
             self.w,
             self.h,
+            list(plain.collect()),
             list(photos.collect()),
             list(lines.collect()),
             list(colors.collect()),
@@ -235,9 +254,9 @@ impl Report {
     }
 }
 
-/// 1 つの種類の画素だけを残し、ほかを透明にした PNG
-fn write_part(path: &Path, px: &[[u8; 3]], class: &[Class], keep: Class, w: usize, h: usize) {
-    let buf: Vec<u8> = px.iter().zip(class).flat_map(|(p, &c)| if c == keep { [p[0], p[1], p[2], 255] } else { [0; 4] }).collect();
+/// 一部の画素だけを残し、ほかを透明にした PNG
+fn write_part(path: &Path, px: &[[u8; 3]], keep: impl Fn(usize) -> bool, w: usize, h: usize) {
+    let buf: Vec<u8> = px.iter().enumerate().flat_map(|(i, p)| if keep(i) { [p[0], p[1], p[2], 255] } else { [0; 4] }).collect();
     image::save_buffer(path, &buf, w as u32, h as u32, image::ColorType::Rgba8).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
@@ -251,8 +270,9 @@ pub fn run(images: &[PathBuf], out_dir: Option<&Path>, k: usize, threads: usize)
             let d = d.join(&names[i]);
             std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display()));
             for (name, c) in [("photo", Class::Photo), ("graphic", Class::Graphic), ("text", Class::Text)] {
-                write_part(&d.join(format!("{name}.png")), &px, &s.class, c, w, h);
+                write_part(&d.join(format!("{name}.png")), &px, |i| s.class[i] == c && s.plain[i].is_none(), w, h);
             }
+            write_part(&d.join("plain.png"), &px, |i| s.plain[i].is_some(), w, h);
             super::write_png(&d.join("classes.png"), &super::overlay(&px, &s), w, h);
             for (name, body) in [("flat.svg", &r.svg), ("report.json", &r.json())] {
                 std::fs::write(d.join(name), body).unwrap_or_else(|e| panic!("{}: {e}", d.join(name).display()));

@@ -72,6 +72,69 @@ fn separates_photo_solid_and_text() {
     assert_eq!((l.color, l.ground), ([40; 3], [255; 3]));
 }
 
+/// 手前の物でえぐれた 1 色の地は無地、同じ画像のパネルと四角は図形のまま
+#[test]
+fn ground_behind_a_subject_is_plain_but_panels_are_not() {
+    let mut px = vec![[250, 250, 250]; W * H];
+    fill(&mut px, [0, 0, 90, H], |_, _| [20, 99, 200]);
+    fill(&mut px, [110, 30, 150, 60], |_, _| [220, 60, 40]);
+    let mut photo = grainy(7);
+    for y in 60..H {
+        for x in 170..300 {
+            let (dx, dy) = ((x as f64 - 235.0) / 60.0, (y as f64 - 160.0) / 95.0);
+            if dx * dx + dy * dy < 1.0 {
+                px[y * W + x] = photo(x, y);
+            }
+        }
+    }
+    letters(&mut px, 105, 100, 3, [30, 30, 30]);
+    let s = segment(&px, W, H);
+    let plain = |b: [usize; 4]| {
+        let v: Vec<_> = (b[1]..b[3]).flat_map(|y| (b[0]..b[2]).map(move |x| y * W + x)).map(|i| s.plain[i]).collect();
+        v.iter().filter(|c| c.is_some_and(|c| c == [250; 3])).count() as f64 / v.len() as f64
+    };
+    assert!(plain([95, 5, 315, 28]) > 0.99);
+    // 文字のすぐ周りも地に含め、文字は含めない
+    assert!(plain([100, 122, 160, 235]) > 0.99);
+    assert!(s.class.iter().zip(&s.plain).all(|(c, p)| *c != Class::Text || p.is_none()));
+    assert_eq!((plain([2, 2, 86, H - 2]), plain([113, 33, 147, 57]), plain([210, 100, 260, 220])), (0.0, 0.0, 0.0));
+    let r = measure::measure(&px, W, H, &s, 4);
+    assert_eq!(r.area.iter().sum::<usize>() + r.plain.iter().map(|p| p.1[0]).sum::<usize>(), W * H);
+    assert_eq!((r.plain.len(), r.plain[0].0), (1, [250; 3]));
+}
+
+/// 枠線で切り離された地の続きも無地。離れた所にある同じ色のパネルは含めない
+#[test]
+fn plain_ground_continues_inside_a_frame() {
+    let mut px = vec![[255; 3]; W * H];
+    fill(&mut px, [40, 40, 280, 200], |_, _| [30, 30, 30]);
+    fill(&mut px, [43, 43, 277, 197], |_, _| [255; 3]);
+    let s = segment(&px, W, H);
+    assert!(s.plain[120 * W + 160].is_some() && s.plain[10 * W + 10].is_some());
+    // 左の白いパネル (凸形) と、右の写真の中の白い背景 (えぐれた形)
+    let mut px = vec![[255; 3]; W * H];
+    fill(&mut px, [130, 0, W, H], grainy(3));
+    fill(&mut px, [150, 0, W, 90], |x, y| if (200..260).contains(&x) && y > 30 { [90, 60, 40] } else { [255; 3] });
+    let s = segment(&px, W, H);
+    assert!(s.plain[20 * W + 170].is_some());
+    assert!(s.plain[120 * W + 60].is_none());
+}
+
+#[test]
+fn convexity_tells_panels_from_notched_ground() {
+    let of = |on: &dyn Fn(usize, usize) -> bool| super::flat::convexity(&(0..W * H).filter(|i| on(i % W, i / W)).collect::<Vec<_>>(), W, H);
+    assert!((of(&|x, y| x < 100 && y >= 20) - 1.0).abs() < 1e-9);
+    // 穴は数えない
+    assert!((of(&|x, y| x < 100 && !((20..60).contains(&x) && (50..90).contains(&y))) - 1.0).abs() < 1e-9);
+    assert!(of(&|x, y| (x as f64 - 160.0).hypot(y as f64 - 120.0) < 80.0) > 0.98);
+    assert!(of(&|x, y| (x as f64) < 200.0 - 0.3 * y as f64) > 0.98);
+    // 縁が 1 ブロックおきに 5px ずつ引っ込んでも、ほとんど変わらない
+    assert!(of(&|x, y| x < 200 - 5 * (y / 8 % 2)) > 0.97);
+    // 240 × 240 のうち、右下の 120 × 120 が欠けた形
+    let v = of(&|x, y| x < 240 && !(x >= 120 && y >= 120));
+    assert!((v - 6.0 / 7.0).abs() < 1e-3, "{v}");
+}
+
 #[test]
 fn text_on_photo_is_a_line_over_photo() {
     let mut px = vec![[0; 3]; W * H];
@@ -410,7 +473,10 @@ fn measures_shares_and_vectorizes_only_flat_parts() {
     let px = page();
     let s = segment(&px, W, H);
     let r = measure::measure(&px, W, H, &s, 4);
-    assert_eq!(r.area.iter().sum::<usize>(), W * H);
+    // 白地は、写真の背景か紙面かを決められない無地
+    let [(ground, [plain, _])] = r.plain[..] else { panic!("{:?}", r.plain) };
+    assert_eq!((ground, r.area.iter().sum::<usize>() + plain), ([255; 3], W * H));
+    assert!((r.area[1] as f64 / 6400.0 - 1.0).abs() < 0.02, "{}", r.area[1]);
     let photo = r.area[0] as f64 / (140.0 * 120.0);
     assert!((photo - 1.0).abs() < 0.02, "{photo}");
     assert_eq!(r.photos.len(), 1);
