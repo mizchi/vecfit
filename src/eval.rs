@@ -467,11 +467,13 @@ pub fn compare_goal(pre: &TruthPre, truth: &[[u8; 3]], out: &[[u8; 3]], w: usize
     let (edge_dist, edge_max) = match (&pre.dt, eo.iter().any(|&v| v)) {
         (None, false) => (0.0, 0.0),
         (Some(dt), true) => {
-            // 正解の境界画素から出力の境界までの距離は、近くを探して見つかればそれ、無ければ距離変換で求める (同じ値)
+            // 正解の境界画素から出力の境界までの距離は、近くを探して見つかればそれ (探す範囲を 3, 6, 12, 24 と広げる)、
+            // 無ければ距離変換で求める (同じ値)。遠い画素はふつう数個で、全面の距離変換よりずっと安い
             let mut d_o: Option<Vec<f64>> = None;
             let mut back = Vec::new();
             for (i, _) in pre.et.iter().enumerate().filter(|(_, e)| **e) {
-                let d = match nearest_within(&eo, w, h, i, 3) {
+                let near = [3, 6, 12, 24].into_iter().find_map(|r| nearest_within(&eo, w, h, i, r));
+                let d = match near {
                     Some(d) => d,
                     None => d_o.get_or_insert_with(|| distance_to(&eo, w, h).unwrap())[i],
                 };
@@ -548,6 +550,17 @@ mod tests {
         let b = compare_goal(&pre, &truth, &shifted, w, h, &pal);
         assert_eq!((a.repro, a.bad, a.edge_dist, a.edge_max), (b.repro, b.bad, b.edge_dist, b.edge_max));
         assert!(a.edge_max > 3.0, "{a:?}");
+        // 出力の境界が小さな塊だけ: 広げて探して見つかる画素と、それでも無くて距離変換に戻る画素が混ざる
+        let (w2, h2) = (90, 40);
+        let truth2: Vec<[u8; 3]> = (0..w2 * h2).map(|i| pal[((i % w2) / 6 + (i / w2) / 5) % 4]).collect();
+        let pre2 = TruthPre::new(&truth2, w2, h2, &pal);
+        for (bx, by) in [(3, 3), (40, 20), (85, 36)] {
+            let blob: Vec<[u8; 3]> = (0..w2 * h2).map(|i| pal[((i % w2).abs_diff(bx) < 3 && (i / w2).abs_diff(by) < 3) as usize]).collect();
+            let a = compare(&truth2, &blob, w2, h2, &pal, 1);
+            let b = compare_goal(&pre2, &truth2, &blob, w2, h2, &pal);
+            assert_eq!((a.repro, a.bad, a.edge_dist, a.edge_max), (b.repro, b.bad, b.edge_dist, b.edge_max), "blob {bx},{by}");
+            assert!(a.edge_max > 24.0, "{a:?}");
+        }
         let blank = vec![[255, 255, 255]; w * h];
         let pre = TruthPre::new(&blank, w, h, &pal);
         let a = compare(&truth, &blank, w, h, &pal, 1);
