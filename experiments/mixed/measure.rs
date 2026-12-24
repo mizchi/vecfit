@@ -61,7 +61,8 @@ pub fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
     a.max(b) / a.min(b)
 }
 
-pub fn measure(px: &[[u8; 3]], w: usize, h: usize, s: &Segmented, k: usize) -> Report {
+/// clean は、JPEG の荒れを戻した絵 (jpeg.rs)。JPEG でなければ px と同じもの
+pub fn measure(px: &[[u8; 3]], clean: &[[u8; 3]], w: usize, h: usize, s: &Segmented, k: usize) -> Report {
     let is = |i: usize, c: Class| s.class[i] == c && s.plain[i].is_none();
     let area = [Class::Photo, Class::Graphic, Class::Text].map(|c| (0..w * h).filter(|&i| is(i, c)).count());
     let mut plain: std::collections::BTreeMap<[u8; 3], [usize; 2]> = Default::default();
@@ -85,7 +86,7 @@ pub fn measure(px: &[[u8; 3]], w: usize, h: usize, s: &Segmented, k: usize) -> R
             Region { bbox: b, area: m.len(), detail: m.iter().filter(|&&i| r3[i] > flat::TAU).count() as f64 / m.len() as f64 }
         })
         .collect();
-    let v = vectorize(px, w, h, s, k);
+    let v = vectorize(px, clean, w, h, s, k);
     Report { w, h, area, plain, photos, lines: s.lines.clone(), colors: v.colors, graphic: v.graphic, text: v.text, de: v.de, svg: v.svg }
 }
 
@@ -99,15 +100,16 @@ struct Vectorized {
 
 /// 図形は k-means で、文字は行ごとの色 (文字と縁取り) で量子化し、1 つの重ね順にしてベクタ化する。
 /// 小さい文字を k-means で分けると、筆画がにじみの色ごとに割れて切れ切れになる。
+/// 色と形は荒れを戻した絵から取る。荒れたままだと、線や文字の周りのにじみが細かい形になって残る。
 /// 写真は一番下 (ランク 0) の色として扱い、書き出さない。vecfit のレイヤは下の色の上にはみ出さないので、写真の所は透明になる
-fn vectorize(px: &[[u8; 3]], w: usize, h: usize, s: &Segmented, k: usize) -> Vectorized {
+fn vectorize(px: &[[u8; 3]], clean: &[[u8; 3]], w: usize, h: usize, s: &Segmented, k: usize) -> Vectorized {
     let class = &s.class;
     let pick = |c: Class| (0..w * h).filter(|&i| class[i] == c).collect::<Vec<usize>>();
-    let mut palette = vec![text::median_color(px, &pick(Class::Photo))];
+    let mut palette = vec![text::median_color(clean, &pick(Class::Photo))];
     let mut labels = vec![0u8; w * h];
     let m = pick(Class::Graphic);
     if !m.is_empty() {
-        let q = crate::quantize::kmeans(&m.iter().map(|&i| px[i]).collect::<Vec<_>>(), k, 30, 1);
+        let q = crate::quantize::kmeans(&m.iter().map(|&i| clean[i]).collect::<Vec<_>>(), k, 30, 1);
         for (&i, l) in m.iter().zip(&q.labels) {
             labels[i] = 1 + l;
         }
@@ -121,24 +123,24 @@ fn vectorize(px: &[[u8; 3]], w: usize, h: usize, s: &Segmented, k: usize) -> Vec
         }
     }
     // 行に入らない文字の画素 (写真の上の太い縁取りなど) に、近い色が無ければ足す
-    let far = |i: &usize| palette[last_graphic + 1..].iter().all(|p| flat::cdiff(*p, px[*i]) > 2 * TEXT_SAME);
+    let far = |i: &usize| palette[last_graphic + 1..].iter().all(|p| flat::cdiff(*p, clean[*i]) > 2 * TEXT_SAME);
     let rest: Vec<usize> = pick(Class::Text).into_iter().filter(far).collect();
     if !rest.is_empty() && palette.len() < 256 {
-        palette.insert(last_graphic + 1, text::median_color(px, &rest));
+        palette.insert(last_graphic + 1, text::median_color(clean, &rest));
     }
     let nearest = |c: [u8; 3], of: &dyn Fn(usize) -> bool| {
         (last_graphic + 1..palette.len()).filter(|&r| of(r)).min_by_key(|&r| flat::cdiff(palette[r], c)).unwrap_or(0) as u8
     };
     for i in pick(Class::Text) {
-        labels[i] = nearest(px[i], &|_| true);
+        labels[i] = nearest(clean[i], &|_| true);
     }
     for l in &s.lines {
         let own = [Some(l.color), l.outline].map(|c| c.map(|c| nearest(c, &|_| true) as usize));
         for &i in &l.ink {
-            labels[i] = nearest(px[i], &|r| own.contains(&Some(r)));
+            labels[i] = nearest(clean[i], &|r| own.contains(&Some(r)));
         }
     }
-    crate::layers::cleanup(&mut labels, px, &palette, w, h, 4.0, 0.6);
+    crate::layers::cleanup(&mut labels, clean, &palette, w, h, 4.0, 0.6);
     for (l, _) in labels.iter_mut().zip(class).filter(|(_, c)| **c == Class::Photo) {
         *l = 0;
     }
@@ -264,8 +266,8 @@ pub fn run(images: &[PathBuf], out_dir: Option<&Path>, k: usize, model: Option<&
     let names = super::out_names(images);
     let rows = crate::par_map(images.len(), threads, |i| {
         let (px, w, h) = crate::read_image(&images[i]);
-        let s = super::split(&px, w, h, model);
-        let r = measure(&px, w, h, &s, k);
+        let (s, clean) = super::split(&images[i], &px, w, h, model);
+        let r = measure(&px, clean.as_deref().unwrap_or(&px), w, h, &s, k);
         if let Some(d) = out_dir {
             let d = d.join(&names[i]);
             std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display()));

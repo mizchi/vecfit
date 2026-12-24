@@ -1,8 +1,9 @@
 //! 手続き的に作った小さな画像での確認。
 
+use super::jpeg;
 use super::measure::{self, contrast};
 use super::model::{self, Grid};
-use super::segment::{Class, segment};
+use super::segment::{Class, segment, segment_restored};
 use super::vit::Vit;
 
 const W: usize = 320;
@@ -100,7 +101,7 @@ fn ground_behind_a_subject_is_plain_but_panels_are_not() {
     assert!(plain([100, 122, 160, 235]) > 0.99);
     assert!(s.class.iter().zip(&s.plain).all(|(c, p)| *c != Class::Text || p.is_none()));
     assert_eq!((plain([2, 2, 86, H - 2]), plain([113, 33, 147, 57]), plain([210, 100, 260, 220])), (0.0, 0.0, 0.0));
-    let r = measure::measure(&px, W, H, &s, 4);
+    let r = measure::measure(&px, &px, W, H, &s, 4);
     assert_eq!(r.area.iter().sum::<usize>() + r.plain.iter().map(|p| p.1[0]).sum::<usize>(), W * H);
     assert_eq!((r.plain.len(), r.plain[0].0), (1, [250; 3]));
 }
@@ -485,17 +486,23 @@ fn translucent_card_over_fine_texture_is_graphic() {
     let mut px = vec![[0; 3]; W * H];
     fill(&mut px, [0, 0, W, H], wood);
     blend(&mut px, 0.85, [235.0, 235.0, 222.0], card);
-    let class = segment(&px, W, H).class;
-    let of = |want: bool, c: Class| {
-        let v: Vec<Class> = (0..W * H).filter(|i| card(i % W, i / W) == want).map(|i| class[i]).collect();
-        v.iter().filter(|v| **v == c).count() as f64 / v.len() as f64
+    // 面のうち図形とした割合と、面の外のうち写真とした割合
+    let score = |class: &[Class]| {
+        [(true, Class::Graphic), (false, Class::Photo)].map(|(want, c)| {
+            let v: Vec<Class> = (0..W * H).filter(|i| card(i % W, i / W) == want).map(|i| class[i]).collect();
+            v.iter().filter(|v| **v == c).count() as f64 / v.len() as f64
+        })
     };
-    assert!(
-        of(true, Class::Graphic) > 0.95 && of(false, Class::Photo) > 0.97,
-        "{:.3} {:.3}",
-        of(true, Class::Graphic),
-        of(false, Class::Photo)
-    );
+    let s = score(&segment(&px, W, H).class);
+    assert!(s[0] > 0.95 && s[1] > 0.97, "{s:.3?}");
+
+    // 荒れを戻した絵で、透けて見える模様が崩れていても、戻す前の画素で見つける
+    let mut clean = vec![[0; 3]; W * H];
+    fill(&mut clean, [0, 0, W, H], |x, y| wood((x + 57) % W, (y + 91) % H));
+    blend(&mut clean, 0.85, [235.0, 235.0, 222.0], card);
+    (0..W * H).filter(|i| !card(i % W, i / W)).for_each(|i| clean[i] = px[i]);
+    let (alone, both) = (score(&segment(&clean, W, H).class), score(&segment_restored(&clean, Some(&px), W, H).class));
+    assert!(alone[0] < 0.5 && both[0] > 0.95 && both[1] > 0.97, "{alone:.3?} {both:.3?}");
 }
 
 /// 写真の中のまっすぐな縁が、たまたま同じ式に合っても (暗い壁の色が、明るい戸口のおよそ 2 割)、そこで透ける面を切らない
@@ -610,7 +617,7 @@ fn output_names_do_not_collide() {
 fn measures_shares_and_vectorizes_only_flat_parts() {
     let px = page();
     let s = segment(&px, W, H);
-    let r = measure::measure(&px, W, H, &s, 4);
+    let r = measure::measure(&px, &px, W, H, &s, 4);
     // 白地は、写真の背景か紙面かを決められない無地
     let [(ground, [plain, _])] = r.plain[..] else { panic!("{:?}", r.plain) };
     assert_eq!((ground, r.area.iter().sum::<usize>() + plain), ([255; 3], W * H));
@@ -773,4 +780,211 @@ fn text_on_redrawn_photo_is_text_on_graphic() {
     assert!(!s.lines.is_empty() && s.lines.iter().all(|l| !l.on_flat));
     model::redraw(&mut s, W, H, &grid(|_, _| 0.05));
     assert!(s.lines.iter().all(|l| l.on_flat) && s.class.iter().all(|c| *c != Class::Photo));
+}
+
+fn to_jpeg(px: &Px, quality: u8) -> (Vec<u8>, Px) {
+    let mut file = Vec::new();
+    let flat: Vec<u8> = px.iter().flatten().copied().collect();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, quality);
+    encoder.encode(&flat, W as u32, H as u32, image::ExtendedColorType::Rgb8).unwrap();
+    let back = image::load_from_memory(&file).unwrap().to_rgb8().pixels().map(|p| p.0).collect();
+    (file, back)
+}
+
+/// 緑の地に、地と近い色の細い斜めの線を敷き詰めた柄。どの 8×8 のブロックにも線が通る
+fn hatched() -> Px {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], |x, y| if (x + y / 2) % 13 < 2 { [70, 150, 110] } else { [40, 120, 90] });
+    px
+}
+
+/// JPEG で荒れた塗りは、元の色で平らに戻る。写真の揺らぎは残る
+#[test]
+fn jpeg_noise_on_fills_is_removed() {
+    let rough = |px: &Px| super::flat::range3(px, W, H).iter().map(|r| *r as f64).collect::<Vec<_>>();
+    let art = hatched();
+    let (file, noisy) = to_jpeg(&art, 60);
+    let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
+    // 元の絵で平らな所の、周りとの色の差と、元の色とのずれ
+    let calm: Vec<usize> = rough(&art).iter().enumerate().filter(|(_, r)| **r == 0.0).map(|(i, _)| i).collect();
+    let mean = |v: &dyn Fn(usize) -> f64| calm.iter().map(|&i| v(i)).sum::<f64>() / calm.len() as f64;
+    let (a, b) = (rough(&noisy), rough(&clean));
+    let off = |px: &Px| mean(&|i| super::flat::cdiff(px[i], art[i]) as f64);
+    assert!(mean(&|i| b[i]) < 0.25 * mean(&|i| a[i]) && off(&clean) < 0.7 * off(&noisy));
+
+    let mut photo = vec![[0; 3]; W * H];
+    fill(&mut photo, [0, 0, W, H], grainy(3));
+    let (file, noisy) = to_jpeg(&photo, 80);
+    let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
+    let busy = rough(&clean).iter().filter(|r| **r > super::flat::TAU as f64).count() as f64 / (W * H) as f64;
+    assert!(busy > 0.95, "{busy:.3}");
+}
+
+/// 戻した絵の係数は、読んだ絵の係数から、量子化の幅の半分までしか動かない
+#[test]
+fn restored_coefficients_stay_within_the_quantization_step() {
+    let mut px = hatched();
+    fill(&mut px, [160, 0, W, H], grainy(5));
+    let (file, noisy) = to_jpeg(&px, 60);
+    let t = jpeg::tables(&file).unwrap();
+    let clean = jpeg::restore(&noisy, W, H, &t);
+    let cosine = |k: usize, x: usize| {
+        let scale = if k == 0 { 0.125f64 } else { 0.25 }.sqrt();
+        scale * ((2 * x + 1) as f64 * k as f64 * std::f64::consts::PI / 16.0).cos()
+    };
+    let luma = |c: [u8; 3]| 0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64;
+    // 幅の半分を超えて動いた分の最大。整数に丸めた分は超える
+    let mut over = 0.0f64;
+    for block in 0..(W / 8) * (H / 8) {
+        let (x0, y0) = (block % (W / 8) * 8, block / (W / 8) * 8);
+        let d: Vec<f64> = (0..64).map(|i| (y0 + i / 8) * W + x0 + i % 8).map(|i| luma(clean[i]) - luma(noisy[i])).collect();
+        for k in 0..64 {
+            let c: f64 = d.iter().enumerate().map(|(i, d)| d * cosine(k / 8, i / 8) * cosine(k % 8, i % 8)).sum();
+            over = over.max(c.abs() - t.q[0][k] as f64 / 2.0);
+        }
+    }
+    assert!(over < 4.0, "{over:.2}");
+}
+
+/// 細い線の柄は、JPEG では写真のように荒れるが、戻せば図形と分かる。隣の写真は写真のまま
+#[test]
+fn restored_jpeg_is_split_like_the_original() {
+    let mut px = hatched();
+    fill(&mut px, [160, 0, W, H], grainy(5));
+    let (file, noisy) = to_jpeg(&px, 60);
+    let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
+    let art = |class: &[Class]| share(class, [0, 0, 152, H], Class::Graphic);
+    let before = segment(&noisy, W, H).class;
+    let after = segment_restored(&clean, Some(&noisy), W, H).class;
+    assert!(art(&before) < 0.5 && art(&after) > 0.95, "{:.3} {:.3}", art(&before), art(&after));
+    assert!(share(&after, [168, 0, W, H], Class::Photo) > 0.95, "{:.3}", share(&after, [168, 0, W, H], Class::Photo));
+}
+
+/// 戻した絵でだけ図形に見える所のうち、色の散った入り組んだ面と、写真の中に離れてある狭い面は、写真のまま
+#[test]
+fn smooth_photo_parts_are_not_graphic_after_restoration() {
+    let sky = |x: usize, y: usize| (y as f64) < 120.0 + 34.0 * (x as f64 / 9.0).sin();
+    let spot = |x: usize, y: usize| (x as f64 - 250.0).hypot(y as f64 - 200.0) < 13.0;
+    let mut grain = grainy(9);
+    let mut rng = crate::quantize::Rng(11);
+    let (mut clean, mut raw) = (vec![[0; 3]; W * H], vec![[0; 3]; W * H]);
+    for y in 0..H {
+        for x in 0..W {
+            let g = grain(x, y);
+            let n = 9.0 * (rng.f64() - 0.5);
+            let c = match () {
+                _ if sky(x, y) => [90.0 + 0.5 * y as f64, 130.0 + 0.4 * y as f64, 200.0],
+                _ if spot(x, y) => [60.0, 70.0, 150.0],
+                _ => g.map(|v| v as f64),
+            };
+            clean[y * W + x] = c.map(|v| v as u8);
+            raw[y * W + x] = if sky(x, y) || spot(x, y) { c.map(|v| (v + n) as u8) } else { g };
+        }
+    }
+    let graphic = |s: &[Class], f: &dyn Fn(usize, usize) -> bool| {
+        let of: Vec<usize> = (0..W * H).filter(|i| f(i % W, i / W)).collect();
+        of.iter().filter(|i| s[**i] == Class::Graphic).count() as f64 / of.len() as f64
+    };
+    let (alone, checked) = (segment(&clean, W, H).class, segment_restored(&clean, Some(&raw), W, H).class);
+    let same = segment_restored(&clean, Some(&clean), W, H).class;
+    for part in [&sky as &dyn Fn(usize, usize) -> bool, &spot] {
+        assert!(graphic(&alone, part) > 0.8 && graphic(&same, part) > 0.8 && graphic(&checked, part) < 0.05);
+    }
+}
+
+/// 戻した絵からベクタにすると、JPEG の荒れの分の形が減る。色の差は、読んだ画素との差のまま
+#[test]
+fn restored_jpeg_is_vectorized_with_fewer_segments() {
+    let mut art = vec![[250, 240, 220]; W * H];
+    fill(
+        &mut art,
+        [40, 30, 280, 210],
+        |x, y| if (x as f64 - 160.0).hypot(y as f64 - 120.0) < 70.0 { [200, 40, 60] } else { [30, 90, 150] },
+    );
+    letters(&mut art, 60, 50, 12, [250, 240, 220]);
+    let (file, noisy) = to_jpeg(&art, 60);
+    let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
+    let s = segment(&art, W, H);
+    let [a, b] = [&noisy, &clean].map(|c| measure::measure(&noisy, c, W, H, &s, 6));
+    assert!(10 * b.graphic.segments < 7 * a.graphic.segments, "{} {}", a.graphic.segments, b.graphic.segments);
+    let de =
+        |r: &measure::Report| crate::eval::de_map(&art, &crate::render(&r.svg, W as u32, H as u32)).iter().sum::<f64>() / (W * H) as f64;
+    assert!(de(&b) < 1.1 * de(&a), "{:.3} {:.3}", de(&a), de(&b));
+}
+
+/// 量子化の表は、行が縦の周波数。壊れたファイルでも止まらない
+#[test]
+fn quantization_tables_are_read() {
+    let (file, _) = to_jpeg(&hatched(), 50);
+    let t = jpeg::tables(&file).unwrap();
+    // 規格の付録の輝度の表 (品質 50 ではそのまま使われる) の先頭
+    assert_eq!((t.q[0][..4].to_vec(), t.q[0][8]), (vec![16.0, 11.0, 10.0, 16.0], 12.0));
+    assert_eq!(t.sub, [1, 1]);
+    assert!(jpeg::tables(b"\x89PNG\r\n").is_none());
+    // Adobe の印 (APP14) の最後のバイトは色空間。1 が YCbCr、0 は変換なし (RGB か CMYK)
+    let marked = |space: u8| [&file[..2], b"\xFF\xEE\x00\x0EAdobe\x00\x64\x00\x00\x00\x00", &[space], &file[2..]].concat();
+    assert!(jpeg::tables(&marked(1)).is_some() && jpeg::tables(&marked(0)).is_none());
+    for n in 0..700.min(file.len()) {
+        jpeg::tables(&file[..n]);
+        for v in [0x00, 0x01, 0xDB, 0xFF] {
+            let mut broken = file.clone();
+            broken[n] = v;
+            jpeg::tables(&broken);
+        }
+    }
+}
+
+/// わずかに違う色の塗りは 1 色にそろえ、勾配は変えない
+#[test]
+fn nearly_equal_colors_are_settled() {
+    let (w, h) = (40, 20);
+    let wave = |i: usize| if i % w < 20 { 50.0 + 0.2 * ((i / 7) % 2) as f32 } else { 80.0 + 0.2 * (i % w) as f32 };
+    let before: [Vec<f32>; 3] = std::array::from_fn(|c| (0..w * h).map(|i| if c == 0 { wave(i) } else { 0.0 }).collect());
+    let mut after = before.clone();
+    jpeg::settle(&mut after, w, h);
+    let left = (0..w * h).filter(|i| i % w < 20).map(|i| after[0][i]).collect::<Vec<_>>();
+    assert!(left.iter().all(|v| *v == left[0]) && (left[0] - 50.1).abs() < 0.02);
+    assert!((0..w * h).filter(|i| i % w >= 20).all(|i| after[0][i] == before[0][i]));
+}
+
+/// 戻して薄れた文字も、読んだままの画素から見つける
+#[test]
+fn text_is_read_from_the_pixels_as_they_are() {
+    let clean = vec![[250, 240, 220]; W * H];
+    let mut raw = clean.clone();
+    letters(&mut raw, 40, 100, 10, [60, 50, 40]);
+    assert_eq!(segment_restored(&clean, Some(&raw), W, H).lines.len(), 1);
+}
+
+/// JPEG のファイルだけを戻す
+#[test]
+fn only_jpeg_files_are_restored() {
+    let (file, noisy) = to_jpeg(&hatched(), 60);
+    let dir = std::env::temp_dir().join(format!("vecfit-mixed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (jpg, png) = (dir.join("a.jpg"), dir.join("a.png"));
+    std::fs::write(&jpg, &file).unwrap();
+    super::write_png(&png, &noisy, W, H);
+    let art = |path| {
+        let (s, clean) = super::split(path, &noisy, W, H, None);
+        (share(&s.class, [0, 0, W, H], Class::Graphic), clean)
+    };
+    let (a, b) = (art(&jpg), art(&png));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(a.0 > 0.95 && a.1.is_some_and(|c| c != noisy) && b.0 < 0.5 && b.1.is_none(), "{:.3} {:.3}", a.0, b.0);
+}
+
+/// 間引いた色差を 3:1 で混ぜて広げ、平均で縮めた値から、間引いた値を求め直せる
+#[test]
+fn chroma_upsampling_is_undone() {
+    let (w, h) = (12, 10);
+    let p: Vec<f32> = (0..w * h).map(|i| ((i * 7919) % 97) as f32).collect();
+    let at = |x: i64, y: i64| p[y.clamp(0, h as i64 - 1) as usize * w + x.clamp(0, w as i64 - 1) as usize];
+    let mean = |i: usize| {
+        let (x, y) = ((i % w) as i64, (i / w) as i64);
+        let row = |y: i64| (6.0 * at(x, y) + at(x - 1, y) + at(x + 1, y)) / 8.0;
+        (6.0 * row(y) + row(y - 1) + row(y + 1)) / 8.0
+    };
+    let back = jpeg::unblur((0..w * h).map(mean).collect(), w, h, [2, 2]);
+    assert!(p.iter().zip(&back).all(|(a, b)| (a - b).abs() < 0.5));
 }

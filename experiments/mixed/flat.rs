@@ -244,6 +244,11 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize, veil: &[bool]) -> Zones {
     Zones { id, list }
 }
 
+/// 面 z の、画素の値による特徴量を、別の絵 px で測り直す
+pub fn again(z: &Zone, m: &[usize], px: &[[u8; 3]], r3: &[u8], w: usize) -> Zone {
+    Zone { still: still(r3, m), mode: mode(px, m), grain: grain(px, m, w), ramp: ramp_residual(px, m, w, z.bbox), ..z.clone() }
+}
+
 fn describe(px: &[[u8; 3]], r3: &[u8], m: &[usize], w: usize, edge: usize, crisp: usize) -> Zone {
     let n = m.len() as f64;
     let mut b = [usize::MAX, usize::MAX, 0, 0];
