@@ -88,6 +88,14 @@ const CALM: f64 = 0.7;
 /// 四角形のうち、先に見つけた面と重なる割合が、これより大きければ、残りの所だけで式を確かめる。
 /// 重なる所の縁は式に合うに決まっているので、数えると、面の隣の写真まで面に含めてしまう
 const TAKEN: f64 = 0.1;
+/// 同じ面を 2 度見つけたとみなす、互いに重なる割合の下限。調整用の画像では、重なる面の組はどれも 0.87 以上だった
+const SAME: f64 = 0.8;
+/// 下の写真が見えているかを確かめる、縁からの距離の範囲 [px] と、外側で縁のにじみとして除く距離 [px]
+const BAND: [f64; 2] = [6.0, 16.0];
+const OUTSIDE: f64 = 3.0;
+/// 見えているとみなす、面の中の色の揺れの、外側の写真を面を通して見たときの揺れに対する割合の下限。
+/// 調整用の画像では、不透明な面を取り違えたもの 90 面のうち 75 面が下回り、本当に透ける面は 165 面のうち 2 面だけが下回った
+const SHOWS: f64 = 0.2;
 /// 辺の端で確かめない長さ [px] (角の丸みやにじみ) と、辺の長さの下限 [px]
 const CORNER: usize = 3;
 const SIDE: f64 = 12.0;
@@ -147,6 +155,8 @@ struct Mix {
     slope: f64,
     base: Rgb,
     corr: f64,
+    /// 外側の色の平均
+    outer: Rgb,
     /// 残差と、外側の色の揺れ (RMS)
     residual: f64,
     varied: f64,
@@ -169,6 +179,73 @@ impl Mix {
     fn makes(&self, c: [u8; 3]) -> bool {
         let tol = 6.0 + self.residual;
         (0..3).all(|k| (self.base[k] - tol..=self.base[k] + 255.0 * self.slope + tol).contains(&(c[k] as f64)))
+    }
+}
+
+/// 透ける面
+pub struct Veil {
+    /// 面の画素 (上に載った文字や図は含まない)
+    pub body: Vec<usize>,
+    /// 面の範囲 (上に載った文字や図も含む)
+    pub face: Vec<bool>,
+    pub paint: Tint,
+}
+
+impl Veil {
+    /// 下の写真が見えているか。縁から少し入った所の色の揺れを、外側の写真を面を通して見たときの揺れと比べる。
+    /// 不透明な面でも、縁のにじみ (JPEG や縮小による) だけで式に合うことがある。にじみは奥まで届かないので、そこでは揺れが無くなる
+    pub fn shows(&self, px: &[[u8; 3]], w: usize, h: usize) -> bool {
+        let to = |e: Vec<bool>| crate::eval::distance_to(&e, w, h);
+        let (Some(depth), Some(away)) = (to(self.face.iter().map(|f| !f).collect()), to(self.face.clone())) else { return true };
+        let near = |d: f64, from: f64| d > from && d <= BAND[1];
+        let inner: Vec<[u8; 3]> = self.body.iter().filter(|&&i| near(depth[i], BAND[0])).map(|&i| px[i]).collect();
+        let outer = (0..w * h).filter(|&i| near(away[i], OUTSIDE)).map(|i| self.paint.over(px[i])).collect();
+        match (wobble(inner), wobble(outer)) {
+            (Some(inner), Some(outer)) => inner >= SHOWS * outer.max(0.3),
+            _ => true,
+        }
+    }
+}
+
+/// 色の揺れ: 真ん中の色からの差の RMS。上に載った文字の縁などを除くため、差の小さい方から 8 割で測る。画素が少なければ None
+fn wobble(px: Vec<[u8; 3]>) -> Option<f64> {
+    if px.len() < 50 {
+        return None;
+    }
+    let all: Vec<usize> = (0..px.len()).collect();
+    let mid = super::text::median_color(&px, &all);
+    let mut d: Vec<i32> = px.iter().map(|p| (0..3).map(|k| (p[k] as i32 - mid[k] as i32).pow(2)).sum()).collect();
+    d.sort_unstable();
+    d.truncate(d.len() * 4 / 5);
+    Some((d.iter().map(|&d| d as f64).sum::<f64>() / d.len() as f64).sqrt())
+}
+
+/// 透ける面の塗り: 色と不透明度
+#[derive(Clone, Copy)]
+pub struct Tint {
+    pub color: [u8; 3],
+    pub opacity: f64,
+}
+
+impl Tint {
+    fn new(mix: &Mix) -> Tint {
+        // 縁の内と外では、下の写真の色が少しずれているので、当てた傾きは小さめに出る。写真の揺れの大きさは内と外で同じとみて直す
+        let slope = mix.slope / mix.corr;
+        let color = std::array::from_fn(|k| {
+            let base = mix.base[k] + (mix.slope - slope) * mix.outer[k];
+            (base / (1.0 - slope)).round().clamp(0.0, 255.0) as u8
+        });
+        Tint { color, opacity: ((1.0 - slope) * 1000.0).round() / 1000.0 }
+    }
+    /// 重ねて c になる、下の色。無ければ一番近いもの
+    pub fn below(&self, c: [u8; 3]) -> [u8; 3] {
+        std::array::from_fn(|k| {
+            ((c[k] as f64 - self.opacity * self.color[k] as f64) / (1.0 - self.opacity)).round().clamp(0.0, 255.0) as u8
+        })
+    }
+    /// 色 c の上に重ねた色
+    pub fn over(&self, c: [u8; 3]) -> [u8; 3] {
+        std::array::from_fn(|k| (self.opacity * self.color[k] as f64 + (1.0 - self.opacity) * c[k] as f64).round() as u8)
     }
 }
 
@@ -375,7 +452,7 @@ fn smooth(pairs: &[(Rgb, Rgb)]) -> Vec<(Rgb, Rgb)> {
 fn fit_by(pairs: &[(Rgb, Rgb)], luma: bool) -> Mix {
     let y = |c: &Rgb| [0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]; 3];
     let mut keep = vec![true; pairs.len()];
-    let mut mix = Mix { weak: false, slope: 0.0, base: [0.0; 3], corr: 0.0, residual: 0.0, varied: 0.0 };
+    let mut mix = Mix { weak: false, slope: 0.0, base: [0.0; 3], corr: 0.0, outer: [0.0; 3], residual: 0.0, varied: 0.0 };
     for round in 0..3 {
         let used: Vec<&(Rgb, Rgb)> = pairs.iter().zip(&keep).filter(|(_, k)| **k).map(|(s, _)| s).collect();
         let n = used.len() as f64;
@@ -395,6 +472,7 @@ fn fit_by(pairs: &[(Rgb, Rgb)], luma: bool) -> Mix {
         let t = if luma { sums(&y) } else { all };
         mix.slope = t[1] / t[2].max(1e-9);
         mix.base = std::array::from_fn(|k| mean[0][k] - mix.slope * mean[1][k]);
+        mix.outer = mean[1];
         mix.corr = t[1] / (t[0] * t[2]).sqrt().max(1e-9);
         mix.varied = (t[2] / (3.0 * n)).sqrt();
         mix.residual = ((all[0] - 2.0 * mix.slope * all[1] + mix.slope * mix.slope * all[2]).max(0.0) / (3.0 * n)).sqrt();
@@ -450,8 +528,8 @@ fn sides_of(mix: &Mix, im: &View) -> (Vec<Line>, [Vec<Mark>; 2]) {
     (out, marks)
 }
 
-/// 透ける面の画素 (上に載った文字や図は含まない) を、面ごとに返す
-pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Vec<usize>> {
+/// 写真に重ねた、下が透けて見える面を、縁のはっきりしたものから順に探す
+pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Veil> {
     if w < 32 || h < 32 {
         return Vec::new();
     }
@@ -487,7 +565,26 @@ pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Vec<usize>> {
             continue;
         };
         taken.iter_mut().zip(&mask).for_each(|(t, m)| *t |= m);
-        out.push(body);
+        out.push(Veil { body, face: mask, paint: Tint::new(&q.mix) });
+    }
+    out
+}
+
+/// 同じ面を別の縁からもう一度見つけたもの (範囲の SAME 以上が互いに重なる) を、先に見つけた方にまとめる
+pub fn join(veils: impl IntoIterator<Item = Veil>) -> Vec<Veil> {
+    let size = |f: &[bool]| f.iter().filter(|f| **f).count();
+    let common = |a: &[bool], b: &[bool]| a.iter().zip(b).filter(|(a, b)| **a && **b).count();
+    let mut out: Vec<Veil> = Vec::new();
+    for v in veils {
+        match out.iter_mut().find(|u| common(&u.face, &v.face) as f64 >= SAME * size(&u.face).max(size(&v.face)) as f64) {
+            Some(u) => {
+                u.body.extend(&v.body);
+                u.body.sort_unstable();
+                u.body.dedup();
+                u.face.iter_mut().zip(&v.face).for_each(|(a, b)| *a |= b);
+            }
+            None => out.push(v),
+        }
     }
     out
 }

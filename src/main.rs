@@ -528,9 +528,20 @@ fn try_render(svg: &str, w: u32, h: u32) -> Option<Vec<[u8; 3]>> {
 /// w×h で描いたときの、矩形 (x0, y0, 幅, 高さ) の画素だけを描く。
 /// tiny-skia は描く範囲によって縁のアンチエイリアスが 1/16 段ほど変わる画素があるので、全体を描いて切り出したものとは少し違うことがある
 fn try_render_rect(svg: &str, w: u32, h: u32, (x0, y0, rw, rh): (u32, u32, u32, u32)) -> Option<Vec<[u8; 3]>> {
-    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).ok()?;
     let mut pm = resvg::tiny_skia::Pixmap::new(rw, rh).unwrap();
     pm.fill(resvg::tiny_skia::Color::WHITE);
+    render_on(svg, w, h, (x0, y0), &mut pm)
+}
+
+/// SVG を、同じ大きさの絵 under の上に描く
+fn render_over(svg: &str, under: &[[u8; 3]], w: u32, h: u32) -> Vec<[u8; 3]> {
+    let mut pm = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
+    pm.data_mut().chunks_exact_mut(4).zip(under).for_each(|(d, c)| d.copy_from_slice(&[c[0], c[1], c[2], 255]));
+    render_on(svg, w, h, (0, 0), &mut pm).expect("svg parse")
+}
+
+fn render_on(svg: &str, w: u32, h: u32, (x0, y0): (u32, u32), pm: &mut resvg::tiny_skia::Pixmap) -> Option<Vec<[u8; 3]>> {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).ok()?;
     let sz = tree.size();
     let tf =
         resvg::tiny_skia::Transform::from_scale(w as f32 / sz.width(), h as f32 / sz.height()).post_translate(-(x0 as f32), -(y0 as f32));

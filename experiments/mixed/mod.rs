@@ -21,11 +21,11 @@ pub enum Cmd {
     Measure {
         #[arg(required = true)]
         images: Vec<PathBuf>,
-        /// 分けた画像 (photo.png, graphic.png, text.png, plain.png)、色分け (classes.png)、写真以外のベクタ化 (flat.svg)、
-        /// 領域ごと・行ごとの値 (report.json) を、画像ごとのディレクトリに書く
+        /// 分けた画像 (photo.png, graphic.png, text.png, plain.png)、透ける面の下の絵 (under.png)、色分け (classes.png)、
+        /// 写真以外のベクタ化 (flat.svg)、領域ごと・行ごとの値 (report.json) を、画像ごとのディレクトリに書く
         #[arg(long)]
         out_dir: Option<PathBuf>,
-        /// ベクタ化するときの、図形の色数の上限 (勾配は数えない)
+        /// ベクタ化するときの、図形の色数の上限 (勾配と透ける面は数えない)
         #[arg(short, long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=64))]
         k: u8,
         /// 学習済みの画像認識モデル (DINOv2-small の model.safetensors)。写真とみた所のうち、描いた絵を図形に直す

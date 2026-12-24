@@ -8,6 +8,7 @@
 
 use super::flat::{self, NONE, Zone, Zones};
 use super::text::{self, Line};
+use super::veil::Veil;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
@@ -21,6 +22,8 @@ pub struct Segmented {
     pub lines: Vec<Line>,
     /// 無地の所の、地の色 (plains)。class は、強いて決めればどちらかを表す
     pub plain: Vec<Option<[u8; 3]>>,
+    /// 写真に重ねた、下が透けて見える面
+    pub veils: Vec<Veil>,
 }
 
 /// 描いた図形とみなす、凸包に対する広さ (flat::convexity) の下限
@@ -157,16 +160,14 @@ pub fn segment_restored(px: &[[u8; 3]], raw: Option<&[[u8; 3]]>, w: usize, h: us
     // 写真に重ねた透ける面のうち、まだ図形になっていないものは、1 色に塗り直してから、ほかの塗りと同じように扱う
     // 塗り直すのは面の全体。図形と分かった部分を除いて塗ると、1 つの面が割れて、残りが写真に戻ることがある
     // 荒れを戻すと、透けて見える下の模様も均されて式が当てられなくなるので、戻す前の画素で探す
-    let mut veils = super::veil::find(raw.unwrap_or(px), w, h);
-    veils.retain(|m| {
-        let known = m.iter().filter(|&&i| zones.id[i] != NONE && graphic[zones.id[i] as usize]).count();
-        (known as f64) < VEIL_KNOWN * m.len() as f64
-    });
+    let veils = super::veil::find(raw.unwrap_or(px), w, h);
+    let known = |m: &[usize]| m.iter().filter(|&&i| zones.id[i] != NONE && graphic[zones.id[i] as usize]).count() as f64;
+    let new: Vec<&Vec<usize>> = veils.iter().map(|v| &v.body).filter(|m| known(m) < VEIL_KNOWN * m.len() as f64).collect();
     let mut flattened = px.to_vec();
     let mut read = raw.unwrap_or(px).to_vec();
-    if !veils.is_empty() {
+    if !new.is_empty() {
         let mut veil = vec![false; n];
-        for m in &veils {
+        for m in new {
             let c = text::median_color(px, m);
             for &i in m {
                 (flattened[i], read[i], veil[i]) = (c, c, true);
@@ -174,6 +175,7 @@ pub fn segment_restored(px: &[[u8; 3]], raw: Option<&[[u8; 3]]>, w: usize, h: us
         }
         (zones, graphic) = fills(&flattened, raw, w, h, &veil);
     }
+    let veils = super::veil::join(veils.into_iter().filter(|v| v.shows(px, w, h)));
     let px = &flattened;
     // 行を選ぶ点数は、戻す前の JPEG で合わせたもの。戻すと細い筆画の濃さや太さが変わるので、文字も戻す前の画素で探す
     let lines = text::detect(&read, w, h, &zones, &graphic);
@@ -236,7 +238,7 @@ pub fn segment_restored(px: &[[u8; 3]], raw: Option<&[[u8; 3]]>, w: usize, h: us
     }
     spread(px, w, h, &mut class);
     let (class, plain) = (0..n).map(|i| if ink[i] { (Class::Text, None) } else { class[i].unwrap_or((Class::Photo, None)) }).unzip();
-    Segmented { class, lines, plain }
+    Segmented { class, lines, plain, veils }
 }
 
 /// 無地の面と、その地の色。

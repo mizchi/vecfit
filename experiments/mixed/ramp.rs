@@ -17,7 +17,7 @@ const SPREAD: f64 = 2.0;
 /// 折れ線にしたときに残ってよい、散らばりに対する割合。写真が透ける面では、これを超える
 const OFF: f64 = 0.1;
 /// 切り離された続きや縁を、同じ勾配とみなす色の差の上限
-const SAME: i32 = 6;
+pub const SAME: i32 = 6;
 
 pub struct Ramp {
     pub axis: Axis,
