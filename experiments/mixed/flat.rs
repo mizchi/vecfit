@@ -244,6 +244,11 @@ pub fn zones(px: &[[u8; 3]], w: usize, h: usize, veil: &[bool]) -> Zones {
     Zones { id, list }
 }
 
+/// 面 z の、画素の値による特徴量を、別の絵 px で測り直す
+pub fn again(z: &Zone, m: &[usize], px: &[[u8; 3]], r3: &[u8], w: usize) -> Zone {
+    Zone { still: still(r3, m), mode: mode(px, m), grain: grain(px, m, w), ramp: ramp_residual(px, m, w, z.bbox), ..z.clone() }
+}
+
 fn describe(px: &[[u8; 3]], r3: &[u8], m: &[usize], w: usize, edge: usize, crisp: usize) -> Zone {
     let n = m.len() as f64;
     let mut b = [usize::MAX, usize::MAX, 0, 0];
@@ -390,7 +395,7 @@ fn still(r3: &[u8], m: &[usize]) -> f64 {
 
 /// 多い方から 4 色が占める割合。JPEG の単色の塗りは、縁の近くが荒れても、残りのブロックは同じ色に戻る
 fn mode(px: &[[u8; 3]], m: &[usize]) -> f64 {
-    let mut v: Vec<[u8; 3]> = m.iter().map(|&i| px[i]).collect();
+    let mut v: Vec<u32> = m.iter().map(|&i| px[i].iter().fold(0, |n, c| n << 8 | *c as u32)).collect();
     v.sort_unstable();
     let mut n: Vec<usize> = v.chunk_by(|a, b| a == b).map(|c| c.len()).collect();
     n.sort_unstable_by(|a, b| b.cmp(a));
@@ -453,15 +458,44 @@ fn plane_residual(px: &[[u8; 3]], m: &[usize], w: usize) -> f64 {
 /// 座標を BINS 個に区切り、区切りごとに 1 次式を当てた残差を測る。
 /// 初めの向きと中心は画素の勾配から閉じた式で求め、その周りを少しずつ細かく探す
 fn ramp_residual(px: &[[u8; 3]], seeds: &[usize], w: usize, bbox: [usize; 4]) -> f64 {
+    ramp_axis(px, seeds, w, bbox).map_or_else(|| plane_residual(px, seeds, w), |[line, circle]| line.0.min(circle.0))
+}
+
+/// 勾配の座標
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Axis {
+    /// ある向き [rad] への射影
+    Line(f64),
+    /// ある点からの距離
+    Circle(f64, f64),
+}
+
+impl Axis {
+    pub fn at(&self, x: f64, y: f64) -> f64 {
+        match *self {
+            Axis::Line(rad) => x * rad.cos() + y * rad.sin(),
+            Axis::Circle(cx, cy) => (x - cx).hypot(y - cy),
+        }
+    }
+}
+
+/// 面の色を一番よく表す、直線の座標と円の座標の、残差と座標 (円の中心が決まらなければ、残差は無限大)。画素が少なければ None
+pub fn ramp_axis(px: &[[u8; 3]], seeds: &[usize], w: usize, bbox: [usize; 4]) -> Option<[(f64, Axis); 2]> {
     const BINS: usize = 32;
     let step = (seeds.len() / 2000).max(1);
     let pts: Vec<(f64, f64, [f64; 3])> =
         seeds.iter().step_by(step).map(|&i| ((i % w) as f64, (i / w) as f64, px[i].map(|v| v as f64))).collect();
     if pts.len() < 6 * BINS {
-        return plane_residual(px, seeds, w);
+        return None;
     }
-    let resid = |f: &dyn Fn(f64, f64) -> f64| {
-        let t: Vec<f64> = pts.iter().map(|q| f(q.0, q.1)).collect();
+    let resid = |a: Axis| {
+        let t: Vec<f64> = match a {
+            Axis::Line(rad) => {
+                let (s, c) = rad.sin_cos();
+                pts.iter().map(|q| q.0 * c + q.1 * s).collect()
+            }
+            Axis::Circle(cx, cy) => pts.iter().map(|q| (q.0 - cx).hypot(q.1 - cy)).collect(),
+        };
         let (lo, hi) = t.iter().fold((f64::MAX, f64::MIN), |a, &v| (a.0.min(v), a.1.max(v)));
         // 個数, Σt, Σt², 色ごとの Σv, Σvt, Σv²
         let mut acc = [[0.0; 12]; BINS];
@@ -492,11 +526,10 @@ fn ramp_residual(px: &[[u8; 3]], seeds: &[usize], w: usize, bbox: [usize; 4]) ->
     };
     // D px 離れた画素との差で勾配を測り、向き (構造テンソルの主軸) と中心 (勾配の直線が集まる点) を求める
     const D: usize = 6;
-    let set: std::collections::HashSet<usize> = seeds.iter().copied().collect();
     let (mut j, mut a, mut b) = ([0.0; 3], [1e-9, 0.0, 1e-9], [0.0; 2]);
     for &i in seeds.iter().step_by(step) {
         let (x, y) = (i % w, i / w);
-        if x < D || x + D >= w || y < D || ![i - D, i + D, i - D * w, i + D * w].iter().all(|k| set.contains(k)) {
+        if x < D || x + D >= w || y < D || ![i - D, i + D, i - D * w, i + D * w].iter().all(|k| seeds.binary_search(k).is_ok()) {
             continue;
         }
         // 一番大きく変わるチャンネルで測る
@@ -512,19 +545,17 @@ fn ramp_residual(px: &[[u8; 3]], seeds: &[usize], w: usize, bbox: [usize; 4]) ->
         b = [b[0] + gy * k, b[1] - gx * k];
     }
     let min = |a: (f64, f64), b: (f64, f64)| if b.0 < a.0 { b } else { a };
-    let line = |rad: f64| {
-        let (s, c) = rad.sin_cos();
-        (resid(&|x, y| x * c + y * s), rad)
-    };
+    let line = |rad: f64| (resid(Axis::Line(rad)), rad);
     let mut best = line(0.5 * (2.0 * j[1]).atan2(j[0] - j[2]));
     for d in [4f64, 2.0, 1.0, 0.5, 0.25] {
         best = [line(best.1 - d.to_radians()), line(best.1 + d.to_radians())].into_iter().fold(best, min);
     }
     let det = a[0] * a[2] - a[1] * a[1];
+    let best = (best.0, Axis::Line(best.1));
     if det <= 1e-6 * a[0] * a[2] {
-        return best.0; // 勾配の向きがそろっている (中心が決まらない)
+        return Some([best, (f64::INFINITY, Axis::Circle(0.0, 0.0))]); // 勾配の向きがそろっている (中心が決まらない)
     }
-    let circle = |c: (f64, f64)| resid(&|x, y| (x - c.0).hypot(y - c.1));
+    let circle = |c: (f64, f64)| resid(Axis::Circle(c.0, c.1));
     let mut at = ((b[0] * a[2] - b[1] * a[1]) / det, (b[1] * a[0] - b[0] * a[1]) / det);
     let mut r = circle(at);
     let mut d = ((bbox[2] - bbox[0]).max(bbox[3] - bbox[1]) as f64) / 16.0;
@@ -539,5 +570,5 @@ fn ramp_residual(px: &[[u8; 3]], seeds: &[usize], w: usize, bbox: [usize; 4]) ->
         }
         d /= 2.0;
     }
-    best.0.min(r)
+    Some([best, (r, Axis::Circle(at.0, at.1))])
 }

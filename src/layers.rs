@@ -12,6 +12,19 @@ const N8: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), 
 /// 小さいので消すはずの成分でも、斜めにつなぐ (8 近傍) と細く長い線になり、色が隣の色と
 /// はっきり違うものは残す (斜めにだけつながる 1px の線は、上下左右では 1〜2 画素の成分に分かれる)
 pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usize, h: usize, min_area: f64, thin: f64) -> usize {
+    cleanup_by(labels, orig, &|l, _| palette[l as usize], w, h, min_area, thin)
+}
+
+/// cleanup と同じ。ラベルの色が場所で変わる (勾配) ときのために、色を (ラベル, 画素) の関数で渡す
+pub fn cleanup_by(
+    labels: &mut [u8],
+    orig: &[[u8; 3]],
+    color: &impl Fn(u8, usize) -> [u8; 3],
+    w: usize,
+    h: usize,
+    min_area: f64,
+    thin: f64,
+) -> usize {
     let mut comp = vec![u32::MAX; w * h];
     let mut bad = vec![false; w * h];
     let mut small = vec![false; w * h]; // 面積が小さいことだけで消す画素
@@ -25,7 +38,7 @@ pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usiz
         let l = labels[s];
         let mut members = vec![s];
         let mut perim = 0usize;
-        let mut nbr = Vec::new(); // 接している別の色
+        let mut nbr = Vec::new(); // 接している別のラベルと、接する所での色
         comp[s] = id;
         q.push_back(s);
         while let Some(i) = q.pop_front() {
@@ -39,9 +52,7 @@ pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usiz
                 let j = ny as usize * w + nx as usize;
                 if labels[j] != l {
                     perim += 1;
-                    if !nbr.contains(&labels[j]) {
-                        nbr.push(labels[j]);
-                    }
+                    touch(&mut nbr, labels[j], color(labels[j], j));
                 } else if comp[j] == u32::MAX {
                     comp[j] = id;
                     members.push(j);
@@ -50,7 +61,7 @@ pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usiz
             }
         }
         let area = members.len() as f64;
-        let thin_between = area / perim as f64 * 1.0 < thin && between_any(palette[l as usize], &nbr, palette);
+        let thin_between = area / perim as f64 * 1.0 < thin && between_any(mean(l, &members, color), &colors(&nbr));
         if area < min_area || thin_between {
             for &m in &members {
                 bad[m] = true;
@@ -60,7 +71,7 @@ pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usiz
         }
         id += 1;
     }
-    nbad -= rescue_diagonal_lines(labels, &mut bad, &small, palette, (w, h), (min_area, thin));
+    nbad -= rescue_diagonal_lines(labels, &mut bad, &small, color, (w, h), (min_area, thin));
     // 外側から 1 層ずつ吸収
     let d2 = |a: [u8; 3], b: [u8; 3]| (0..3).map(|c| (a[c] as i32 - b[c] as i32).pow(2)).sum::<i32>();
     loop {
@@ -80,7 +91,7 @@ pub fn cleanup(labels: &mut [u8], orig: &[[u8; 3]], palette: &[[u8; 3]], w: usiz
                 if bad[j] {
                     continue;
                 }
-                let d = d2(orig[i], palette[labels[j] as usize]);
+                let d = d2(orig[i], color(labels[j], i));
                 if best.is_none_or(|b| d < b.0) {
                     best = Some((d, labels[j]));
                 }
@@ -107,7 +118,7 @@ fn rescue_diagonal_lines(
     labels: &[u8],
     bad: &mut [bool],
     small: &[bool],
-    palette: &[[u8; 3]],
+    color: &impl Fn(u8, usize) -> [u8; 3],
     (w, h): (usize, usize),
     (min_area, thin): (f64, f64),
 ) -> usize {
@@ -136,9 +147,7 @@ fn rescue_diagonal_lines(
                 if labels[j] != l {
                     if side {
                         perim += 1;
-                        if !nbr.contains(&labels[j]) {
-                            nbr.push(labels[j]);
-                        }
+                        touch(&mut nbr, labels[j], color(labels[j], j));
                     }
                 } else if !seen[j] {
                     seen[j] = true;
@@ -147,8 +156,8 @@ fn rescue_diagonal_lines(
             }
         }
         let area = members.len() as f64;
-        let c = palette[l as usize];
-        if area >= min_area && area / (perim as f64) < thin && !between_any(c, &nbr, palette) && !near_any(c, &nbr, palette) {
+        let (c, nbr) = (mean(l, &members, color), colors(&nbr));
+        if area >= min_area && area / (perim as f64) < thin && !between_any(c, &nbr) && !near_any(c, &nbr) {
             for &m in members.iter().filter(|&&m| small[m]) {
                 bad[m] = false;
                 kept += 1;
@@ -158,23 +167,46 @@ fn rescue_diagonal_lines(
     kept
 }
 
+/// 接しているラベルごとの、接する画素の数と色の和
+type Touch = (u8, usize, [usize; 3]);
+
+fn touch(nbr: &mut Vec<Touch>, l: u8, c: [u8; 3]) {
+    let k = nbr.iter().position(|n| n.0 == l).unwrap_or_else(|| {
+        nbr.push((l, 0, [0; 3]));
+        nbr.len() - 1
+    });
+    nbr[k].1 += 1;
+    (0..3).for_each(|b| nbr[k].2[b] += c[b] as usize);
+}
+
+/// 接しているラベルごとの、接する所での色の平均。色が場所で変わるラベルの、離れた所の色とは比べない
+fn colors(nbr: &[Touch]) -> Vec<[u8; 3]> {
+    nbr.iter().map(|(_, n, c)| c.map(|c| ((c + n / 2) / n) as u8)).collect()
+}
+
+/// 画素 m での、ラベル l の色の平均
+fn mean(l: u8, m: &[usize], color: &impl Fn(u8, usize) -> [u8; 3]) -> [u8; 3] {
+    let mut sum = Vec::new();
+    m.iter().for_each(|&i| touch(&mut sum, l, color(l, i)));
+    colors(&sum)[0]
+}
+
 /// 色 c が隣の色のどれかに近い: RGB の距離が 30 以下か、一番遠い隣の色までの距離の 2 割以下。
 /// アンチエイリアスの一番外側・内側の画素 (背景や線の色にごく近い色) は、斜めにつなぐと長く細い成分になる
-fn near_any(c: [u8; 3], nbr: &[u8], palette: &[[u8; 3]]) -> bool {
-    let d: Vec<f64> =
-        nbr.iter().map(|&l| (0..3).map(|k| (c[k] as f64 - palette[l as usize][k] as f64).powi(2)).sum::<f64>().sqrt()).collect();
+fn near_any(c: [u8; 3], nbr: &[[u8; 3]]) -> bool {
+    let d: Vec<f64> = nbr.iter().map(|n| (0..3).map(|k| (c[k] as f64 - n[k] as f64).powi(2)).sum::<f64>().sqrt()).collect();
     let (lo, hi) = d.iter().fold((f64::MAX, 0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
     lo <= 30f64.max(0.2 * hi)
 }
 
 /// 色 c が、隣の色のどれか 2 つ (a, b) を結ぶ線分の中ほど (端から 1 割より内側) の近く (a–b の距離の 1/4 以内) にあるか。
 /// アンチエイリアスの中間色リングは、内側と外側の色を混ぜた色になる
-fn between_any(c: [u8; 3], nbr: &[u8], palette: &[[u8; 3]]) -> bool {
+fn between_any(c: [u8; 3], nbr: &[[u8; 3]]) -> bool {
     let f = |v: [u8; 3]| v.map(|x| x as f64);
     let c = f(c);
-    nbr.iter().enumerate().any(|(i, &la)| {
-        nbr[i + 1..].iter().any(|&lb| {
-            let (a, b) = (f(palette[la as usize]), f(palette[lb as usize]));
+    nbr.iter().enumerate().any(|(i, &a)| {
+        nbr[i + 1..].iter().any(|&b| {
+            let (a, b) = (f(a), f(b));
             let ab: Vec<f64> = (0..3).map(|k| b[k] - a[k]).collect();
             let len2: f64 = ab.iter().map(|v| v * v).sum();
             if len2 < 1.0 {
@@ -312,7 +344,39 @@ mod tests {
         assert_eq!(cleanup(&mut dots, &orig, &palette, w, h, 4.0, 0.6), 3);
     }
 
+    /// 細い線の色が、勾配の離れた所の色に近くても (黒い斜めの線)、背景との中間でも (灰色の縦の線)、接する所の色と違えば残す
+    #[test]
+    fn cleanup_ignores_the_color_of_a_gradient_far_from_the_line() {
+        let (w, h) = (120, 120);
+        // 白地、下へ黒から白に変わる勾配、灰色、黒
+        let color = |l: u8, i: usize| [[255; 3], [(i / w * 255 / 119) as u8; 3], [128; 3], [0; 3]][l as usize];
+        let upright = |x: usize, y: usize| if x == 60 { 2 } else { (x >= 70 || x > 60 && y >= 60) as u8 };
+        let diagonal = |x: usize, y: usize| if x == y { 3 } else { (x >= 60) as u8 };
+        for line in [&upright as &dyn Fn(usize, usize) -> u8, &diagonal] {
+            let mut labels: Vec<u8> = (0..w * h).map(|i| line(i % w, i / w)).collect();
+            let orig: Vec<[u8; 3]> = (0..w * h).map(|i| color(labels[i], i)).collect();
+            let before = labels.clone();
+            assert_eq!(cleanup_by(&mut labels, &orig, &color, w, h, 4.0, 0.6), 0);
+            assert_eq!(labels, before);
+        }
+    }
+
     /// 白地の黒い四角の縁にある灰色の 1px のリング (アンチエイリアス): 白と黒の中間の色なので吸収する
+    /// 色が場所で変わるラベルには、その場所での色が近いときに吸収する
+    #[test]
+    fn cleanup_uses_the_color_at_each_pixel() {
+        let (w, h) = (100, 40);
+        // ラベル 0 は左の黒から右の白へ変わり、下の半分のラベル 1 は灰色。境目に、右端は白に近い、左端は灰色に近い 1 画素を置く
+        let color = |l: u8, i: usize| [[(i % w * 255 / 99) as u8; 3], [128; 3], [255, 0, 0]][l as usize];
+        let mut labels: Vec<u8> = (0..w * h).map(|i| (i / w >= 20) as u8).collect();
+        let mut orig: Vec<[u8; 3]> = (0..w * h).map(|i| color(labels[i], i)).collect();
+        let at = [19 * w + 95, 20 * w + 5];
+        (orig[at[0]], orig[at[1]]) = ([235; 3], [100; 3]);
+        at.iter().for_each(|&i| labels[i] = 2);
+        assert_eq!(cleanup_by(&mut labels, &orig, &color, w, h, 4.0, 0.6), 2);
+        assert_eq!(at.map(|i| labels[i]), [0, 1]);
+    }
+
     #[test]
     fn cleanup_absorbs_antialias_rings() {
         let (w, h) = (20, 20);

@@ -39,6 +39,10 @@ pub struct StrokeOpts {
     /// 曲がり角の丸めなど、太さに比例して仕上げで詰められるずれは通す
     pub max_dev: f64,
     pub max_dev_ratio: f64,
+    /// 短い成分 (骨格の長さが太さの 3 倍未満) を線にするときの、はみ出し・欠けの最大の幅の上限 [px]
+    pub max_dev_short: f64,
+    /// 尖った先のある細い線も線にする (先は丸くなる)
+    pub tapered: bool,
     /// 覆えない画素が離れている成分も、線と塗りの残りに分ける (extract_parts の Partial)。
     /// 成分ごと塗りに戻すのと比べるのは目標モードの簡約なので、目標モードのときだけ使う
     pub partial: bool,
@@ -46,12 +50,25 @@ pub struct StrokeOpts {
 
 impl Default for StrokeOpts {
     fn default() -> Self {
-        StrokeOpts { max_width: 32.0, min_agree: 0.95, max_dev: 2.5, max_dev_ratio: 0.35, partial: false }
+        StrokeOpts {
+            max_width: 32.0,
+            min_agree: 0.95,
+            max_dev: 2.5,
+            max_dev_ratio: 0.35,
+            max_dev_short: 1.0,
+            tapered: false,
+            partial: false,
+        }
     }
 }
 
-/// 短い成分 (骨格の長さが太さの 3 倍未満) を線にするときの、はみ出し・欠けの最大の幅の上限 [px]
-const SHORT_MAX_DEV: f64 = 1.0;
+impl StrokeOpts {
+    /// 元の形をなぞるためではなく、中心線を取り出すための緩い判定。
+    /// 先の細い線や、太さがそろわず一致度が下がる線 (絵から取り出した輪郭線に多い) も線にする
+    pub fn loose() -> Self {
+        StrokeOpts { min_agree: 0.6, max_dev: 6.0, max_dev_short: 6.0, tapered: true, ..Default::default() }
+    }
+}
 
 /// 8 近傍 (時計回り、上から)
 const NB: [(i32, i32); 8] = [(0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1)];
@@ -547,7 +564,7 @@ fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut 
     let w0 = (2.0 * dts[dts.len() / 2] - 1.0).max(1.0);
     // 短い成分 (骨格の長さが太さの 3 倍に満たない): 点や塊か、両端が丸い短い線 (アイコンの「M10 2v2」など)。
     // 細線化は両端から太さの半分ずつ削るので、長さが太さほどの線でも骨格は太さの半分ほどになる。
-    // 短い線は、ずれの上限を SHORT_MAX_DEV に絞って通す (小さい長方形の角は丸い端から 1.7px ほど外れ、塗りのまま残る)
+    // 短い線は、ずれの上限を max_dev_short に絞って通す (小さい長方形の角は丸い端から 1.7px ほど外れ、塗りのまま残る)
     let short = (dts.len() as f64) < 3.0 * w0;
     if (dts.len() as f64) < 0.5 * w0 {
         return None;
@@ -562,7 +579,8 @@ fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut 
     // そこで、ずれの上限が床 (max_dev) で決まる細い線 (太さ 7px ほどまで) だけ、ここで落とす。太い線の尖りは、ずれの上限 (太さに比例) が見る。
     // 太さほどの長さもない辺 (留め継ぎの角から出る短い枝) は見ない
     let r_mid = dts[dts.len() / 2];
-    let pointed = o.max_dev_ratio * w0 < o.max_dev
+    let pointed = !o.tapered
+        && o.max_dev_ratio * w0 < o.max_dev
         && es.iter().any(|e| {
             let long = e.px.len() as f64 >= 2.0 * r_mid;
             long && [e.px[0], *e.px.last().unwrap()]
@@ -603,7 +621,7 @@ fn try_component(px: &[usize], w: usize, prm: &Params, o: &StrokeOpts, st: &mut 
         }
     }
     let a = agreement(&rasterize(&strokes, best.1, &g), &local, g.w, g.h);
-    let max_dev = if short { SHORT_MAX_DEV } else { o.max_dev.max(o.max_dev_ratio * best.1) };
+    let max_dev = if short { o.max_dev_short } else { o.max_dev.max(o.max_dev_ratio * best.1) };
     // 短い成分は、覆えない画素を残さない (線と塗りに分けるほどの大きさがない)
     let partial = o.partial && a.dev_b > max_dev && !short;
     if a.agree < o.min_agree || a.dev_a > max_dev || (a.dev_b > max_dev && !partial) {
@@ -861,6 +879,41 @@ mod tests {
         let (strokes, rest) = extract(&star, w as usize, h as usize, &prm, &o, &mut Stats::default());
         assert!(strokes.is_empty(), "{strokes:?}");
         assert_eq!(rest, star);
+    }
+
+    /// 先の細い線と、途中で太さが変わる線は、既定では塗りのまま残り、緩い判定 (loose) では線になる。
+    /// 中心線の節点は元の画素の上か隣にくる。太い塊は緩い判定でも塗りのまま
+    #[test]
+    fn loose_takes_tapered_and_uneven_lines() {
+        let (w, h) = (96, 64);
+        let prm = Params { tol: 1.0, corner_deg: 50.0 };
+        let run = |body: &str, o: StrokeOpts| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 64"><rect width="96" height="64" fill="#fff"/>{body}</svg>"##
+            );
+            let mask: Vec<bool> = crate::render(&svg, w as u32, h as u32).iter().map(|c| c[0] < 128).collect();
+            let (strokes, rest) = extract(&mask, w, h, &prm, &o, &mut Stats::default());
+            (mask, strokes, rest)
+        };
+        for body in [r##"<path d="M8 32L48 29L88 32L48 35Z"/>"##, r##"<path d="M8 30h40v2h-40zM48 27h40v8h-40z"/>"##] {
+            assert!(run(body, StrokeOpts::default()).1.is_empty(), "既定: {body}");
+            let (mask, strokes, rest) = run(body, StrokeOpts::loose());
+            assert!(!strokes.is_empty() && !rest.iter().any(|&v| v), "{body}: {strokes:?}");
+            for s in &strokes {
+                let ends = s.segs.iter().map(|sg| match sg {
+                    Seg::Line(e) | Seg::Quad(_, e) | Seg::Cubic(_, _, e) => *e,
+                });
+                for q in std::iter::once(s.start).chain(ends) {
+                    let near = NB.iter().chain(&[(0, 0)]).any(|&(dx, dy)| {
+                        let (x, y) = (q.x as i32 + dx, q.y as i32 + dy);
+                        x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && mask[y as usize * w + x as usize]
+                    });
+                    assert!(near, "{body}: {q:?} が元の画素から離れている");
+                }
+            }
+        }
+        let (mask, strokes, rest) = run(r##"<rect x="20" y="10" width="50" height="40"/>"##, StrokeOpts::loose());
+        assert!(strokes.is_empty() && rest == mask);
     }
 
     /// T 字は、ひげを刈ったうえで 2 本 (または 3 本) の線になり、成分全体を覆う

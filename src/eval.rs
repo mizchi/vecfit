@@ -304,21 +304,23 @@ pub fn distance_to(e: &[bool], w: usize, h: usize) -> Option<Vec<f64>> {
         return None;
     }
     let big = ((w * w + h * h) as f64) * 4.0;
-    let mut g: Vec<f64> = e.iter().map(|&v| if v { 0.0 } else { big }).collect();
-    let n = w.max(h);
-    let (mut a, mut b, mut v, mut z) = (vec![0.0; n], vec![0.0; n], vec![0usize; n], vec![0.0; n + 1]);
-    for x in 0..w {
-        for y in 0..h {
-            a[y] = g[y * w + x];
-        }
-        edt_1d(&a[..h], &mut b[..h], &mut v, &mut z);
-        for y in 0..h {
-            g[y * w + x] = b[y];
-        }
+    let mut g: Vec<f64> = e.iter().map(|&v| if v { 0.0 } else { f64::INFINITY }).collect();
+    // 縦は、上からと下からの 2 回、隣の距離に 1 を足していけば求まる。行ごとに進めるので、列ごとに計算するより速い
+    let nearer = |to: &mut [f64], from: &[f64]| to.iter_mut().zip(from).for_each(|(t, f)| *t = if f + 1.0 < *t { f + 1.0 } else { *t });
+    for y in 1..h {
+        let (up, row) = g.split_at_mut(y * w);
+        nearer(&mut row[..w], &up[(y - 1) * w..]);
     }
+    for y in (1..h).rev() {
+        let (row, down) = g.split_at_mut(y * w);
+        nearer(&mut row[(y - 1) * w..], &down[..w]);
+    }
+    // 境界の無い列は、どの距離の 2 乗よりも大きい値にする
+    g.iter_mut().for_each(|d| *d = if *d < big { *d * *d } else { big });
+    let (mut a, mut v, mut z) = (vec![0.0; w], vec![0usize; w], vec![0.0; w + 1]);
     for y in 0..h {
-        a[..w].copy_from_slice(&g[y * w..(y + 1) * w]);
-        edt_1d(&a[..w], &mut g[y * w..(y + 1) * w], &mut v, &mut z);
+        a.copy_from_slice(&g[y * w..(y + 1) * w]);
+        edt_1d(&a, &mut g[y * w..(y + 1) * w], &mut v, &mut z);
     }
     for d in &mut g {
         *d = d.sqrt();
