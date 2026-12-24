@@ -5,7 +5,8 @@
 //! 描いた塗りや線は、荒れ (リンギングとブロックの段差) が丸めの幅の中に収まるので、平らに戻る。
 //! 写真の模様は、丸めの幅を超えて残っているものなので、消えない。
 //!
-//! 解き方は主双対法 (Chambolle–Pock)。係数の範囲に収める計算は、DCT が直交変換なので、係数を範囲の端で切るだけでよい
+//! 解き方は主双対法 (Chambolle–Pock)。係数の範囲に収める計算は、DCT が直交変換なので、係数を範囲の端で切るだけでよい。
+//! 最後に、ほとんど同じ色の所を 1 色にそろえ、整数に丸めるので、できた絵の係数は、その分だけ範囲から出ることがある
 
 /// 反復の回数と歩幅。平らな所のうち、隣と同じ色に戻る割合は、60 回で 86%、200 回で 89%
 const STEPS: usize = 60;
@@ -82,6 +83,8 @@ pub fn tables(file: &[u8]) -> Option<Tables> {
     let (y, most) = part(0)?;
     match *frame.get(5)? {
         1 => Some(Tables { q: [y; 3], sub: [1, 1] }),
+        // 成分の名前が R・G・B のものは、Adobe の印が無くても RGB として読まれる
+        3 if [6, 9, 12].map(|i| frame.get(i)) == [Some(&b'R'), Some(&b'G'), Some(&b'B')] => None,
         3 => {
             let ((cb, a), (cr, b)) = (part(1)?, part(2)?);
             (a == [1, 1] && b == [1, 1] && most.iter().all(|m| (1..=2).contains(m))).then_some(Tables { q: [y, cb, cr], sub: most })

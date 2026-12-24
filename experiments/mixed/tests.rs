@@ -924,6 +924,11 @@ fn quantization_tables_are_read() {
     // Adobe の印 (APP14) の最後のバイトは色空間。1 が YCbCr、0 は変換なし (RGB か CMYK)
     let marked = |space: u8| [&file[..2], b"\xFF\xEE\x00\x0EAdobe\x00\x64\x00\x00\x00\x00", &[space], &file[2..]].concat();
     assert!(jpeg::tables(&marked(1)).is_some() && jpeg::tables(&marked(0)).is_none());
+    // 印が無くても、成分の名前が R・G・B なら RGB
+    let mut named = file.clone();
+    let frame = file.windows(2).position(|b| b == [0xFF, 0xC0]).unwrap();
+    b"RGB".iter().enumerate().for_each(|(i, c)| named[frame + 10 + 3 * i] = *c);
+    assert!(jpeg::tables(&named).is_none());
     for n in 0..700.min(file.len()) {
         jpeg::tables(&file[..n]);
         for v in [0x00, 0x01, 0xDB, 0xFF] {
