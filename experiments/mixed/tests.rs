@@ -4,6 +4,7 @@ use super::jpeg;
 use super::measure::{self, contrast};
 use super::model::{self, Grid};
 use super::palette;
+use super::ramp;
 use super::segment::{Class, segment, segment_restored};
 use super::vit::Vit;
 
@@ -639,6 +640,102 @@ fn measures_shares_and_vectorizes_only_flat_parts() {
     assert!((40..120).all(|y| (40..140).all(|x| out[y * W + x] == [0; 3])));
 }
 
+/// 色 a から b へ、割合 u で混ぜた色
+fn mix(a: [u8; 3], b: [u8; 3], u: f64) -> [u8; 3] {
+    std::array::from_fn(|c| (a[c] as f64 + u.clamp(0.0, 1.0) * (b[c] as f64 - a[c] as f64)).round() as u8)
+}
+
+/// 分けて量った結果のうち、図形の塗り (代表の色、画素数、勾配なら止め点の色) と SVG、色の差
+fn painted(px: &Px) -> measure::Report {
+    measure::measure(px, px, W, H, &segment(px, W, H), 16)
+}
+
+fn assert_near(a: &[[u8; 3]], b: &[[u8; 3]], tol: u8) {
+    assert!(a.len() == b.len() && a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a.abs_diff(*b) <= tol), "{a:?} {b:?}");
+}
+
+/// 勾配は、上に図形や文字が載って切り離されても 1 つの塗りになり、端の色が戻る。JPEG でも同じ
+#[test]
+fn drawn_gradient_becomes_one_fill() {
+    let (a, b) = ([250, 240, 210], [220, 80, 120]);
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], |x, y| mix(a, b, (x as f64 + 2.0 * y as f64) / (W + 2 * H - 3) as f64));
+    // 端から端までの帯と、内側にも勾配が見える枠
+    fill(&mut px, [0, 100, W, 112], |_, _| [30, 60, 160]);
+    for r in [[200, 150, 260, 156], [200, 204, 260, 210], [200, 150, 206, 210], [254, 150, 260, 210]] {
+        fill(&mut px, r, |_, _| [30, 60, 160]);
+    }
+    letters(&mut px, 30, 40, 8, [20; 3]);
+    // 縁のなめらかな円
+    for (i, p) in px.iter_mut().enumerate() {
+        let d = ((i % W) as f64 - 90.0).hypot((i / W) as f64 - 178.0);
+        *p = mix(*p, [30, 60, 160], (40.0 - d) / 2.0 + 0.5);
+    }
+    let (file, noisy) = to_jpeg(&px, 85);
+    let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
+    let s = segment_restored(&clean, Some(&noisy), W, H);
+    for (r, tol, de) in
+        [(measure::measure(&px, &px, W, H, &segment(&px, W, H), 1), 2, 0.4), (measure::measure(&noisy, &clean, W, H, &s, 16), 6, 1.0)]
+    {
+        let ramps: Vec<_> = r.colors.iter().filter(|c| !c.2.is_empty()).collect();
+        assert_eq!((ramps.len(), r.graphic.colors), (1, 2), "{:?}", r.colors);
+        assert_near(&ramps[0].2, &[a, b], tol);
+        assert!(ramps[0].1 as f64 > 0.9 * (W * H - W * 12 - 4 * 60 * 6 - 8 * 240 - 5000) as f64, "{}", ramps[0].1);
+        // 縁のにじみは、選んだ色 (上限が 1 色のとき、青だけ) と勾配の、近い方に分かれる
+        let blue = (W * 12 + 2 * 60 * 6 + 2 * 48 * 6) as f64 + 40f64.powi(2) * std::f64::consts::PI;
+        assert!((r.colors[1].1 as f64 / blue - 1.0).abs() < 0.01, "{} {blue}", r.colors[1].1);
+        assert!(r.de.unwrap() < de, "{:?}", r.de);
+        assert_eq!((r.svg.matches("<linearGradient").count(), r.svg.matches("url(#").count()), (1, 1));
+        assert!(r.graphic.bytes < 450, "{}", r.graphic.bytes);
+    }
+}
+
+/// 円の勾配と、途中で折れる勾配も、止め点の色が戻る
+#[test]
+fn radial_and_bent_gradients_keep_their_stops() {
+    let c = [[255, 220, 120], [240, 90, 60], [60, 20, 80]];
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], |x, y| mix(c[0], c[1], (x as f64 - 120.0).hypot(y as f64 - 100.0) / 240.0));
+    let r = painted(&px);
+    let far = (W as f64 - 121.0).hypot(H as f64 - 101.0) / 240.0;
+    assert_near(&r.colors[0].2, &[c[0], mix(c[0], c[1], far)], 3);
+    assert!(r.svg.contains("<radialGradient") && r.colors.len() == 1 && r.de.unwrap() < 0.4, "{:?} {:?}", r.colors, r.de);
+    // はっきり折れるものと、少しだけ折れるもの
+    for c in [c, [[240, 150, 110], [190, 100, 90], [130, 60, 80]]] {
+        fill(
+            &mut px,
+            [0, 0, W, H],
+            |_, y| if y < 80 { mix(c[0], c[1], y as f64 / 80.0) } else { mix(c[1], c[2], (y - 80) as f64 / 159.0) },
+        );
+        let r = painted(&px);
+        assert_near(&r.colors[0].2, &c, 4);
+        assert!(r.colors.len() == 1 && r.de.unwrap() < 0.5, "{:?} {:?}", r.colors, r.de);
+    }
+}
+
+/// ほぼ 1 色の面は 1 色で、1 つの座標だけでは表せないむらのある面は色の段で塗る
+#[test]
+fn faint_or_uneven_faces_do_not_become_gradients() {
+    let solid = |px: &Px| {
+        let class = segment(px, W, H).class;
+        assert!(share(&class, [0, 0, W, H], Class::Graphic) > 0.9);
+        painted(px).colors.iter().all(|c| c.2.is_empty())
+    };
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], |x, _| [100 + (x / 80) as u8, 150, 200]);
+    assert!(solid(&px));
+    // 縦にも横にも別々に変わる
+    fill(&mut px, [0, 0, W, H], |x, y| [120 + (x / 5) as u8, 120 + (y / 4) as u8, 160]);
+    let on = vec![true; W * H];
+    assert!(ramp::find(&px, &on, W, H).is_empty());
+    // 向きの違う波が乗った勾配
+    fill(&mut px, [0, 0, W, H], |x, y| {
+        let v = 0.2 * y as f64 + 9.0 * (x as f64 / 30.0).sin();
+        [(120.0 + v) as u8, (130.0 + v) as u8, 160]
+    });
+    assert!(ramp::find(&px, &on, W, H).is_empty());
+}
+
 #[test]
 fn contrast_ratio_matches_wcag() {
     assert!((contrast([0; 3], [255; 3]) - 21.0).abs() < 1e-9);
@@ -1051,7 +1148,7 @@ fn erosion_matches_brute_force() {
 /// 色を選ぶ。周りと同じ色かは、3×3 の近傍で見る
 fn choose(px: &Px, k: usize) -> Vec<[u8; 3]> {
     let still: Vec<bool> = super::flat::range3(px, W, H).iter().map(|r| *r <= super::flat::TAU).collect();
-    palette::choose(px, &still, k).1
+    palette::choose(px, &still, 0, k).1
 }
 
 /// 塗りの色が、縁のにじみに引かれずに、そのままの色で選ばれる。小さくてもはっきり違う色と、近くても広い色は残り、ほとんど同じ色は 1 つにまとまる
@@ -1074,6 +1171,9 @@ fn palette_is_the_colors_of_the_fills() {
     // 広い順に並ぶ
     assert_eq!(choose(&px, 16), [[255; 3], fills[0].1, fills[1].1, fills[2].1, fills[3].1]);
     assert_eq!(choose(&px, 2).len(), 2);
+    // ほかの塗りで表した画素が多ければ、同じ効果でも 1 画素あたりでは小さくなり、近い色は足さない
+    let two: Px = (0..1000).map(|i| if i < 900 { [200, 210, 220] } else { [212, 222, 232] }).collect();
+    assert_eq!([0, 100_000].map(|done| palette::choose(&two, &[true; 1000], done, 16).1.len()), [2, 1]);
     // 候補を作る升 (Lab で 1 辺 6) が同じでも、はっきり違う色は分かれる
     let mut px = vec![[72, 161, 122]; W * H];
     fill(&mut px, [100, 100, 120, 120], |_, _| [77, 178, 126]);

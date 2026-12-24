@@ -64,8 +64,9 @@ fn represent(m: &[([u8; 3], f64)]) -> [u8; 3] {
     std::array::from_fn(|c| (m.iter().map(|(v, w)| w * v[c] as f64).sum::<f64>() / all).round() as u8)
 }
 
-/// 画素 px を k 色までで表す。still は、周りも同じ色の画素か。返り値は、画素ごとの色の番号と、色 (画素の多い順)
-pub fn choose(px: &[[u8; 3]], still: &[bool], k: usize) -> (Vec<u8>, Vec<[u8; 3]>) {
+/// 画素 px を k 色までで表す。still は、周りも同じ色の画素か。done は、ほかの塗り (勾配) で表した画素の数で、効果を 1 画素あたりにするときに数える。
+/// 返り値は、画素ごとの色の番号と、色 (画素の多い順)
+pub fn choose(px: &[[u8; 3]], still: &[bool], done: usize, k: usize) -> (Vec<u8>, Vec<[u8; 3]>) {
     // 同じ色の画素は、まとめて 1 点とみる。値は、画素の数と重み
     let mut kinds: BTreeMap<[u8; 3], (usize, f64)> = BTreeMap::new();
     for (c, still) in px.iter().zip(still) {
@@ -73,7 +74,7 @@ pub fn choose(px: &[[u8; 3]], still: &[bool], k: usize) -> (Vec<u8>, Vec<[u8; 3]
         *kind = (kind.0 + 1, kind.1 + if *still { 1.0 } else { EDGE });
     }
     let points: Vec<(Lab, f64)> = kinds.iter().map(|(c, v)| (crate::eval::lab(*c), v.1)).collect();
-    let total: f64 = points.iter().map(|p| p.1).sum();
+    let total: f64 = done as f64 + points.iter().map(|p| p.1).sum::<f64>();
 
     let mut cells: BTreeMap<[i32; 3], Vec<(Lab, f64)>> = BTreeMap::new();
     points.iter().for_each(|p| cells.entry(p.0.map(|v| (v / CELL).floor() as i32)).or_default().push(*p));
