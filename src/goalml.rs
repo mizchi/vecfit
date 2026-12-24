@@ -22,7 +22,16 @@ pub fn load_goal_model(path: &std::path::Path) -> mlp::Mlp {
 
 /// 目標モードの簡約の設定 (局所最適化などは λ の簡約と同じ)
 fn goal_opts<'a>(oracle: refine::Oracle<'a>, check: refine::GoalCheck<'a>) -> refine::ReduceOpts<'a> {
-    refine::ReduceOpts { lambda: 0.0, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle, bytes: refine::ByteSource::Est, goal: Some(check) }
+    refine::ReduceOpts {
+        lambda: 0.0,
+        local_iters: 30,
+        max_dev: 4.0,
+        lr: 0.1,
+        oracle,
+        bytes: refine::ByteSource::Est,
+        goal: Some(check),
+        memo: None,
+    }
 }
 
 /// 合成画像 seed..seed+n を refine まで進め、目標モードで簡約して、描画で確かめた候補を行にする。

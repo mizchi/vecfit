@@ -900,6 +900,8 @@ fn main() {
                     };
                     let pre = goal.then(|| eval::TruthPre::new(&orig, w, h, &goal_pal));
                     let check = pre.as_ref().map(|pre| refine::GoalCheck { truth: &orig, palette: &goal_pal, goal: goal_args, pre });
+                    // 候補の試行の結果は、λ の簡約と目標モードの簡約で共有する (refine::TrialMemo)
+                    let memo = refine::TrialMemo::default();
                     // 目標モードの出発点 (λ の結果と refine の結果。簡約は貪欲で、どちらから始めるかで結果が変わる)
                     let mut starts = Vec::new();
                     if lambda > 0.0 {
@@ -911,8 +913,16 @@ fn main() {
                             (Some(n), OracleKind::Trust) => refine::Oracle::Trust(n),
                             (Some(n), OracleKind::Filter) => refine::Oracle::Filter(n, ml_margin),
                         };
-                        let opts =
-                            refine::ReduceOpts { lambda, local_iters, max_dev: 4.0, lr, oracle, bytes: ml_bytes.source(), goal: None };
+                        let opts = refine::ReduceOpts {
+                            lambda,
+                            local_iters,
+                            max_dev: 4.0,
+                            lr,
+                            oracle,
+                            bytes: ml_bytes.source(),
+                            goal: None,
+                            memo: Some(&memo),
+                        };
                         let before = m.clone();
                         let rs = refine::reduce(&ctx, &mut m, &opts, None);
                         refine::snap_axis(&mut m);
@@ -935,6 +945,7 @@ fn main() {
                             },
                             bytes: refine::ByteSource::Est,
                             goal: Some(c),
+                            memo: Some(&memo),
                         };
                         starts.push(m);
                         let mut rs = refine::ReduceStats::default();
@@ -1022,6 +1033,7 @@ fn gen_rows(seed: u64, n: usize, size: usize, refine_iters: usize, threads: usiz
             oracle: refine::Oracle::Render,
             bytes: refine::ByteSource::Est,
             goal: None,
+            memo: None,
         };
         let mut log = Vec::new();
         refine::reduce(&ctx, &mut m, &opts, Some(&mut log));
@@ -1350,7 +1362,7 @@ fn bench(model: &std::path::Path, n: usize, seed: u64, size: usize, lambda: f64,
                     Some(d) => refine::Oracle::Filter(&net, d),
                     None => refine::Oracle::Trust(&net),
                 };
-                let opts = refine::ReduceOpts { lambda, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle, bytes, goal: None };
+                let opts = refine::ReduceOpts { lambda, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle, bytes, goal: None, memo: None };
                 let mut m = m0.clone();
                 let t0 = std::time::Instant::now();
                 let st = refine::reduce(&ctx, &mut m, &opts, None);
@@ -1578,6 +1590,8 @@ fn eval_stages(
     judge: &dyn Fn(String, String) -> StageEval,
 ) -> Vec<StageEval> {
     let name = |s: &str| if suffix.is_empty() { s.to_string() } else { format!("{s} {suffix}") };
+    // 候補の試行の結果は、この画像のすべての簡約 (λ ごと、目標モード、予測で絞るもの) で共有する (refine::TrialMemo)
+    let memo = refine::TrialMemo::default();
     let (w, h) = (ctx.w, ctx.h);
     let mut res = vec![judge(name("fit"), to_svg(layers, w, h, 1, 1.0))];
     let mut m = refine::Model::from_layers(layers);
@@ -1604,6 +1618,7 @@ fn eval_stages(
             oracle: refine::Oracle::Render,
             bytes: refine::ByteSource::Est,
             goal: None,
+            memo: Some(&memo),
         };
         refine::reduce(ctx, &mut mr, &opts, None);
         refine::snap_axis(&mut mr);
@@ -1631,6 +1646,7 @@ fn eval_stages(
             oracle,
             bytes: refine::ByteSource::Est,
             goal: Some(*goal),
+            memo: Some(&memo),
         };
         let best = starts
             .iter()
@@ -2222,6 +2238,7 @@ mod tests {
             oracle: refine::Oracle::Render,
             bytes: refine::ByteSource::Est,
             goal: None,
+            memo: None,
         };
         refine::reduce(&ctx, &mut m, &opts, None);
         let out = m.to_layers();
@@ -2298,6 +2315,7 @@ mod tests {
             oracle: refine::Oracle::Render,
             bytes: refine::ByteSource::Est,
             goal: Some(check),
+            memo: None,
         };
         let start = m.clone();
         let rs = refine::reduce(&ctx, &mut m, &opts, None);
@@ -2305,12 +2323,43 @@ mod tests {
         assert!(check.excess(&ctx, &m) < before, "{} → {}", before, check.excess(&ctx, &m));
         assert_eq!(m.strokes.iter().map(|ss| ss.len()).sum::<usize>(), 1);
         // 候補の試行を並列に走らせても、結果は同じ (ほかのテストの簡約も、結果はスレッド数によらない)
-        let mut par = start;
+        let mut par = start.clone();
         refine::lend_threads(2);
         let rp = refine::reduce(&ctx, &mut par, &opts, None);
         refine::lend_threads(-2);
         assert_eq!(ctx.svg(&par, 1), ctx.svg(&m, 1));
         assert_eq!((rp.tried, rp.strokes), (rs.tried, rs.strokes));
+        // 試行の結果を覚えて共有しても、結果は同じ: λ の簡約、目標モード (λ で覚えた結果を使う)、もう一度目標モード
+        // (すべて覚えた結果)。覚えた結果を使うときも並列にする
+        let memo = refine::TrialMemo::default();
+        let with = |lambda, goal, memo| refine::ReduceOpts {
+            lambda,
+            local_iters: 10,
+            max_dev: 4.0,
+            lr: 0.1,
+            oracle: refine::Oracle::Render,
+            bytes: refine::ByteSource::Est,
+            goal,
+            memo,
+        };
+        let lam = |memo| with(0.01, None, memo);
+        let (mut a, mut b) = (start.clone(), start.clone());
+        let ra = refine::reduce(&ctx, &mut a, &lam(None), None);
+        let rb = refine::reduce(&ctx, &mut b, &lam(Some(&memo)), None);
+        assert_eq!(ctx.svg(&a, 1), ctx.svg(&b, 1));
+        assert_eq!((ra.tried, ra.merged, ra.curved), (rb.tried, rb.merged, rb.curved));
+        assert_eq!(memo.counts().0, 0);
+        for threads in [0, 2] {
+            let mut g = start.clone();
+            refine::lend_threads(threads);
+            let rg = refine::reduce(&ctx, &mut g, &with(0.0, Some(check), Some(&memo)), None);
+            refine::lend_threads(-threads);
+            assert_eq!(ctx.svg(&g, 1), ctx.svg(&m, 1));
+            assert_eq!((rg.tried, rg.strokes), (rs.tried, rs.strokes));
+        }
+        // 2 回目の目標モードは、すべて覚えた結果を使う
+        let (hits, n) = memo.counts();
+        assert!(hits >= rs.tried as usize && n > 0, "{hits} {n}");
     }
 
     /// 既にあるモデルは --force が無ければ上書きしない。書き出しは置き換えで、一時ファイルを残さない

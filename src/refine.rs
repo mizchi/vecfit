@@ -1247,6 +1247,226 @@ pub struct ReduceOpts<'a> {
     /// 目標モード。あれば J の代わりに「目標を満たしたままバイト数が減るか」で採否を決める (λ は使わない)。
     /// 描画で確かめるので、trust でも描画する
     pub goal: Option<GoalCheck<'a>>,
+    /// 候補の試行の結果を覚える所 (TrialMemo)。同じ画像・同じ目標で簡約を何度も行うときに共有する
+    pub memo: Option<&'a TrialMemo>,
+}
+
+/// 候補の試行 (候補を当てて局所最適化し、描画で誤差・バイト数・目標の指標を測る) の結果を、
+/// (試す前のモデル, 候補, 局所最適化の反復数と学習率) ごとに覚えるもの。
+/// 試行はこれらだけで決まる (J は λ によるので、SSE とバイト数から計算し直す) ので、同じ出発点からの別の簡約
+/// (λ の違い、目標モード、予測で候補を絞るもの) が、モデルが食い違うまで同じ組を試すなら、覚えた結果を使える。
+/// 1 つの Ctx と 1 つの目標 (GoalCheck) にだけ使うこと (目標の指標はそれで測ったもの)
+#[derive(Default)]
+pub struct TrialMemo {
+    map: std::sync::Mutex<(usize, MemoMap)>,
+    /// 覚えた結果を使った回数
+    hits: std::sync::atomic::AtomicUsize,
+}
+/// 試す前のモデル (Model::fingerprint) → 試行の鍵 → 結果
+type MemoMap = std::collections::HashMap<String, std::collections::HashMap<TrialKey, Tried>>;
+/// (レイヤ, 図形, 種類, 局所最適化の反復数, 学習率のビット)
+type TrialKey = (usize, usize, Cand, usize, u64);
+/// 試行の後のモデル (試す前のモデルとの違い)、SSE、バイト数、目標の指標 (測っていれば)
+#[derive(Clone)]
+struct Tried {
+    model: Stored,
+    sse: f64,
+    bytes: usize,
+    metrics: Option<crate::eval::Metrics>,
+}
+/// 覚える試行の数の上限 (超えたら覚えない)
+const MEMO_MAX: usize = 20000;
+
+/// 試行の後のモデルを、試す前のモデルとの違い (変わった図形・線・成分) だけで覚えたもの。
+/// 線の多い画像では、モデルを丸ごと覚えるとメモリを食う (試行は 1 つの部分を変えるだけ)
+#[derive(Clone)]
+enum Stored {
+    /// レイヤの数が違うとき
+    Full(Model),
+    Diff {
+        colors: Vec<[u8; 3]>,
+        items: Vec<Item>,
+    },
+}
+/// 変わった要素 (レイヤ, 番号, 値)、または要素の数が違うレイヤの丸ごと
+#[derive(Clone)]
+enum Item {
+    Shape(usize, usize, MShape),
+    Stroke(usize, usize, Stroke),
+    Group(usize, usize, Group),
+    Shapes(usize, Vec<MShape>),
+    Strokes(usize, Vec<Stroke>),
+    Groups(usize, Vec<Group>),
+}
+
+/// f64 をビットで比べる同値 (0.0 と -0.0 も区別する。PartialEq では同じになる)。覚えた試行の違いを取るため
+trait SameBits {
+    fn same_bits(&self, o: &Self) -> bool;
+}
+impl SameBits for f64 {
+    fn same_bits(&self, o: &Self) -> bool {
+        self.to_bits() == o.to_bits()
+    }
+}
+impl SameBits for usize {
+    fn same_bits(&self, o: &Self) -> bool {
+        self == o
+    }
+}
+impl SameBits for bool {
+    fn same_bits(&self, o: &Self) -> bool {
+        self == o
+    }
+}
+impl SameBits for P {
+    fn same_bits(&self, o: &Self) -> bool {
+        self.x.same_bits(&o.x) && self.y.same_bits(&o.y)
+    }
+}
+impl<T: SameBits> SameBits for [T] {
+    fn same_bits(&self, o: &Self) -> bool {
+        self.len() == o.len() && self.iter().zip(o).all(|(a, b)| a.same_bits(b))
+    }
+}
+impl<T: SameBits> SameBits for Vec<T> {
+    fn same_bits(&self, o: &Self) -> bool {
+        self[..].same_bits(&o[..])
+    }
+}
+impl<T: SameBits, const N: usize> SameBits for [T; N] {
+    fn same_bits(&self, o: &Self) -> bool {
+        self[..].same_bits(&o[..])
+    }
+}
+impl SameBits for Seg {
+    fn same_bits(&self, o: &Self) -> bool {
+        match (self, o) {
+            (Seg::Line(a), Seg::Line(b)) => a.same_bits(b),
+            (Seg::Quad(a, b), Seg::Quad(c, d)) => a.same_bits(c) && b.same_bits(d),
+            (Seg::Cubic(a, b, c), Seg::Cubic(d, e, f)) => a.same_bits(d) && b.same_bits(e) && c.same_bits(f),
+            _ => false,
+        }
+    }
+}
+impl SameBits for Shape {
+    fn same_bits(&self, o: &Self) -> bool {
+        match (self, o) {
+            (Shape::Ellipse { c, rx, ry, rot, sweep }, Shape::Ellipse { c: c2, rx: rx2, ry: ry2, rot: rot2, sweep: sw2 }) => {
+                c.same_bits(c2) && rx.same_bits(rx2) && ry.same_bits(ry2) && rot.same_bits(rot2) && sweep == sw2
+            }
+            (Shape::Path { start, segs }, Shape::Path { start: s2, segs: g2 }) => start.same_bits(s2) && segs.same_bits(g2),
+            _ => false,
+        }
+    }
+}
+impl SameBits for MSeg {
+    fn same_bits(&self, o: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(o) && self.idx() == o.idx()
+    }
+}
+impl SameBits for MShape {
+    fn same_bits(&self, o: &Self) -> bool {
+        match (self, o) {
+            (MShape::Path { pts, segs }, MShape::Path { pts: p2, segs: s2 }) => pts.same_bits(p2) && segs.same_bits(s2),
+            (MShape::Ellipse { v, sweep }, MShape::Ellipse { v: v2, sweep: sw2 }) => v.same_bits(v2) && sweep == sw2,
+            _ => false,
+        }
+    }
+}
+impl SameBits for Stroke {
+    fn same_bits(&self, o: &Self) -> bool {
+        self.start.same_bits(&o.start) && self.segs.same_bits(&o.segs) && self.width.same_bits(&o.width) && self.closed == o.closed
+    }
+}
+impl SameBits for Group {
+    fn same_bits(&self, o: &Self) -> bool {
+        self.strokes.same_bits(&o.strokes) && self.patches.same_bits(&o.patches) && self.fill.same_bits(&o.fill)
+    }
+}
+
+impl Stored {
+    /// after を before との違いで表す。要素は f64 のビットまで比べる (SameBits)
+    fn diff(before: &Model, after: &Model) -> Stored {
+        let n = before.colors.len();
+        if [after.colors.len(), before.shapes.len(), after.shapes.len(), before.strokes.len(), after.strokes.len()]
+            .iter()
+            .chain([before.groups.len(), after.groups.len()].iter())
+            .any(|&k| k != n)
+        {
+            return Stored::Full(after.clone());
+        }
+        fn vec<T: Clone + SameBits>(
+            li: usize,
+            a: &[T],
+            b: &[T],
+            one: fn(usize, usize, T) -> Item,
+            all: fn(usize, Vec<T>) -> Item,
+            out: &mut Vec<Item>,
+        ) {
+            if a.len() != b.len() {
+                out.push(all(li, b.to_vec()));
+                return;
+            }
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                if !x.same_bits(y) {
+                    out.push(one(li, i, y.clone()));
+                }
+            }
+        }
+        let mut items = Vec::new();
+        for li in 0..n {
+            vec(li, &before.shapes[li], &after.shapes[li], Item::Shape, Item::Shapes, &mut items);
+            vec(li, &before.strokes[li], &after.strokes[li], Item::Stroke, Item::Strokes, &mut items);
+            vec(li, &before.groups[li], &after.groups[li], Item::Group, Item::Groups, &mut items);
+        }
+        Stored::Diff { colors: after.colors.clone(), items }
+    }
+    /// before に違いを当てて、覚えたモデルに戻す
+    fn restore(&self, before: &Model) -> Model {
+        let (colors, items) = match self {
+            Stored::Full(m) => return m.clone(),
+            Stored::Diff { colors, items } => (colors, items),
+        };
+        let mut m = before.clone();
+        m.colors.clone_from(colors);
+        for it in items {
+            match it {
+                Item::Shape(li, i, v) => m.shapes[*li][*i] = v.clone(),
+                Item::Stroke(li, i, v) => m.strokes[*li][*i] = v.clone(),
+                Item::Group(li, i, v) => m.groups[*li][*i] = v.clone(),
+                Item::Shapes(li, v) => m.shapes[*li].clone_from(v),
+                Item::Strokes(li, v) => m.strokes[*li].clone_from(v),
+                Item::Groups(li, v) => m.groups[*li].clone_from(v),
+            }
+        }
+        m
+    }
+}
+
+impl TrialMemo {
+    fn get(&self, fp: &str, key: &TrialKey) -> Option<Tried> {
+        let hit = self.map.lock().unwrap().1.get(fp).and_then(|m| m.get(key)).cloned();
+        if hit.is_some() {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        hit
+    }
+    /// 覚えた結果を使った回数と、覚えている試行の数
+    #[cfg(test)]
+    pub fn counts(&self) -> (usize, usize) {
+        (self.hits.load(std::sync::atomic::Ordering::Relaxed), self.map.lock().unwrap().0)
+    }
+    fn put(&self, fp: &str, key: TrialKey, t: Tried) {
+        let mut g = self.map.lock().unwrap();
+        let (n, map) = &mut *g;
+        let e = map.entry(fp.to_string()).or_default();
+        if !e.contains_key(&key) && *n >= MEMO_MAX {
+            return;
+        }
+        if e.insert(key, t).is_none() {
+            *n += 1;
+        }
+    }
 }
 
 /// 目標モードで使う、正解の画素・色ラベル用の代表色・目標
@@ -1418,7 +1638,7 @@ pub const FEATURE_NAMES: [&str; 13] = [
     "ln_area",
 ];
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Cand {
     /// セグメント j-1 と j を 1 本に統合
     Merge(usize),
@@ -1877,6 +2097,10 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
     let debug = std::env::var("VECFIT_DEBUG_REDUCE").is_ok();
     // 学習データ用: 図形ごとの「今の形を丸めたとき」の (SSE, bytes)。採用でモデルが変わったら捨てる
     let mut rnd_base: std::collections::HashMap<(usize, usize), (f64, usize)> = std::collections::HashMap::new();
+    // 試行の結果を覚える所。trust で目標もなければ、描画で測らずに採る候補があるので使わない
+    let memo = o.memo.filter(|_| !(matches!(o.oracle, Oracle::Trust(_)) && o.goal.is_none()));
+    // 試行の結果を覚えるときの、今のモデルの鍵 (モデルが変わったら作り直す)
+    let mut fp = memo.map(|_| m.fingerprint());
     for round in 0..20 {
         // 候補: (優先度, レイヤ, 図形, 種類)。優先度が小さいものから試す
         let mut cand: Vec<(f64, usize, usize, Cand)> = Vec::new();
@@ -2027,8 +2251,22 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
                 }
                 batch.push((k - 1, part, apply(m, li, si, kind), predicted));
             }
+            // 覚えた試行の結果があれば使う (試した後のモデルに置き換える)。残りだけを試す
+            let tkey = |ci: usize| {
+                let (_, li, si, kind) = cand[ci];
+                (li, si, kind, o.local_iters, o.lr.to_bits())
+            };
+            let hits: Vec<Option<Tried>> = batch
+                .iter_mut()
+                .map(|(ci, _, trial, _)| {
+                    let (Some(memo), Some(fp), Some(t)) = (memo, &fp, trial.as_mut()) else { return None };
+                    let hit = memo.get(fp, &tkey(*ci))?;
+                    *t = hit.model.restore(m);
+                    Some(hit)
+                })
+                .collect();
             // 使わない分はすぐ返す
-            let used = batch.iter().filter(|b| b.2.is_some()).count().saturating_sub(1).min(extra);
+            let used = batch.iter().zip(&hits).filter(|(b, h)| b.2.is_some() && h.is_none()).count().saturating_sub(1).min(extra);
             lend_threads((extra - used) as isize);
             if batch.is_empty() {
                 break;
@@ -2054,21 +2292,67 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
                 };
                 Some((j_new, sse_new, bytes_new, m_new))
             };
+            // 覚えた結果から、measure と同じ値を作る。目標の指標が要るのに覚えていなければ、描き直して測る (覚え直す)
+            let recall = |trial: &Model, ci: usize, hit: &Tried| {
+                let (sse_new, bytes_new) = (hit.sse, hit.bytes);
+                let j_new = sse_new + o.lambda * bytes_new as f64;
+                let m_new = match &o.goal {
+                    Some(g) if want_log || excess_cur > 0.0 || bytes_new < bytes_cur => Some(match &hit.metrics {
+                        Some(mt) => mt.clone(),
+                        None => {
+                            let (_, _, _, out) = ctx.objective_out(trial, o.lambda);
+                            let mt = g.measure_out(ctx, &out);
+                            if let (Some(memo), Some(fp)) = (memo, &fp) {
+                                memo.put(fp, tkey(ci), Tried { metrics: Some(mt.clone()), ..hit.clone() });
+                            }
+                            mt
+                        }
+                    }),
+                    _ => None,
+                };
+                Some((j_new, sse_new, bytes_new, m_new))
+            };
             let results: Vec<Option<_>> = if used > 0 {
                 let (measure, cand) = (&measure, &cand);
                 std::thread::scope(|sc| {
                     let hs: Vec<_> = batch
                         .iter_mut()
-                        .map(|(ci, part, trial, _)| {
+                        .zip(&hits)
+                        .map(|((ci, part, trial, _), hit)| {
                             let (kind, part) = (cand[*ci].3, *part);
-                            sc.spawn(move || trial.as_mut().and_then(|t| measure(t, kind, part)))
+                            let run = hit.is_none();
+                            sc.spawn(move || if run { trial.as_mut().and_then(|t| measure(t, kind, part)) } else { None })
                         })
                         .collect();
                     hs.into_iter().map(|h| h.join().unwrap()).collect()
                 })
             } else {
-                batch.iter_mut().map(|(ci, part, trial, _)| trial.as_mut().and_then(|t| measure(t, cand[*ci].3, *part))).collect()
+                batch
+                    .iter_mut()
+                    .zip(&hits)
+                    .map(|((ci, part, trial, _), hit)| match hit {
+                        Some(_) => None,
+                        None => trial.as_mut().and_then(|t| measure(t, cand[*ci].3, *part)),
+                    })
+                    .collect()
             };
+            // 試したものは覚え、覚えていたものは覚えた値から作る
+            let results: Vec<Option<_>> = batch
+                .iter()
+                .zip(hits)
+                .zip(results)
+                .map(|(((ci, _, trial, _), hit), res)| match (hit, trial) {
+                    (Some(hit), Some(t)) => recall(t, *ci, &hit),
+                    (None, Some(t)) => {
+                        if let (Some(memo), Some(fp), Some((_, sse, bytes, mt))) = (memo, &fp, &res) {
+                            let model = Stored::diff(m, t);
+                            memo.put(fp, tkey(*ci), Tried { model, sse: *sse, bytes: *bytes, metrics: mt.clone() });
+                        }
+                        res
+                    }
+                    _ => res,
+                })
+                .collect();
             lend_threads(used as isize);
             next = k;
             for ((ci, part, trial, predicted), res) in batch.into_iter().zip(results) {
@@ -2142,6 +2426,7 @@ fn reduce_inner(ctx: &Ctx, m: &mut Model, o: &ReduceOpts, mut log: Option<&mut V
                     }
                 };
                 *m = trial;
+                fp = memo.map(|_| m.fingerprint());
                 rnd_base.clear();
                 match measured {
                     // 測った値をそのまま引き継ぐ (同じモデルを描き直さない)
@@ -2387,6 +2672,37 @@ mod tests {
         assert_eq!(r.groups[0][1].patches, vec![1]);
     }
 
+    /// 試行の後のモデルを違いで覚えて戻すと、同じモデル (fingerprint) になる。
+    /// 要素の値 (0.0 と -0.0 も)、要素の数、レイヤの数が変わるとき
+    #[test]
+    fn stored_diff_restores_model() {
+        let line = |x: f64| Stroke { start: p(x, 0.0), segs: vec![Seg::Line(p(x, 9.0))], width: 2.0, closed: false };
+        let ell = |c: f64| MShape::Ellipse { v: [c, c, 1.0, 1.0, 0.0], sweep: true };
+        let m = Model {
+            colors: vec![[0, 0, 0], [9, 9, 9]],
+            shapes: vec![vec![ell(1.0), ell(2.0)], vec![ell(0.0)]],
+            strokes: vec![vec![line(0.0), line(1.0)], vec![]],
+            groups: vec![vec![Group { strokes: vec![0], patches: vec![1], fill: vec![] }], vec![]],
+        };
+        let mut a = m.clone();
+        a.shapes[1][0] = ell(-0.0);
+        a.strokes[0][1].width = 2.5;
+        let mut b = m.clone();
+        b.shapes[0].remove(0);
+        b.groups[0].clear();
+        let mut c = m.clone();
+        c.colors.push([1, 2, 3]);
+        c.shapes.push(vec![]);
+        c.strokes.push(vec![line(4.0)]);
+        c.groups.push(vec![]);
+        for t in [&m, &a, &b, &c] {
+            let st = Stored::diff(&m, t);
+            assert_eq!(st.restore(&m).fingerprint(), t.fingerprint());
+        }
+        assert!(matches!(Stored::diff(&m, &a), Stored::Diff { ref items, .. } if items.len() == 2));
+        assert!(matches!(Stored::diff(&m, &c), Stored::Full(_)));
+    }
+
     /// 閉じた線は、制御点を置き直しても始点と終点が 1 点のまま (開いた線はそのまま置く)
     #[test]
     fn closed_stroke_keeps_start_and_end_together() {
@@ -2567,7 +2883,16 @@ mod tests {
         assert!(!Cand::Remove.optimized(30));
         assert!(!Cand::Merge(0).optimized(0));
         // 最適化しない候補は、指定によらず見積もりを使う
-        let opts = |bytes| ReduceOpts { lambda: 0.1, local_iters: 30, max_dev: 4.0, lr: 0.1, oracle: Oracle::Render, bytes, goal: None };
+        let opts = |bytes| ReduceOpts {
+            lambda: 0.1,
+            local_iters: 30,
+            max_dev: 4.0,
+            lr: 0.1,
+            oracle: Oracle::Render,
+            bytes,
+            goal: None,
+            memo: None,
+        };
         assert_eq!(Cand::Merge(0).source(&opts(ByteSource::Rnd)), ByteSource::Rnd);
         assert_eq!(Cand::Round.source(&opts(ByteSource::Rnd)), ByteSource::Est);
         assert_eq!(Cand::Remove.source(&opts(ByteSource::Pred)), ByteSource::Est);
