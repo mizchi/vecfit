@@ -3,6 +3,7 @@
 use super::jpeg;
 use super::measure::{self, contrast};
 use super::model::{self, Grid};
+use super::palette;
 use super::segment::{Class, segment, segment_restored};
 use super::vit::Vit;
 
@@ -895,17 +896,13 @@ fn smooth_photo_parts_are_not_graphic_after_restoration() {
 /// 戻した絵からベクタにすると、JPEG の荒れの分の形が減る。色の差は、読んだ画素との差のまま
 #[test]
 fn restored_jpeg_is_vectorized_with_fewer_segments() {
+    // 近い色の帯を並べた絵。荒れると、隣の帯の色とみなされる画素が出る
     let mut art = vec![[250, 240, 220]; W * H];
-    fill(
-        &mut art,
-        [40, 30, 280, 210],
-        |x, y| if (x as f64 - 160.0).hypot(y as f64 - 120.0) < 70.0 { [200, 40, 60] } else { [30, 90, 150] },
-    );
-    letters(&mut art, 60, 50, 12, [250, 240, 220]);
+    fill(&mut art, [40, 30, 280, 210], |x, y| [[226, 214, 196], [238, 227, 208], [214, 202, 184]][(x + y / 2) / 20 % 3]);
     let (file, noisy) = to_jpeg(&art, 60);
     let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
     let s = segment(&art, W, H);
-    let [a, b] = [&noisy, &clean].map(|c| measure::measure(&noisy, c, W, H, &s, 6));
+    let [a, b] = [&noisy, &clean].map(|c| measure::measure(&noisy, c, W, H, &s, 16));
     assert!(10 * b.graphic.segments < 7 * a.graphic.segments, "{} {}", a.graphic.segments, b.graphic.segments);
     let de =
         |r: &measure::Report| crate::eval::de_map(&art, &crate::render(&r.svg, W as u32, H as u32)).iter().sum::<f64>() / (W * H) as f64;
@@ -1048,5 +1045,50 @@ fn erosion_matches_brute_force() {
             (0..w * h).filter(near).map(|j| v[j]).fold(f32::INFINITY, f32::min)
         };
         assert_eq!(super::text::erode(&v, w, r), (0..w * h).map(least).collect::<Vec<_>>(), "{r}");
+    }
+}
+
+/// 色を選ぶ。周りと同じ色かは、3×3 の近傍で見る
+fn choose(px: &Px, k: usize) -> Vec<[u8; 3]> {
+    let still: Vec<bool> = super::flat::range3(px, W, H).iter().map(|r| *r <= super::flat::TAU).collect();
+    palette::choose(px, &still, k).1
+}
+
+/// 塗りの色が、縁のにじみに引かれずに、そのままの色で選ばれる。小さくてもはっきり違う色と、近くても広い色は残り、ほとんど同じ色は 1 つにまとまる
+#[test]
+fn palette_is_the_colors_of_the_fills() {
+    let mut px = vec![[255; 3]; W * H];
+    fill(&mut px, [0, 0, W, 60], |x, _| [255 - (x % 5) as u8; 3]);
+    let fills = [
+        ([20, 80, 150, 200], [30, 90, 150]),
+        ([170, 80, 290, 200], [214, 196, 198]),
+        ([60, 206, 300, 236], [248, 245, 238]),
+        ([20, 210, 40, 230], [198, 204, 198]),
+    ];
+    for (at, c) in fills {
+        fill(&mut px, at, |x, y| {
+            let rim = x == at[0] || y == at[1] || x + 1 == at[2] || y + 1 == at[3];
+            if rim { c.map(|v: u8| v / 2 + 127) } else { c }
+        });
+    }
+    // 広い順に並ぶ
+    assert_eq!(choose(&px, 16), [[255; 3], fills[0].1, fills[1].1, fills[2].1, fills[3].1]);
+    assert_eq!(choose(&px, 2).len(), 2);
+}
+
+/// 画素の色がわずかに違っても、同じ色が選ばれる
+#[test]
+fn palette_does_not_change_with_small_differences() {
+    let mut px = hatched();
+    fill(&mut px, [0, 0, W, 90], |x, y| [240 - (x / 8) as u8, 200, 120 + (y / 2) as u8]);
+    fill(&mut px, [200, 60, 300, 200], |_, _| [250, 246, 240]);
+    let colors = choose(&px, 16);
+    for seed in 0..8 {
+        let mut rng = crate::quantize::Rng(seed);
+        let near: Px = px.iter().map(|c| c.map(|v| if rng.f64() < 0.01 { v ^ 1 } else { v })).collect();
+        let other = choose(&near, 16);
+        // 広さがほとんど同じ色は、順番が入れ替わることがある
+        let found = |c: &[u8; 3]| other.iter().any(|o| super::flat::cdiff(*c, *o) <= 1);
+        assert!(colors.len() == other.len() && colors.iter().all(found), "{colors:?} {other:?}");
     }
 }
