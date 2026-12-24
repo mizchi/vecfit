@@ -65,6 +65,10 @@ enum Cmd {
         /// 写真から取り出した線画のように、刈り込んだ短いひげが多い線で効く
         #[arg(long)]
         partial: bool,
+        /// --strokes の採否の判定を緩め、先の細い線や、太さがそろわない線も線にする。
+        /// 元の形をなぞるのではなく、中心線だけを使いたいとき (絵の輪郭線をドット絵に描き直すなど) に使う
+        #[arg(long, requires = "strokes")]
+        loose: bool,
         /// 微分可能レンダリングによる仕上げの反復回数 (0 で無効)
         #[arg(long, default_value_t = 0)]
         refine: usize,
@@ -801,6 +805,7 @@ fn main() {
             no_dilate,
             strokes,
             partial,
+            loose,
             refine,
             lr,
             lambda,
@@ -854,7 +859,8 @@ fn main() {
                 let prm = Params { tol: t, corner_deg: corner };
                 let mut st = Stats::default();
                 // 線と塗りの残りに分けるのは、成分ごと塗りに戻すのと比べる目標モードと、--partial のとき
-                let so = stroke::StrokeOpts { partial: goal || partial, ..Default::default() };
+                let so = if loose { stroke::StrokeOpts::loose() } else { Default::default() };
+                let so = stroke::StrokeOpts { partial: goal || partial, ..so };
                 let lo = LayerOpts { min_area, dilate: !no_dilate, strokes: strokes.then_some(so) };
                 let mut layers = build_layers(&q, w, h, &prm, &lo, &mut st);
                 let row = |label: &str, layers: &[Layer]| {
