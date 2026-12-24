@@ -1074,6 +1074,10 @@ fn palette_is_the_colors_of_the_fills() {
     // 広い順に並ぶ
     assert_eq!(choose(&px, 16), [[255; 3], fills[0].1, fills[1].1, fills[2].1, fills[3].1]);
     assert_eq!(choose(&px, 2).len(), 2);
+    // 候補を作る升 (Lab で 1 辺 6) が同じでも、はっきり違う色は分かれる
+    let mut px = vec![[72, 161, 122]; W * H];
+    fill(&mut px, [100, 100, 120, 120], |_, _| [77, 178, 126]);
+    assert_eq!(choose(&px, 16), [[72, 161, 122], [77, 178, 126]]);
 }
 
 /// 画素の色がわずかに違っても、同じ色が選ばれる

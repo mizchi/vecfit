@@ -77,21 +77,20 @@ pub fn choose(px: &[[u8; 3]], still: &[bool], k: usize) -> (Vec<u8>, Vec<[u8; 3]
 
     let mut cells: BTreeMap<[i32; 3], Vec<(Lab, f64)>> = BTreeMap::new();
     points.iter().for_each(|p| cells.entry(p.0.map(|v| (v / CELL).floor() as i32)).or_default().push(*p));
-    let mut cells: Vec<(f64, Lab)> = cells.values().map(|m| (m.iter().map(|p| p.1).sum(), mean(m))).collect();
-    cells.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut cells: Vec<(Lab, f64)> = cells.values().map(|m| (mean(m), m.iter().map(|p| p.1).sum())).collect();
+    cells.sort_by(|a, b| b.1.total_cmp(&a.1));
     cells.truncate(CELLS);
 
     let mut colors = vec![mean(&points)];
     while colors.len() < k {
         let now: Vec<f64> = points.iter().map(|p| nearest(&p.0, &colors).1).collect();
         let gain = |c: &Lab| points.iter().zip(&now).map(|((p, w), now)| w * (now - d2(p, c)).max(0.0)).sum::<f64>();
-        // 一番効果の大きい色。その効果が足りなければ、はっきり別の色だけから選び直す
-        let gains: Vec<f64> = cells.iter().map(|c| gain(&c.1)).collect();
-        let best =
-            |on: &dyn Fn(usize) -> bool| (0..cells.len()).filter(|&i| on(i)).max_by(|&a, &b| gains[a].total_cmp(&gains[b]).then(b.cmp(&a)));
-        let spot = |i: usize| cells[i].0 >= SPOT && nearest(&cells[i].1, &colors).1 >= FAR * FAR;
-        let Some(next) = best(&|i| gains[i] > GAIN * total).or_else(|| best(&spot)) else { break };
-        colors.push(cells[next].1);
+        let best = |m: &mut dyn Iterator<Item = &(Lab, f64)>| m.map(|c| (gain(&c.0), c.0)).reduce(|a, b| if b.0 > a.0 { b } else { a });
+        // 一番効果の大きい色。その効果が足りなければ、はっきり別の色だけから選び直す。同じ升に別の色が入ることもあるので、元の色からも探す
+        let spot = |c: &&(Lab, f64)| c.1 >= SPOT && nearest(&c.0, &colors).1 >= FAR * FAR;
+        let next = best(&mut cells.iter()).filter(|c| c.0 > GAIN * total);
+        let Some((_, next)) = next.or_else(|| best(&mut cells.iter().chain(&points).filter(spot))) else { break };
+        colors.push(next);
         adjust(&points, &mut colors, 5);
     }
     adjust(&points, &mut colors, 30);
