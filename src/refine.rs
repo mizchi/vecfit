@@ -1320,7 +1320,8 @@ impl SameBits for bool {
 }
 impl SameBits for P {
     fn same_bits(&self, o: &Self) -> bool {
-        self.x.same_bits(&o.x) && self.y.same_bits(&o.y)
+        let P { x, y } = self;
+        x.same_bits(&o.x) && y.same_bits(&o.y)
     }
 }
 impl<T: SameBits> SameBits for [T] {
@@ -1375,18 +1376,23 @@ impl SameBits for MShape {
 }
 impl SameBits for Stroke {
     fn same_bits(&self, o: &Self) -> bool {
-        self.start.same_bits(&o.start) && self.segs.same_bits(&o.segs) && self.width.same_bits(&o.width) && self.closed == o.closed
+        // 欄を並べて受けるのは、欄が増えたときに比べ忘れないため (増えると通らない)
+        let Stroke { start, segs, width, closed } = self;
+        start.same_bits(&o.start) && segs.same_bits(&o.segs) && width.same_bits(&o.width) && *closed == o.closed
     }
 }
 impl SameBits for Group {
     fn same_bits(&self, o: &Self) -> bool {
-        self.strokes.same_bits(&o.strokes) && self.patches.same_bits(&o.patches) && self.fill.same_bits(&o.fill)
+        let Group { strokes, patches, fill } = self;
+        strokes.same_bits(&o.strokes) && patches.same_bits(&o.patches) && fill.same_bits(&o.fill)
     }
 }
 
 impl Stored {
     /// after を before との違いで表す。要素は f64 のビットまで比べる (SameBits)
     fn diff(before: &Model, after: &Model) -> Stored {
+        // Model の欄が増えたら、ここと restore で扱う (増えると通らない)
+        let Model { colors: _, shapes: _, strokes: _, groups: _ } = after;
         let n = before.colors.len();
         if [after.colors.len(), before.shapes.len(), after.shapes.len(), before.strokes.len(), after.strokes.len()]
             .iter()
