@@ -7,6 +7,7 @@
 
 use super::flat;
 use super::palette;
+use super::ramp::{self, Ramp};
 use super::segment::{Class, Segmented};
 use super::text::{self, Line};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,8 @@ use std::path::{Path, PathBuf};
 const REGION_MIN: usize = 900;
 /// 行ごとの文字の色のうち、同じ色とみなす差の上限 (アンチエイリアスと圧縮で、同じ色でも少しずれる)
 const TEXT_SAME: i32 = 32;
+/// 勾配の縁のにじみとみなす幅 [px]
+const RIM: usize = 3;
 
 pub struct Region {
     pub bbox: [usize; 4],
@@ -40,8 +43,8 @@ pub struct Report {
     pub plain: Vec<([u8; 3], [usize; 2])>,
     pub photos: Vec<Region>,
     pub lines: Vec<Line>,
-    /// ベクタ化した図形の色と画素数 (多い順)。図形寄りとみた無地も含む
-    pub colors: Vec<([u8; 3], usize)>,
+    /// ベクタ化した図形の色と画素数 (多い順) と、勾配なら止め点の色。図形寄りとみた無地も含む
+    pub colors: Vec<([u8; 3], usize, Vec<[u8; 3]>)>,
     pub graphic: Cost,
     pub text: Cost,
     /// ベクタ化した所の、元の画像との色の差 (ΔE00) の平均。写真に接する画素は除く。写真しか無ければ None
@@ -92,15 +95,82 @@ pub fn measure(px: &[[u8; 3]], clean: &[[u8; 3]], w: usize, h: usize, s: &Segmen
 }
 
 struct Vectorized {
-    colors: Vec<([u8; 3], usize)>,
+    colors: Vec<([u8; 3], usize, Vec<[u8; 3]>)>,
     graphic: Cost,
     text: Cost,
     de: Option<f64>,
     svg: String,
 }
 
-/// 図形は k-means で、文字は行ごとの色 (文字と縁取り) で量子化し、1 つの重ね順にしてベクタ化する。
-/// 小さい文字を k-means で分けると、筆画がにじみの色ごとに割れて切れ切れになる。
+/// 図形の塗り
+enum Paint {
+    Solid([u8; 3]),
+    /// 勾配と、その代表の色
+    Ramp(Ramp, [u8; 3]),
+}
+
+impl Paint {
+    fn main(&self) -> [u8; 3] {
+        match self {
+            Paint::Solid(c) | Paint::Ramp(_, c) => *c,
+        }
+    }
+
+    /// 画素 i での色
+    fn at(&self, i: usize, w: usize) -> [u8; 3] {
+        match self {
+            Paint::Solid(c) => *c,
+            Paint::Ramp(r, _) => r.color(i, w),
+        }
+    }
+}
+
+/// 図形の画素 m の塗りを決める。勾配を先に取り出し、残りの色を選ぶ。返り値は、画素と塗りの番号、塗り (広い順)
+fn paints(px: &[[u8; 3]], m: &[usize], w: usize, h: usize, k: usize) -> (Vec<(usize, u8)>, Vec<Paint>) {
+    const NONE: usize = usize::MAX;
+    let mut on = vec![false; w * h];
+    m.iter().for_each(|&i| on[i] = true);
+    let ramps = ramp::find(px, &on, w, h);
+    let n = ramps.len();
+    let mut inside = vec![NONE; w * h];
+    let mut all = Vec::new();
+    for (k, (r, part)) in ramps.into_iter().enumerate() {
+        part.iter().for_each(|&i| inside[i] = k);
+        let main = text::median_color(px, &part);
+        all.push(Paint::Ramp(r, main));
+    }
+    // 近く (縁) にある勾配のうち、画素の色に一番近いものと、色の差
+    let rim = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        let rows = (y.saturating_sub(RIM)..=(y + RIM).min(h - 1)).map(|y| y * w);
+        let near = rows.flat_map(|r| &inside[r + x.saturating_sub(RIM)..=r + (x + RIM).min(w - 1)]);
+        let mut near: Vec<usize> = near.copied().filter(|&r| r != NONE).collect();
+        near.dedup();
+        near.into_iter().map(|r| (flat::cdiff(px[i], all[r].at(i, w)), r)).min()
+    };
+    let mut of = inside.clone();
+    let rest: Vec<usize> = m.iter().copied().filter(|&i| inside[i] == NONE).collect();
+    if !rest.is_empty() {
+        let r3 = flat::range3(px, w, h);
+        let (c, still): (Vec<_>, Vec<_>) = rest.iter().map(|&i| (px[i], r3[i] <= flat::TAU)).unzip();
+        let (label, colors) = palette::choose(&c, &still, m.len() - rest.len(), k);
+        for (&i, l) in rest.iter().zip(label) {
+            // 選んだ色より勾配の色に近い画素は、勾配に入れる
+            of[i] = rim(i).filter(|r| r.0 < flat::cdiff(px[i], colors[l as usize])).map_or(n + l as usize, |r| r.1);
+        }
+        all.extend(colors.into_iter().map(Paint::Solid));
+    }
+    let mut count = vec![0; all.len()];
+    m.iter().for_each(|&i| count[of[i]] += 1);
+    let mut all: Vec<(usize, Paint)> = all.into_iter().enumerate().filter(|(k, _)| count[*k] > 0).collect();
+    all.sort_by_key(|(k, _)| std::cmp::Reverse(count[*k]));
+    let mut rank = vec![0; count.len()];
+    all.iter().enumerate().for_each(|(r, (k, _))| rank[*k] = r as u8);
+    (m.iter().map(|&i| (i, rank[of[i]])).collect(), all.into_iter().map(|p| p.1).collect())
+}
+
+/// 図形は勾配と選んだ色で、文字は行ごとの色 (文字と縁取り) で塗り分け、1 つの重ね順にしてベクタ化する。
+/// 小さい文字を図形と同じように分けると、筆画がにじみの色ごとに割れて切れ切れになる。
 /// 色と形は荒れを戻した絵から取る。荒れたままだと、線や文字の周りのにじみが細かい形になって残る。
 /// 写真は一番下 (ランク 0) の色として扱い、書き出さない。vecfit のレイヤは下の色の上にはみ出さないので、写真の所は透明になる
 fn vectorize(px: &[[u8; 3]], clean: &[[u8; 3]], w: usize, h: usize, s: &Segmented, k: usize) -> Vectorized {
@@ -108,16 +178,11 @@ fn vectorize(px: &[[u8; 3]], clean: &[[u8; 3]], w: usize, h: usize, s: &Segmente
     let pick = |c: Class| (0..w * h).filter(|&i| class[i] == c).collect::<Vec<usize>>();
     let mut palette = vec![text::median_color(clean, &pick(Class::Photo))];
     let mut labels = vec![0u8; w * h];
-    let m = pick(Class::Graphic);
-    if !m.is_empty() {
-        let r3 = flat::range3(clean, w, h);
-        let (px, still): (Vec<_>, Vec<_>) = m.iter().map(|&i| (clean[i], r3[i] <= flat::TAU)).unzip();
-        let (of, colors) = palette::choose(&px, &still, k);
-        for (&i, l) in m.iter().zip(of) {
-            labels[i] = 1 + l;
-        }
-        palette.extend(colors);
+    let (of, paints) = paints(clean, &pick(Class::Graphic), w, h, k);
+    for (i, k) in of {
+        labels[i] = 1 + k;
     }
+    palette.extend(paints.iter().map(Paint::main));
     let last_graphic = palette.len() - 1;
     // 縁取りは文字の下に敷くので、先に並べる
     for c in s.lines.iter().filter_map(|l| l.outline).chain(s.lines.iter().map(|l| l.color)) {
@@ -143,7 +208,11 @@ fn vectorize(px: &[[u8; 3]], clean: &[[u8; 3]], w: usize, h: usize, s: &Segmente
             labels[i] = nearest(clean[i], &|r| own.contains(&Some(r)));
         }
     }
-    crate::layers::cleanup(&mut labels, clean, &palette, w, h, 4.0, 0.6);
+    let color = |l: u8, i: usize| match (l as usize).checked_sub(1).and_then(|k| paints.get(k)) {
+        Some(p) => p.at(i, w),
+        None => palette[l as usize],
+    };
+    crate::layers::cleanup_by(&mut labels, clean, &color, w, h, 4.0, 0.6);
     for (l, _) in labels.iter_mut().zip(class).filter(|(_, c)| **c == Class::Photo) {
         *l = 0;
     }
@@ -161,13 +230,19 @@ fn vectorize(px: &[[u8; 3]], clean: &[[u8; 3]], w: usize, h: usize, s: &Segmente
         let st = crate::count(&layer);
         let path = crate::svg_of(&[crate::layer_paths(&layer[0], 1, 1.0)], w, h);
         // <svg …> と </svg> の間
-        let path = &path[path.find('>').unwrap() + 1..path.len() - "</svg>".len()];
+        let mut path = path[path.find('>').unwrap() + 1..path.len() - "</svg>".len()].to_string();
+        let mut stops = Vec::new();
+        if let Some(Paint::Ramp(r, _)) = paints.get(rank - 1) {
+            stops = r.colors();
+            let id = format!("ramp{rank}");
+            path = r.svg(&id) + &path.replacen(&format!(r#"fill="{}""#, crate::svgout::hex(color)), &format!(r#"fill="url(#{id})""#), 1);
+        }
         cost[g].colors += 1;
         cost[g].segments += st.ellipses + st.lines + st.cubics + st.quads;
         cost[g].bytes += path.len();
-        groups[g] += path;
+        groups[g] += &path;
         if g == 0 {
-            colors.push((color, labels.iter().filter(|&&l| l == rank as u8).count()));
+            colors.push((color, labels.iter().filter(|&&l| l == rank as u8).count(), stops));
         }
     }
     colors.sort_by_key(|c| std::cmp::Reverse(c.1));
@@ -242,7 +317,11 @@ impl Report {
                 self.pct(l.ink.len()),
             )
         });
-        let colors = self.colors.iter().map(|(c, n)| format!(r#"{{"color": "{}", "area_pct": {:.2}}}"#, hex(*c), self.pct(*n)));
+        let colors = self.colors.iter().map(|(c, n, stops)| {
+            let stops: Vec<String> = stops.iter().map(|c| format!("\"{}\"", hex(*c))).collect();
+            let gradient = if stops.is_empty() { String::new() } else { format!(r#", "gradient": [{}]"#, stops.join(", ")) };
+            format!(r#"{{"color": "{}", "area_pct": {:.2}{gradient}}}"#, hex(*c), self.pct(*n))
+        });
         let cost = |c: &Cost| format!(r#"{{"colors": {}, "segments": {}, "bytes": {}}}"#, c.colors, c.segments, c.bytes);
         format!(
             "{{\n  \"width\": {}, \"height\": {},\n  \"area_pct\": {{\"photo\": {p:.2}, \"graphic\": {g:.2}, \"text\": {t:.2}, \"plain\": {plain_pct:.2}}},\n  \"plain\": {},\n  \"photos\": {},\n  \"lines\": {},\n  \"graphic_colors\": {},\n  \"vector\": {{\"graphic\": {}, \"text\": {}, \"delta_e\": {}}}\n}}\n",
