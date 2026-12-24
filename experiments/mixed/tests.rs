@@ -404,6 +404,20 @@ fn steep_translucent_band_is_found() {
     }
 }
 
+/// 画像の端で切れる斜めの広い帯も、不透明な帯で切れていて色をたどるだけでは囲めないときは、向かい合う 2 辺で見つける。
+/// 縁を伸ばした先が画像の外に出る所は、式に合わない所とは数えない
+#[test]
+fn diagonal_band_cut_by_the_image_edge_is_found_by_its_sides() {
+    let inside = |x: usize, y: usize| (190..390).contains(&(x + y));
+    let bar = |x: usize, y: usize| (y as i64 - x as i64 + 20).abs() < 12;
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], vivid);
+    blend(&mut px, 0.85, [20.0, 40.0, 90.0], inside);
+    blend(&mut px, 1.0, [220.0, 60.0, 40.0], |x, y| inside(x, y) && bar(x, y));
+    let v = veil_overlap(&px, |x, y| inside(x, y) && !bar(x, y));
+    assert!(v > 0.9, "{v:.3}");
+}
+
 /// 透ける面が、上に載った不透明な帯で切れていて、色をたどるだけでは囲めなくても、4 辺がそろっていれば見つける
 #[test]
 fn card_split_by_an_opaque_bar_is_found_by_its_sides() {
