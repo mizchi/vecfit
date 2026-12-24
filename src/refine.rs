@@ -42,7 +42,7 @@ pub enum MShape {
     Ellipse { v: [f64; 5], sweep: bool },
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Model {
     pub colors: Vec<[u8; 3]>,
     pub shapes: Vec<Vec<MShape>>,
@@ -160,6 +160,11 @@ impl Model {
             strokes: layers.iter().map(|l| l.strokes.clone()).collect(),
             groups: layers.iter().map(|l| l.groups.clone()).collect(),
         }
+    }
+    /// モデルを決める値をすべて書いた文字列。同じなら、f64 もビットまで同じ
+    /// (Debug の f64 は値を戻せる最短の表記で、0.0 と -0.0 も区別する)
+    pub fn fingerprint(&self) -> String {
+        format!("{self:?}")
     }
     pub fn to_layers(&self) -> Vec<Layer> {
         (0..self.colors.len())
@@ -446,10 +451,11 @@ impl Ctx<'_> {
         let u = &*UNIT;
         pm.data().chunks_exact(4).map(|c| unit_rgb(u, c)).collect()
     }
-    /// render と同じく全体を描いて、矩形 [x0, x1) × [y0, y1) の画素だけを浮動小数にする (ほかは 0)
-    fn render_within(&self, m: &Model, prec: u32, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> Vec<Px> {
+    /// render と同じく全体を描いて、矩形 [x0, x1) × [y0, y1) の画素だけを浮動小数にして img (w×h) に書く。
+    /// 矩形の外は、前に入っていた値のまま (読まないので、0 で埋め直さない)
+    fn render_within(&self, m: &Model, prec: u32, (x0, y0, x1, y1): (usize, usize, usize, usize), img: &mut Vec<Px>) {
         let pm = crate::raster::draw(&self.paths(m, prec), (0, 0, self.w as u32, self.h as u32));
-        let mut img = vec![[0.0; 4]; self.w * self.h];
+        img.resize(self.w * self.h, [0.0; 4]);
         let u = &*UNIT;
         for y in y0..y1 {
             let row = &pm.data()[(y * self.w + x0) * 4..(y * self.w + x1) * 4];
@@ -457,7 +463,6 @@ impl Ctx<'_> {
                 *d = unit_rgb(u, c);
             }
         }
-        img
     }
     /// 矩形 [x0, x1) × [y0, y1) に触れうる図形と線だけのレイヤ。矩形の中の描画は全体と同じになる
     /// (矩形に触れない閉じた輪郭は、矩形の中の巻き数に寄与しない)。図形が多いと、全体を描くより速い
@@ -830,7 +835,8 @@ pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, l
     let (mut mo, mut ve) = (vec![0.0; v.len()], vec![0.0; v.len()]);
     let (b1, b2) = (0.9f64, 0.999f64);
     let mut sse = 0.0;
-    let mut rend = Vec::new();
+    // 一部だけ動かすときの描画の置き場は、スレッドごとに使い回す (全面の大きさを毎回 0 で埋めて作らない)
+    let mut rend = if spans.is_some() { REND.with_borrow_mut(std::mem::take) } else { Vec::new() };
     for it in 0..iters {
         if colors && it % 25 == 0 {
             update_colors(ctx, m);
@@ -846,14 +852,14 @@ pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, l
             )
         });
         match rect {
-            Some(r) if !rend.is_empty() => {
+            Some(r) if it > 0 => {
                 if r.0 < r.2 && r.1 < r.3 {
                     ctx.render_rect(m, 3, r, &mut rend);
                 }
             }
             // 1 回目も、画素は全体を描いたものを使う (矩形だけ描くと少し違う)。ただし SSE を測らないなら、
             // 浮動小数にするのは、勾配が読む矩形の中だけでよい (2 回目からも矩形の外は読まない)
-            Some(r) if !log => rend = ctx.render_within(m, 3, r),
+            Some(r) if !log => ctx.render_within(m, 3, r, &mut rend),
             _ => rend = ctx.render(m, 3),
         }
         if only.is_none() || (log && it + 1 == iters) {
@@ -904,7 +910,15 @@ pub fn optimize(ctx: &Ctx, m: &mut Model, iters: usize, lr: f64, colors: bool, l
     if iters > 0 && only.is_none() {
         m.snap_widths();
     }
+    if spans.is_some() {
+        REND.with_borrow_mut(|r| *r = rend);
+    }
     sse
+}
+
+thread_local! {
+    /// 局所最適化の描画の置き場 (optimize を参照)
+    static REND: std::cell::RefCell<Vec<Px>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 // ------------------------------------------------------------ 簡約 (Optimize & Reduce 風)

@@ -939,9 +939,22 @@ fn main() {
                         starts.push(m);
                         let mut rs = refine::ReduceStats::default();
                         let mut best: Option<((f64, usize), refine::Model)> = None;
+                        // 同じモデルの出発点 (λ で何も減らなかったとき) は、簡約しても同じ結果になるので、前の結果を使う
+                        let mut done: Vec<(String, refine::Model, refine::ReduceStats)> = Vec::new();
                         for mut s in starts {
-                            rs.add(&refine::reduce(&ctx, &mut s, &opts, None));
-                            c.snap_axis(&ctx, &mut s);
+                            let fp = s.fingerprint();
+                            match done.iter().find(|d| d.0 == fp) {
+                                Some((_, r, st)) => {
+                                    s = r.clone();
+                                    rs.add(st);
+                                }
+                                None => {
+                                    let st = refine::reduce(&ctx, &mut s, &opts, None);
+                                    rs.add(&st);
+                                    c.snap_axis(&ctx, &mut s);
+                                    done.push((fp, s.clone(), st));
+                                }
+                            }
                             let k = (c.excess(&ctx, &s), ctx.svg(&s, prec).len());
                             if best.as_ref().is_none_or(|b| k < b.0) {
                                 best = Some((k, s));
@@ -1600,6 +1613,10 @@ fn eval_stages(
         }
         starts.push(mr);
     }
+    // 同じモデルの出発点は、簡約しても同じ結果になるので 1 つにする (λ で何も減らなかったときなど)。
+    // 最も良いものを選ぶときは同じ値なら先のものを採るので、後の重なりを除いても選ぶモデルは変わらない
+    let mut seen = std::collections::HashSet::new();
+    starts.retain(|m| seen.insert(m.fingerprint()));
     // 目標モード: λ の代わりに、目標を満たしたままバイト数を減らす。
     // 目標のモデルがあれば、同じ出発点から予測で候補を絞ったものも並べる
     let key = |m: &refine::Model| (goal.excess(ctx, m), ctx.svg(m, 1).len());
