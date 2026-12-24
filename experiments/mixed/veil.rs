@@ -189,16 +189,19 @@ struct View {
     w: usize,
     h: usize,
     upright: bool,
+    /// v 方向に、そこから 3px の平均
+    mean: Vec<Rgb>,
 }
 
 impl View {
-    /// 線 v のすぐ (上, 下) の色。にじみの 1px (v − 1) は避け、JPEG の荒れをならすために 2〜3px を平均する
+    fn new(px: Vec<[u8; 3]>, w: usize, h: usize, upright: bool) -> View {
+        let near = |i: usize| (0..3).fold([0.0; 3], |a, d| std::array::from_fn(|k| a[k] + px[i + d * w][k] as f64 / 3.0));
+        let mean = (0..w * (h - 2)).map(near).collect();
+        View { px, w, h, upright, mean }
+    }
+    /// 線 v のすぐ (上, 下) の色。にじみの 1px (v − 1) は避け、JPEG の荒れをならすために 3px を平均する
     fn beside(&self, u: usize, v: usize) -> (Rgb, Rgb) {
-        let mean = |r: std::ops::Range<usize>| {
-            let n = r.len() as f64;
-            r.fold([0.0; 3], |a, y| std::array::from_fn(|k| a[k] + self.px[y * self.w + u][k] as f64 / n))
-        };
-        (mean(v - 5..v - 2), mean(v + 2..v + 5))
+        (self.mean[(v - 5) * self.w + u], self.mean[(v + 2) * self.w + u])
     }
 }
 
@@ -217,23 +220,33 @@ enum Mark {
 /// 返り値は、線の (高さ, 傾き) と、縁が続いている範囲
 fn straight(mut mark: Vec<Mark>, w: usize, h: usize, length: f64) -> Vec<(usize, f64, [usize; 2])> {
     let n = (2.0 * TILT as f64 / TILT_STEP) as usize + 1;
-    let shifts: Vec<Vec<i64>> = (0..n).map(|k| (0..w).map(|x| shift(tilt(k), x, w)).collect()).collect();
+    let shifts: Vec<Vec<i64>> = (0..n).map(tilt).map(|t| (0..w).map(|x| shift(t, x, w)).collect()).collect();
     let mut score = vec![0i32; n * h];
-    let add = |score: &mut [i32], x: usize, y: usize, d: i32| {
-        for k in 0..n {
-            let v = y as i64 - shifts[k][x];
-            if v >= 0 && v < h as i64 {
-                score[k * h + v as usize] += d;
+    // 傾きごとに、画素を列の順に数える。続けて触る範囲が狭いので、画素ごとに全部の傾きを数えるより速い
+    let add = |score: &mut [i32], hits: &[[u32; 2]], d: i32| {
+        let columns: Vec<&[[u32; 2]]> = hits.chunk_by(|a, b| a[0] == b[0]).collect();
+        for (score, shifts) in score.chunks_exact_mut(h).zip(&shifts) {
+            for column in &columns {
+                let shift = shifts[column[0][0] as usize];
+                for [_, y] in *column {
+                    if let Some(s) = score.get_mut((*y as i64 - shift) as usize) {
+                        *s += d;
+                    }
+                }
             }
         }
     };
-    for i in (0..w * h).filter(|&i| mark[i] == Mark::Hit) {
-        add(&mut score, i % w, i / w, 1);
-    }
+    let mut hits: Vec<[u32; 2]> = (0..w)
+        .flat_map(|x| (0..h).map(move |y| [x, y]))
+        .filter(|[x, y]| mark[y * w + x] == Mark::Hit)
+        .map(|p| p.map(|v| v as u32))
+        .collect();
+    add(&mut score, &hits, 1);
     let least = length * w.min(h) as f64;
     let mut out = Vec::new();
     for _ in 0..LINES {
-        let (best, s) = score.iter().enumerate().fold((0, -1), |a, (i, &s)| if s > a.1 { (i, s) } else { a });
+        let s = score.iter().fold(0, |a, &s| if s > a { s } else { a });
+        let best = score.iter().position(|v| *v == s).unwrap_or(0);
         if (s as f64) < DENSITY * least {
             break;
         }
@@ -262,15 +275,17 @@ fn straight(mut mark: Vec<Mark>, w: usize, h: usize, length: f64) -> Vec<(usize,
                 out.push((y, tilt(k), [r[0], r[1]]));
             }
         }
+        hits.clear();
         for x in 0..w {
             for q in (v(x) - 3).max(0)..(v(x) + 4).min(h as i64) {
                 let i = q as usize * w + x;
                 if mark[i] == Mark::Hit {
                     mark[i] = Mark::Blank;
-                    add(&mut score, x, q as usize, -1);
+                    hits.push([x as u32, q as u32]);
                 }
             }
         }
+        add(&mut score, &hits, -1);
         // 縁でない画素に数え直されないように消したので、同じ線は二度と選ばれない
         score[best] = 0;
     }
@@ -441,7 +456,7 @@ pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Vec<usize>> {
         return Vec::new();
     }
     let turned = (0..w * h).map(|i| px[(i % h) * w + i / h]).collect();
-    let views = [View { px: px.to_vec(), w, h, upright: false }, View { px: turned, w: h, h: w, upright: true }];
+    let views = [View::new(px.to_vec(), w, h, false), View::new(turned, h, w, true)];
     let mut all: Vec<Cut> = views.iter().flat_map(cuts).collect();
     let weight = |c: &Cut| c.mix.corr * (c.span[1] - c.span[0]) as f64;
     all.sort_by(|a, b| weight(b).total_cmp(&weight(a)));
@@ -506,8 +521,9 @@ fn search(
     mut bounds: Vec<Line>,
     marks: &[[Vec<Mark>; 2]; 2],
 ) -> Option<(Vec<bool>, Vec<usize>)> {
-    let around = |b: &[Line], block: &[usize]| enclose(px, w, h, q, b, marks, block);
-    let mut block = gather(px, w, h, q, &bounds);
+    let made: Vec<bool> = px.iter().map(|c| q.mix.makes(*c)).collect();
+    let around = |b: &[Line], block: &[usize]| enclose(&made, w, h, b, marks, block);
+    let (mut block, mut stops) = gather(&made, w, h, q, &bounds);
     let mut best = around(&bounds, &block)?;
     // 透けて見える模様の縁を、面の辺と取り違えて、面が切れていることがある。面とみなせなければ、辺を 1 本外して囲み直し、
     // みなせるもののうち一番広いものを採る。みなせるなら、ほかの辺も、外しても面とみなせる限り外して広げる。
@@ -515,9 +531,9 @@ fn search(
     // 外しても塊が変わらない辺は、外しても結果は変わらない
     let mut found = best.is_veil(q, false);
     if !found && best.on >= ON_AGAIN {
-        for k in 0..bounds.len() - 1 {
+        for k in (0..bounds.len() - 1).filter(|k| stops[*k]) {
             let rest: Vec<Line> = bounds.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, b)| *b).collect();
-            let wider = gather(px, w, h, q, &rest);
+            let wider = gather(&made, w, h, q, &rest).0;
             if wider.len() <= block.len() || (wider.len() as f64) < BROAD / 2.0 * (w * h) as f64 {
                 continue;
             }
@@ -527,11 +543,14 @@ fn search(
         }
     } else if found {
         for k in (0..bounds.len() - 1).rev() {
+            if !stops[k] {
+                continue;
+            }
             let l = bounds.remove(k);
-            let wider = gather(px, w, h, q, &bounds);
+            let (wider, next) = gather(&made, w, h, q, &bounds);
             let more = wider.len() > block.len();
             match more.then(|| around(&bounds, &wider)).flatten().filter(|r| r.is_veil(q, r.area >= BROAD)) {
-                Some(r) if r.body.len() > best.body.len() => (best, block) = (r, wider),
+                Some(r) if r.body.len() > best.body.len() => (best, block, stops) = (r, wider, next),
                 _ => bounds.insert(k, l),
             }
         }
@@ -656,27 +675,34 @@ fn quad(px: &[[u8; 3]], w: usize, h: usize, q: &Cut, sides: &Sides, views: &[Vie
     (closed && seen as f64 <= TAKEN * area as f64 || sure()).then_some(mask)
 }
 
-/// 縁 q の式で作れる色の画素を、q からつながる所まで集める。同じ式に合うほかの縁は越えない。
-fn gather(px: &[[u8; 3]], w: usize, h: usize, q: &Cut, bounds: &[Line]) -> Vec<usize> {
-    let fits = |i: usize| q.mix.makes(px[i]);
+/// 縁の内側から、辺を越えずに、式で作れる色の画素を集める。
+/// 2 つめの返り値は、辺ごとに、その 1 本だけに止められた画素があったか。無い辺は、外しても集まるものは変わらない
+fn gather(made: &[bool], w: usize, h: usize, q: &Cut, bounds: &[Line]) -> (Vec<usize>, Vec<bool>) {
     let seeds: Vec<usize> = (q.span[0]..=q.span[1]).map(|u| q.line.seed(u, w)).collect();
-    let open: Vec<bool> = (0..w * h).map(|i| fits(i) && bounds.iter().all(|b| b.holds(i, w))).collect();
+    let mut stops = vec![false; bounds.len()];
+    let mut open = |i: usize| {
+        let mut out = bounds.iter().enumerate().filter(|(_, b)| !b.holds(i, w)).map(|(k, _)| k);
+        match (made[i], out.next(), out.next()) {
+            (true, None, _) => return true,
+            (true, Some(k), None) => stops[k] = true,
+            _ => {}
+        }
+        false
+    };
     // 縁に一番長く接している塊を取る
     let mut seen = vec![false; w * h];
     let mut best: (usize, Vec<usize>) = (0, Vec::new());
     let mut seed = vec![false; w * h];
     seeds.iter().for_each(|&i| seed[i] = true);
-    for s in seeds.into_iter().filter(|&i| open[i]) {
-        if seen[s] {
+    for s in seeds {
+        if std::mem::replace(&mut seen[s], true) || !open(s) {
             continue;
         }
-        seen[s] = true;
         let mut m = vec![s];
         let mut k = 0;
         while k < m.len() {
             for j in flat::neighbors(m[k], w, h) {
-                if open[j] && !seen[j] {
-                    seen[j] = true;
+                if !std::mem::replace(&mut seen[j], true) && open(j) {
                     m.push(j);
                 }
             }
@@ -687,22 +713,31 @@ fn gather(px: &[[u8; 3]], w: usize, h: usize, q: &Cut, bounds: &[Line]) -> Vec<u
             best = (touch, m);
         }
     }
-    best.1
+    (best.1, stops)
 }
 
 /// 集めた塊の穴を埋め、輪郭が縁に乗っているかを測る
-fn enclose(px: &[[u8; 3]], w: usize, h: usize, q: &Cut, bounds: &[Line], marks: &[[Vec<Mark>; 2]; 2], block: &[usize]) -> Option<Region> {
-    let fits = |i: usize| q.mix.makes(px[i]);
-    let mut mask = vec![false; w * h];
-    block.iter().for_each(|&i| mask[i] = true);
+fn enclose(made: &[bool], w: usize, h: usize, bounds: &[Line], marks: &[[Vec<Mark>; 2]; 2], block: &[usize]) -> Option<Region> {
+    // 塊のある範囲。閉じる幅より広く余白を取れば、外は変わらない
+    let pad = CLOSE as usize + 2;
+    let span = |n: usize, f: &dyn Fn(usize) -> usize| {
+        let (a, b) = block.iter().map(|&i| f(i)).fold((n, 0), |(a, b), v| (a.min(v), b.max(v)));
+        (a.saturating_sub(pad), (b + 1 + pad).min(n))
+    };
+    let ((x0, x1), (y0, y1)) = (span(w, &|i| i % w), span(h, &|i| i / w));
+    let (bw, bh) = (x1.checked_sub(x0)?, y1 - y0);
+    let mut part = vec![false; bw * bh];
+    block.iter().for_each(|&i| part[(i / w - y0) * bw + i % w - x0] = true);
     // 小さな切れ目を閉じてから、穴 (上に載った文字や図) を埋める
-    let wide: Vec<bool> = crate::eval::distance_to(&mask, w, h)?.iter().map(|d| *d > CLOSE).collect();
-    if let Some(d) = crate::eval::distance_to(&wide, w, h) {
-        mask.iter_mut().zip(&d).for_each(|(m, d)| *m |= *d > CLOSE);
+    let wide: Vec<bool> = crate::eval::distance_to(&part, bw, bh)?.iter().map(|d| *d > CLOSE).collect();
+    if let Some(d) = crate::eval::distance_to(&wide, bw, bh) {
+        part.iter_mut().zip(&d).for_each(|(m, d)| *m |= *d > CLOSE);
     } else {
-        mask.fill(true);
+        part.fill(true);
     }
-    let mask = flat::fill_inside(&mask, w, h);
+    let part = flat::fill_inside(&part, bw, bh);
+    let mut mask = vec![false; w * h];
+    part.chunks_exact(bw).enumerate().for_each(|(y, r)| mask[(y0 + y) * w + x0..][..bw].copy_from_slice(r));
     let area = mask.iter().filter(|m| **m).count();
     // 画像の外周は、輪郭に数えない
     let edge: Vec<usize> = (0..w * h).filter(|&i| mask[i] && flat::neighbors(i, w, h).any(|j| !mask[j])).collect();
@@ -720,7 +755,7 @@ fn enclose(px: &[[u8; 3]], w: usize, h: usize, q: &Cut, bounds: &[Line], marks: 
     let ratio = |n: usize| n as f64 / edge.len().max(1) as f64;
     let held = ratio(edge.iter().filter(|i| mark(i) == Some(&Mark::Hit)).count());
     let blank = ratio(edge.iter().filter(|i| mark(i) == Some(&Mark::Blank)).count());
-    let body = (0..w * h).filter(|&i| mask[i] && fits(i)).collect();
+    let body = (0..w * h).filter(|&i| mask[i] && made[i]).collect();
     Some(Region { mask, body, area: area as f64 / (w * h) as f64, on: ratio(on), held, blank })
 }
 

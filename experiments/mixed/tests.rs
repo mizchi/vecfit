@@ -993,3 +993,60 @@ fn chroma_upsampling_is_undone() {
     let back = jpeg::unblur((0..w * h).map(mean).collect(), w, h, [2, 2]);
     assert!(p.iter().zip(&back).all(|(a, b)| (a - b).abs() < 0.5));
 }
+
+/// 色差を縦や横に間引いた JPEG でも、色差だけの細かい模様は、平らにならずに残る
+#[test]
+fn subsampled_chroma_keeps_its_pattern() {
+    for sub in [[1, 1], [2, 1], [1, 2], [2, 2]] {
+        // 間引いた色差で 4px 四方の市松模様。明るさは一定
+        let [w, h] = [W / sub[0], H / sub[1]];
+        let small: Vec<f64> = (0..w * h).map(|i| if (i % w / 4 + i / w / 4) % 2 == 0 { 20.0 } else { -20.0 }).collect();
+        // 読み込むときと同じに、近い方の隣と 3:1 で混ぜて広げる
+        let near = |v: usize, s: usize, n: usize| if s == 1 { [v; 2] } else { [v / 2, (v / 2 + v % 2 * 2).saturating_sub(1).min(n - 1)] };
+        let px: Px = (0..W * H)
+            .map(|i| {
+                let ([x, x2], [y, y2]) = (near(i % W, sub[0], w), near(i / W, sub[1], h));
+                let row = |y: usize| 0.75 * small[y * w + x] + 0.25 * small[y * w + x2];
+                let c = 0.75 * row(y) + 0.25 * row(y2);
+                [128.0 - 1.402 * c, 128.0 + (0.714 - 0.344) * c, 128.0 + 1.772 * c].map(|v| v.round() as u8)
+            })
+            .collect();
+        let clean = jpeg::restore(&px, W, H, &jpeg::Tables { q: [[4.0; 64]; 3], sub });
+        let mut back = vec![0.0; w * h];
+        for (i, [r, g, b]) in clean.iter().map(|c| c.map(|v| v as f64)).enumerate() {
+            back[i / W / sub[1] * w + i % W / sub[0]] += (0.5 * b - 0.331 * g - 0.169 * r) / (sub[0] * sub[1]) as f64;
+        }
+        let off = small.iter().zip(&back).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(off < 6.0, "{sub:?} {off:.2}");
+    }
+}
+
+/// 縦と横を入れ替えた絵を戻すと、縦と横の入れ替わった同じ絵になる。計算は横の帯ごとに進めるが、帯の境目は結果に出ない
+#[test]
+fn restoration_does_not_depend_on_the_direction() {
+    let mut px = hatched();
+    fill(&mut px, [160, 0, W, H], grainy(5));
+    let noisy = to_jpeg(&px, 60).1;
+    let turn = |px: &Px, w: usize, h: usize| -> Px { (0..w * h).map(|i| px[i % h * w + i / h]).collect() };
+    for [sx, sy] in [[1, 1], [2, 1], [2, 2]] {
+        let t = |sub| jpeg::Tables { q: [[24.0; 64]; 3], sub };
+        let a = jpeg::restore(&noisy, W, H, &t([sx, sy]));
+        let b = turn(&jpeg::restore(&turn(&noisy, W, H), H, W, &t([sy, sx])), H, W);
+        let off = a.iter().zip(&b).filter(|(a, b)| super::flat::cdiff(**a, **b) > 1).count();
+        assert!(off < W * H / 1000, "{sx}×{sy}: {off}");
+    }
+}
+
+/// 周りの最小値を、範囲の画素を全部調べる素朴な計算と比べる。範囲が絵より大きいときも含む
+#[test]
+fn erosion_matches_brute_force() {
+    let (w, h) = (17, 11);
+    let v: Vec<f32> = (0..w * h).map(|i| (1 + i * 7919 % 97) as f32).collect();
+    for r in [1, 2, 5, 14] {
+        let least = |i: usize| {
+            let near = |j: &usize| (j % w).abs_diff(i % w) <= r && (j / w).abs_diff(i / w) <= r;
+            (0..w * h).filter(near).map(|j| v[j]).fold(f32::INFINITY, f32::min)
+        };
+        assert_eq!(super::text::erode(&v, w, r), (0..w * h).map(least).collect::<Vec<_>>(), "{r}");
+    }
+}

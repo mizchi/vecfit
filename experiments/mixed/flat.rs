@@ -395,7 +395,7 @@ fn still(r3: &[u8], m: &[usize]) -> f64 {
 
 /// 多い方から 4 色が占める割合。JPEG の単色の塗りは、縁の近くが荒れても、残りのブロックは同じ色に戻る
 fn mode(px: &[[u8; 3]], m: &[usize]) -> f64 {
-    let mut v: Vec<[u8; 3]> = m.iter().map(|&i| px[i]).collect();
+    let mut v: Vec<u32> = m.iter().map(|&i| px[i].iter().fold(0, |n, c| n << 8 | *c as u32)).collect();
     v.sort_unstable();
     let mut n: Vec<usize> = v.chunk_by(|a, b| a == b).map(|c| c.len()).collect();
     n.sort_unstable_by(|a, b| b.cmp(a));
@@ -497,11 +497,10 @@ fn ramp_residual(px: &[[u8; 3]], seeds: &[usize], w: usize, bbox: [usize; 4]) ->
     };
     // D px 離れた画素との差で勾配を測り、向き (構造テンソルの主軸) と中心 (勾配の直線が集まる点) を求める
     const D: usize = 6;
-    let set: std::collections::HashSet<usize> = seeds.iter().copied().collect();
     let (mut j, mut a, mut b) = ([0.0; 3], [1e-9, 0.0, 1e-9], [0.0; 2]);
     for &i in seeds.iter().step_by(step) {
         let (x, y) = (i % w, i / w);
-        if x < D || x + D >= w || y < D || ![i - D, i + D, i - D * w, i + D * w].iter().all(|k| set.contains(k)) {
+        if x < D || x + D >= w || y < D || ![i - D, i + D, i - D * w, i + D * w].iter().all(|k| seeds.binary_search(k).is_ok()) {
             continue;
         }
         // 一番大きく変わるチャンネルで測る
