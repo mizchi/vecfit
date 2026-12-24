@@ -42,8 +42,6 @@ struct Comp {
     b: [i32; 4],
     px: Vec<usize>,
     color: [u8; 3],
-    /// 筆画の芯の色のばらつき
-    spread: f64,
     stroke: f64,
     /// 単色の面そのもの (plates)。縁がくっきりしていることは確かめてある
     exact: bool,
@@ -74,6 +72,8 @@ const MAX_PARTS: f64 = 7.0;
 /// 写真の上の文字に求める明るさの差
 const PHOTO_CONTRAST: i32 = 60;
 const EXACT_CONTRAST: i32 = 8;
+/// 写真の上の行に求める点数 (accept)
+const ON_PHOTO_MIN: f64 = 14.9;
 
 fn sliding_min(v: &[f32], r: usize, out: &mut [f32]) {
     let n = v.len();
@@ -191,7 +191,6 @@ fn comp(px: &[[u8; 3]], mut m: Vec<usize>, core: &[usize], w: usize, h: usize) -
         b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
     }
     let color = median_color(px, core);
-    let spread = core.iter().map(|&i| cdiff(px[i], color) as f64).sum::<f64>() / core.len() as f64;
     // 太さ = 2 × 面積 / 周長 (辺の数)
     m.sort_unstable();
     let has = |i: usize| m.binary_search(&i).is_ok();
@@ -206,7 +205,7 @@ fn comp(px: &[[u8; 3]], mut m: Vec<usize>, core: &[usize], w: usize, h: usize) -
         })
         .sum();
     let stroke = 2.0 * m.len() as f64 / edge.max(1) as f64;
-    Comp { b, px: m, color, spread, stroke, exact: false, used: false }
+    Comp { b, px: m, color, stroke, exact: false, used: false }
 }
 
 /// 図形の面のうち、筆画らしい細さのもの
@@ -373,7 +372,6 @@ fn accept(
     let stroke = median(g.iter().map(|&k| cs[k].stroke).collect());
     let vary = median(g.iter().map(|&k| (cs[k].stroke / stroke - 1.0).abs()).collect());
     let hue = median(g.iter().map(|&k| cdiff(cs[k].color, color) as f64).collect());
-    let spread = median(g.iter().map(|&k| cs[k].spread).collect());
     if !(0.03..=0.4).contains(&(stroke / thick as f64)) || vary > 0.4 {
         return None;
     }
@@ -386,6 +384,9 @@ fn accept(
     let filled = g.iter().map(|&k| cs[k].px.len()).sum::<usize>() as f64;
     if filled > MAX_FILL * boxed {
         return None; // 文字を載せた下地の方を拾っている
+    }
+    if g.len() == 2 && filled < 0.15 * boxed {
+        return None; // 枠線の切れ端が並んでいる
     }
     let around = ring(b, 3, 7, w, h);
     let ground = median_color(px, &around);
@@ -408,9 +409,37 @@ fn accept(
     if cdiff(ground, color) < contrast {
         return None;
     }
-    if !on_flat && (g.len() < if exact { 3 } else { 4 } || hue > 10.0 || spread > 10.0 || vary > 0.25 || (len as f64) < 2.0 * thick as f64)
-    {
-        return None;
+    // 写真の上など、地が平らな図形でない所では、写真の模様と見分ける点数をつける。重みは、合成の画像・写真・手持ちの混在画像から
+    // 集めた候補に、ロジスティック回帰で合わせたもの (大きい候補ほど重く数え、図形の部品も文字でない側に入れた)
+    if !on_flat {
+        let of = |f: &dyn Fn(usize) -> f64| g.iter().map(|&k| f(k)).collect::<Vec<_>>();
+        let high = of(&|k| size(cs[k].b).1 as f64);
+        let usual = median(high.clone());
+        let odd = high.iter().map(|v| (v / usual - 1.0).abs()).fold(0.0, f64::max);
+        let base = of(&|k| if vertical { cs[k].b[2] } else { cs[k].b[3] } as f64);
+        let foot = median(base.clone());
+        let level = median(base.iter().map(|v| (v - foot).abs()).collect()) <= 0.08 * thick as f64;
+        let rough = median(g.iter().flat_map(|&k| cs[k].px.iter()).map(|&i| cdiff(px[i], color) as f64).collect());
+        let even = plain / gaps.len().max(1) as f64;
+        let score: f64 = [
+            (-0.8, hue.ln_1p()),                                        // 成分どうしの色の差
+            (-0.28, hue.ln_1p() * (thick as f64 / 24.0).ln().max(0.0)), // 同じ差でも、大きい行ほど疑う
+            (3.0, (cdiff(ground, color) as f64).ln_1p()),               // 地との明るさの差
+            (0.87, even),                                               // 枠の中の地の色がそろっているか
+            (2.2, even * share(on_graphic)),                            // そのうえで、周りが図形か
+            (0.34, if level { g.len().min(12) as f64 } else { 0.0 }),   // 下 (縦書きは右) の端をそろえて並んだ数
+            (-1.0, odd.min(1.0)),                                       // 高さの不ぞろい
+            (-0.38, rough.ln_1p()),                                     // 字の中の色の荒れ
+            (-2.4, (filled / boxed - 0.35).abs()),                      // 塗りの割合の偏り
+            (-34.0, (stroke / thick as f64 - 0.22).max(0.0)),           // 文字にしては太い筆画
+            (-2.8, vary),                                               // 筆画の太さのばらつき
+        ]
+        .iter()
+        .map(|(a, b)| a * b)
+        .sum();
+        if score < ON_PHOTO_MIN {
+            return None;
+        }
     }
     // 句読点・濁点・「一」や長音のような、行をつなぐときに外れた成分を、増えなくなるまで取り込む
     loop {

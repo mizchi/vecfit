@@ -169,6 +169,53 @@ fn text_on_photo_is_a_line_over_photo() {
     assert!(share(&s.class, [0, 0, W, 90], Class::Photo) > 0.99);
 }
 
+/// 写真の上でも、はっきりした色でそろっていれば 2 文字で行になる
+#[test]
+fn two_clear_letters_on_photo_are_a_line() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], grainy(2));
+    letters(&mut px, 40, 100, 2, [220; 3]);
+    let lines = segment(&px, W, H).lines;
+    assert_eq!(lines.iter().map(|l| (l.bbox, l.on_flat)).collect::<Vec<_>>(), [([40, 100, 67, 119], false)]);
+}
+
+/// 明るい線が 5 つ並んでいても、高さも下の端も不ぞろいで色が荒れていれば、写真の模様
+#[test]
+fn uneven_marks_in_photo_are_not_a_line() {
+    let mut rng = crate::quantize::Rng(11);
+    let mut mark = |_, _| {
+        let n = 30.0 * (rng.f64() - 0.5);
+        [195.0, 195.0, 170.0].map(|v| (v + n) as u8)
+    };
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], grainy(2));
+    for (k, (y, h)) in [(100, 20), (105, 12), (98, 17), (104, 21), (101, 13)].into_iter().enumerate() {
+        let x = 40 + 14 * k;
+        fill(&mut px, [x, y, x + 3 + k % 2, y + h], &mut mark);
+        fill(&mut px, [x, y + h / 2, x + 10, y + h / 2 + 3], &mut mark);
+    }
+    assert_eq!(segment(&px, W, H).lines.len(), 0);
+}
+
+/// 写真の上のパネルに引いた枠線が切れていて、枠の外の余白が 2 つの切れ端になっても、パネルまで文字にはしない
+#[test]
+fn broken_frame_does_not_turn_the_panel_into_text() {
+    // 枠の外の余白の幅。4 は塗りの割合で行から外れ、7 は行になっても、中の面は残る
+    for m in [4, 7] {
+        let (yellow, white) = ([255, 230, 27], [255; 3]);
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], grainy(2));
+        fill(&mut px, [40, 20, 130, 170], |_, _| yellow);
+        fill(&mut px, [40 + m, 20 + m, 130 - m, 170 - m], |_, _| white);
+        fill(&mut px, [43 + m, 23 + m, 127 - m, 167 - m], |_, _| yellow);
+        fill(&mut px, [40, 90, 41 + m, 94], |_, _| white);
+        fill(&mut px, [129 - m, 86, 130, 90], |_, _| white);
+        let s = segment(&px, W, H);
+        assert_eq!(share(&s.class, [43 + m, 23 + m, 127 - m, 167 - m], Class::Graphic), 1.0, "余白 {m}");
+        assert!(m == 7 || s.lines.is_empty(), "余白 {m}");
+    }
+}
+
 /// 写真だけ・図形だけの画像に、ほかの種類は出ない
 #[test]
 fn plain_images_have_one_class() {
@@ -327,6 +374,61 @@ fn translucent_shapes_are_graphic() {
             assert_eq!(s.lines.iter().map(|l| l.bbox).collect::<Vec<_>>(), [[100, 145, 207, 164]], "{name} {c:?}");
         }
     }
+}
+
+/// 透ける面として見つけた画素が、inside とどれだけ重なるか (IoU)
+fn veil_overlap(px: &[[u8; 3]], inside: impl Fn(usize, usize) -> bool) -> f64 {
+    let mut found = vec![false; W * H];
+    super::veil::find(px, W, H).iter().flatten().for_each(|&i| found[i] = true);
+    let both = (0..W * H).filter(|&i| found[i] && inside(i % W, i / W)).count() as f64;
+    let either = (0..W * H).filter(|&i| found[i] || inside(i % W, i / W)).count() as f64;
+    both / either
+}
+
+/// 急に傾いた (25〜60°) 帯も、透ける面として見つける。
+/// 帯は画像の端から端まで渡るので、辺は 2 本しかない。上に載った文字が帯からはみ出し、色をたどっても囲めないことがある
+#[test]
+fn steep_translucent_band_is_found() {
+    for angle in [25.0f64, 30.0, 45.0, 60.0] {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let inside = |x: usize, y: usize| ((y as f64 - 120.0) * cos + (x as f64 - 160.0) * sin).abs() < 45.0;
+        for (c, with_bar) in [([20.0, 40.0, 90.0], false), ([250.0, 250.0, 245.0], false), ([20.0, 40.0, 90.0], true)] {
+            let bar = |x: usize, y: usize| with_bar && (110..125).contains(&y) && (60..260).contains(&x);
+            let mut px = vec![[0; 3]; W * H];
+            fill(&mut px, [0, 0, W, H], vivid);
+            blend(&mut px, 0.8, c, inside);
+            blend(&mut px, 1.0, [220.0, 60.0, 40.0], bar);
+            let v = veil_overlap(&px, |x, y| inside(x, y) && !bar(x, y));
+            assert!(v > 0.93, "{angle} {c:?} {with_bar}: {v:.3}");
+        }
+    }
+}
+
+/// 透ける面が、上に載った不透明な帯で切れていて、色をたどるだけでは囲めなくても、4 辺がそろっていれば見つける
+#[test]
+fn card_split_by_an_opaque_bar_is_found_by_its_sides() {
+    let card = |x: usize, y: usize| (60..260).contains(&x) && (50..200).contains(&y);
+    let bar = |y: usize| (110..130).contains(&y);
+    for c in [[20.0, 40.0, 90.0], [250.0, 250.0, 245.0]] {
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], vivid);
+        blend(&mut px, 0.85, c, card);
+        blend(&mut px, 1.0, [220.0, 60.0, 40.0], |x, y| card(x, y) && bar(y));
+        let v = veil_overlap(&px, |x, y| card(x, y) && !bar(y));
+        assert!(v > 0.95, "{c:?}: {v:.3}");
+    }
+}
+
+/// 写真の上に描いた細い枠線の中は、写真のまま。線の縁では、線と写真の混ざった色が、透ける面と同じ 1 次式になる
+#[test]
+fn thin_frame_on_photo_is_not_translucent() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], |x, y| vivid(x, y).map(|v| 185 + v / 4));
+    // 幅 4px の白い線。内側の縁は 1px にじんでいる
+    let deep = |x: usize, y: usize| (x.min(W - 1 - x)).min(y.min(H - 1 - y));
+    blend(&mut px, 1.0, [255.0; 3], |x, y| (30..34).contains(&deep(x, y)));
+    blend(&mut px, 0.5, [255.0; 3], |x, y| deep(x, y) == 34);
+    assert!(super::veil::find(&px, W, H).is_empty());
 }
 
 /// 傾いた辺が画像の外へ抜ける所のすぐそばで、縦の辺と交わる面でも、止まらずに見つける
