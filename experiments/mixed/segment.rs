@@ -61,6 +61,14 @@ const BODY: f64 = 9.0;
 const PHOTO_MIN: f64 = 900.0;
 const PHOTO_MIN_RATIO: f64 = 0.002;
 
+/// 荒れを戻した絵の面のうち、戻す前の値では図形と言えないものに求める、上位 4 色の割合の下限。
+/// 描いた塗りでは中央値 0.96、写真の広いなめらかな所では 0.24〜0.48 だった。描いた勾配も色が集まらないので、輪郭の整った勾配には求めない
+const RESTORED_MODE: f64 = 0.4;
+/// 同じく、狭い面 (画像に対する広さが ISLAND 未満) に求める、周りの図形の割合の下限と、周りを見る距離 [px]
+const ISLAND: f64 = 0.01;
+const COMPANY: f64 = 0.3;
+const ISLAND_REACH: i32 = 6;
+
 /// 面が図形の塗りか。しきい値は dev の 3 つの split の面 (約 1700 個) で決めた
 fn is_graphic(z: &Zone, w: usize, h: usize) -> bool {
     let share = z.area as f64 / (w * h) as f64;
@@ -139,29 +147,36 @@ fn is_veil(z: &Zone, share: f64, neat: bool, inset: bool) -> bool {
 }
 
 pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
+    segment_restored(px, None, w, h)
+}
+
+/// raw は、px が荒れを戻した絵 (jpeg.rs) のときの、戻す前の画素
+pub fn segment_restored(px: &[[u8; 3]], raw: Option<&[[u8; 3]]>, w: usize, h: usize) -> Segmented {
     let n = w * h;
-    let (mut zones, mut graphic) = fills(px, w, h, &[]);
+    let (mut zones, mut graphic) = fills(px, raw, w, h, &[]);
     // 写真に重ねた透ける面のうち、まだ図形になっていないものは、1 色に塗り直してから、ほかの塗りと同じように扱う
     // 塗り直すのは面の全体。図形と分かった部分を除いて塗ると、1 つの面が割れて、残りが写真に戻ることがある
-    let mut veils = super::veil::find(px, w, h);
+    // 荒れを戻すと、透けて見える下の模様も均されて式が当てられなくなるので、戻す前の画素で探す
+    let mut veils = super::veil::find(raw.unwrap_or(px), w, h);
     veils.retain(|m| {
         let known = m.iter().filter(|&&i| zones.id[i] != NONE && graphic[zones.id[i] as usize]).count();
         (known as f64) < VEIL_KNOWN * m.len() as f64
     });
-    let mut flattened = Vec::new();
+    let mut flattened = px.to_vec();
+    let mut read = raw.unwrap_or(px).to_vec();
     if !veils.is_empty() {
-        flattened = px.to_vec();
         let mut veil = vec![false; n];
         for m in &veils {
             let c = text::median_color(px, m);
             for &i in m {
-                (flattened[i], veil[i]) = (c, true);
+                (flattened[i], read[i], veil[i]) = (c, c, true);
             }
         }
-        (zones, graphic) = fills(&flattened, w, h, &veil);
+        (zones, graphic) = fills(&flattened, raw, w, h, &veil);
     }
-    let px = if veils.is_empty() { px } else { &flattened };
-    let lines = text::detect(px, w, h, &zones, &graphic);
+    let px = &flattened;
+    // 行を選ぶ点数は、戻す前の JPEG で合わせたもの。戻すと細い筆画の濃さや太さが変わるので、文字も戻す前の画素で探す
+    let lines = text::detect(&read, w, h, &zones, &graphic);
     let plains = plains(&zones, &graphic, w, h);
     let mut ink = vec![false; n];
     // 図形の面に載った文字の周りの、地の色に近い画素。値は、その地が無地ならその色
@@ -243,12 +258,53 @@ fn plains(zones: &Zones, graphic: &[bool], w: usize, h: usize) -> Vec<Option<[u8
 }
 
 /// 平らな面と、それぞれが図形の塗りか
-fn fills(px: &[[u8; 3]], w: usize, h: usize, veil: &[bool]) -> (Zones, Vec<bool>) {
+fn fills(px: &[[u8; 3]], raw: Option<&[[u8; 3]]>, w: usize, h: usize, veil: &[bool]) -> (Zones, Vec<bool>) {
     let zones = flat::zones(px, w, h, veil);
     let mut graphic: Vec<bool> = zones.list.iter().map(|z| z.veil || is_graphic(z, w, h)).collect();
+    if let Some(raw) = raw {
+        drop_smooth(&zones, &mut graphic, raw, w, h);
+    }
     drop_sky(&zones, &mut graphic, w * h);
     join_cut(&zones, &mut graphic, w, h);
     (zones, graphic)
+}
+
+/// 荒れを戻した絵 (jpeg.rs) で図形とみた面のうち、戻す前の画素 raw の値では図形と言えず、写真らしいものを図形から外す。
+/// 写真の空・壁・ぼけた背景のようになめらかな所も、戻すと平らになるため。描いた塗りは、戻すとほとんど 1 色になる。
+/// 狭い面は、写真の中では、ほかの図形から離れて散らばる
+fn drop_smooth(zones: &Zones, graphic: &mut [bool], raw: &[[u8; 3]], w: usize, h: usize) {
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); zones.list.len()];
+    for (i, &k) in zones.id.iter().enumerate().filter(|(_, k)| **k != NONE) {
+        members[k as usize].push(i);
+    }
+    // 面の外側 ISLAND_REACH px の所のうち、ほかの図形の面が占める割合
+    let company = |k: usize| {
+        let around = members[k].iter().flat_map(|&i| {
+            flat::N4.map(|(dx, dy)| {
+                let (x, y) = ((i % w) as i32 + ISLAND_REACH * dx, (i / w) as i32 + ISLAND_REACH * dy);
+                (x >= 0 && y >= 0 && x < w as i32 && y < h as i32).then(|| zones.id[y as usize * w + x as usize])
+            })
+        });
+        let (mut all, mut near) = (0, 0);
+        for j in around.flatten().filter(|&j| j != k as u32) {
+            all += 1;
+            near += (j != NONE && graphic[j as usize]) as usize;
+        }
+        near as f64 / all.max(1) as f64
+    };
+    let r3 = flat::range3(raw, w, h);
+    let drop: Vec<usize> = (0..graphic.len())
+        .filter(|&k| {
+            let z = &zones.list[k];
+            let small = (z.area as f64) < ISLAND * (w * h) as f64;
+            let mixed = z.mode < RESTORED_MODE && !(z.ramp <= RAMP_WIDE && z.turns <= NEAT_TURNS);
+            graphic[k]
+                && !z.veil
+                && (mixed || small && company(k) < COMPANY)
+                && !is_graphic(&flat::again(z, &members[k], raw, &r3, w), w, h)
+        })
+        .collect();
+    drop.into_iter().for_each(|k| graphic[k] = false);
 }
 
 /// 狭い勾配の面のうち、色の近い、図形でない面がそばにあるものは、図形から外す。

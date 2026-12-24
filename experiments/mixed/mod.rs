@@ -1,5 +1,6 @@
 //! 写真と図形・文字が混ざった画像 (mixed raster content) を分けて、種類ごとに量る実験。
 mod flat;
+mod jpeg;
 mod measure;
 mod model;
 mod segment;
@@ -10,7 +11,7 @@ mod truth;
 mod veil;
 mod vit;
 use segment::Class;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Subcommand)]
 pub enum Cmd {
@@ -80,7 +81,7 @@ fn out_names(images: &[std::path::PathBuf]) -> Vec<String> {
     names
 }
 
-fn write_png(path: &std::path::Path, px: &[[u8; 3]], w: usize, h: usize) {
+fn write_png(path: &Path, px: &[[u8; 3]], w: usize, h: usize) {
     let buf: Vec<u8> = px.iter().flatten().copied().collect();
     image::save_buffer(path, &buf, w as u32, h as u32, image::ColorType::Rgb8).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
@@ -89,13 +90,17 @@ fn load(path: Option<PathBuf>) -> Option<model::Model> {
     path.map(|p| model::Model::load(&p))
 }
 
-/// 画像を分ける。モデルがあれば、写真とみた所を直す
-fn split(px: &[[u8; 3]], w: usize, h: usize, model: Option<&model::Model>) -> segment::Segmented {
-    let mut s = segment::segment(px, w, h);
+/// 画像 px を分ける。path はその画像のファイルで、JPEG なら荒れを戻してから分け、戻した絵も返す。モデルがあれば、写真とみた所を直す
+fn split(path: &Path, px: &[[u8; 3]], w: usize, h: usize, model: Option<&model::Model>) -> (segment::Segmented, Option<Vec<[u8; 3]>>) {
+    let clean = std::fs::read(path).ok().and_then(|f| jpeg::tables(&f)).map(|t| jpeg::restore(px, w, h, &t));
+    let mut s = match &clean {
+        Some(c) => segment::segment_restored(c, Some(px), w, h),
+        None => segment::segment(px, w, h),
+    };
     if let Some(m) = model {
         m.fix(px, w, h, &mut s);
     }
-    s
+    (s, clean)
 }
 
 pub fn run(cmd: Cmd) {
@@ -113,7 +118,7 @@ pub fn run(cmd: Cmd) {
                 let f = &images[i];
                 let (px, w, h) = crate::read_image(f);
                 let t = std::time::Instant::now();
-                let s = split(&px, w, h, model.as_ref());
+                let (s, _) = split(f, &px, w, h, model.as_ref());
                 let sec = t.elapsed().as_secs_f64();
                 if let Some(d) = &out_dir {
                     write_png(&d.join(format!("{}.png", names[i])), &overlay(&px, &s), w, h);

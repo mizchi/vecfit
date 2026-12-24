@@ -98,8 +98,8 @@ const PARALLEL: f64 = 5.0;
 const LEVEL: f64 = 14.0;
 
 type Rgb = [f64; 3];
-/// 直線と、その端から数えた (式の成り立つ所, 合わない所) の数の累計
-type Edge = (Line, Vec<[u32; 2]>);
+/// 直線と、その端から数えた (画像の中にある所, 式の成り立つ所, 合わない所) の数の累計
+type Edge = (Line, Vec<[u32; 3]>);
 
 /// 横向きに近い直線 v = at + tilt (u − width / 2)。縦向きの線は x と y を入れ替えて表す
 #[derive(Clone, Copy)]
@@ -551,16 +551,18 @@ struct Sides {
 /// 式の成り立つ縁が長く、合わない所の短いものを採る
 fn corner(q: &Cut, bounds: &[Line], marks: &[[Vec<Mark>; 2]; 2]) -> Sides {
     let side = |l: &Line| 2 * l.upright as usize + !l.below as usize;
-    // 縁の端から数えた、(式の成り立つ所, 合わない所) の数。1px のずれは許す
+    // 縁の端から数えた、(画像の中にある所, 式の成り立つ所, 合わない所) の数。1px のずれは許す
     let count = |l: &Line| {
         let m = &marks[l.upright as usize][!l.below as usize];
         let height = (m.len() / l.width) as i64;
-        let mut sum = vec![[0u32; 2]; l.width + 1];
+        let mut sum = vec![[0u32; 3]; l.width + 1];
         for u in 0..l.width {
             let v = l.at as i64 + shift(l.tilt, u, l.width);
+            let inside = (0..height).contains(&v);
             let near = (v - 1..v + 2).filter(|v| (0..height).contains(v)).map(|v| m[v as usize * l.width + u]);
             let (hit, miss) = near.fold((false, true), |a, m| (a.0 || m == Mark::Hit, a.1 && m == Mark::Miss));
-            sum[u + 1] = [sum[u][0] + hit as u32, sum[u][1] + miss as u32];
+            let add = [inside, inside && hit, inside && miss].map(u32::from);
+            sum[u + 1] = std::array::from_fn(|c| sum[u][c] + add[c]);
         }
         sum
     };
@@ -601,8 +603,8 @@ fn corner(q: &Cut, bounds: &[Line], marks: &[[Vec<Mark>; 2]; 2]) -> Sides {
                             return None;
                         }
                         let (lo, hi) = (lo as usize + CORNER, hi as usize - CORNER);
-                        let part = |c: usize| (n[hi][c] - n[lo][c]) as f64;
-                        Some([sum[0] + (hi - lo) as f64, sum[1] + part(0), sum[2] + part(1)])
+                        let part: [f64; 3] = std::array::from_fn(|c| (n[hi][c] - n[lo][c]) as f64);
+                        (part[0] >= SIDE - 2.0 * CORNER as f64).then(|| std::array::from_fn(|c| sum[c] + part[c]))
                     });
                     let Some([length, hit, miss]) = total else { continue };
                     if hit - 2.0 * miss > best.0 {
