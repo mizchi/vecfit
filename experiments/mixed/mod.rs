@@ -3,6 +3,7 @@ mod flat;
 mod jpeg;
 mod measure;
 mod model;
+mod palette;
 mod segment;
 #[cfg(test)]
 mod tests;
@@ -23,8 +24,8 @@ pub enum Cmd {
         /// 領域ごと・行ごとの値 (report.json) を、画像ごとのディレクトリに書く
         #[arg(long)]
         out_dir: Option<PathBuf>,
-        /// ベクタ化するときの、図形の色数
-        #[arg(short, long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(1..=64))]
+        /// ベクタ化するときの、図形の色数の上限
+        #[arg(short, long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=64))]
         k: u8,
         /// 学習済みの画像認識モデル (DINOv2-small の model.safetensors)。写真とみた所のうち、描いた絵を図形に直す
         #[arg(long)]

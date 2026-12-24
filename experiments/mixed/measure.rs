@@ -6,6 +6,7 @@
 //! - 図形と文字: 写真の所を透明にして vecfit でベクタ化したときの、色数・区間の数・バイト数・元の画像との色の差
 
 use super::flat;
+use super::palette;
 use super::segment::{Class, Segmented};
 use super::text::{self, Line};
 use std::path::{Path, PathBuf};
@@ -109,11 +110,13 @@ fn vectorize(px: &[[u8; 3]], clean: &[[u8; 3]], w: usize, h: usize, s: &Segmente
     let mut labels = vec![0u8; w * h];
     let m = pick(Class::Graphic);
     if !m.is_empty() {
-        let q = crate::quantize::kmeans(&m.iter().map(|&i| clean[i]).collect::<Vec<_>>(), k, 30, 1);
-        for (&i, l) in m.iter().zip(&q.labels) {
+        let r3 = flat::range3(clean, w, h);
+        let (px, still): (Vec<_>, Vec<_>) = m.iter().map(|&i| (clean[i], r3[i] <= flat::TAU)).unzip();
+        let (of, colors) = palette::choose(&px, &still, k);
+        for (&i, l) in m.iter().zip(of) {
             labels[i] = 1 + l;
         }
-        palette.extend(q.palette);
+        palette.extend(colors);
     }
     let last_graphic = palette.len() - 1;
     // 縁取りは文字の下に敷くので、先に並べる
