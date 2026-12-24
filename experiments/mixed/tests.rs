@@ -713,6 +713,21 @@ fn radial_and_bent_gradients_keep_their_stops() {
     }
 }
 
+/// 端で黒に、途中から白に張り付く勾配も、当てたとおりの色で SVG に書く (止め点の色は 0〜255 をはみ出さず、位置は 0.1px より細かい)
+#[test]
+fn gradient_is_written_as_it_was_fitted() {
+    let (w, h) = (4096, 16);
+    let gray = |v: f64| [v.clamp(0.0, 255.0).round() as u8; 3];
+    let px: Px = (0..w * h).map(|i| gray((i % w) as f64 - 16.0)).collect();
+    let [(ramp, _)] = &ramp::find(&px, &vec![true; w * h], w, h)[..] else { panic!() };
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}">{}<path fill="url(#a)" d="M0 0H{w}V{h}H0z"/></svg>"##,
+        ramp.svg("a")
+    );
+    let off = crate::render(&svg, w as u32, h as u32).iter().enumerate().map(|(i, c)| super::flat::cdiff(*c, ramp.color(i, w))).max();
+    assert!(off <= Some(1), "{off:?}");
+}
+
 /// ほぼ 1 色の面は 1 色で、1 つの座標だけでは表せないむらのある面は色の段で塗る
 #[test]
 fn faint_or_uneven_faces_do_not_become_gradients() {

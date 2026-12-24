@@ -21,8 +21,8 @@ const SAME: i32 = 6;
 
 pub struct Ramp {
     pub axis: Axis,
-    /// 座標と色
-    pub stops: Vec<(f64, [f64; 3])>,
+    /// 座標と色。SVG に書くのと同じ、0〜255 の整数の色で持つ
+    pub stops: Vec<(f64, [u8; 3])>,
 }
 
 impl Ramp {
@@ -32,12 +32,12 @@ impl Ramp {
         let k = self.stops.partition_point(|s| s.0 <= t).clamp(1, self.stops.len() - 1);
         let (a, b) = (&self.stops[k - 1], &self.stops[k]);
         let u = ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
-        std::array::from_fn(|c| (a.1[c] + u * (b.1[c] - a.1[c])).round().clamp(0.0, 255.0) as u8)
+        std::array::from_fn(|c| (a.1[c] as f64 + u * (b.1[c] as f64 - a.1[c] as f64)).round() as u8)
     }
 
     /// 止め点の色
     pub fn colors(&self) -> Vec<[u8; 3]> {
-        self.stops.iter().map(|s| s.1.map(|v| v.round().clamp(0.0, 255.0) as u8)).collect()
+        self.stops.iter().map(|s| s.1).collect()
     }
 
     /// SVG の勾配の定義
@@ -56,14 +56,15 @@ impl Ramp {
             }
             Axis::Circle(x, y) => ("radialGradient", format!(r#"cx="{}" cy="{}" r="{}""#, f(x + 0.5), f(y + 0.5), f(ends[1])), 0.0),
         };
+        // 止め点の位置は、0.1px より細かく書く
+        let unit = 10f64.powi(((ends[1] - from) * 10.0).log10().ceil() as i32);
         let stops: String = self
             .stops
             .iter()
-            .zip(self.colors())
-            .map(|((t, _), c)| {
-                let at = ((t - from) / (ends[1] - from) * 1000.0).round() / 1000.0;
+            .map(|(t, c)| {
+                let at = ((t - from) / (ends[1] - from) * unit).round() / unit;
                 let at = if at == 0.0 { String::new() } else { format!(r#" offset="{at}""#) };
-                format!(r#"<stop{at} stop-color="{}"/>"#, crate::svgout::hex(c))
+                format!(r#"<stop{at} stop-color="{}"/>"#, crate::svgout::hex(*c))
             })
             .collect();
         format!(r#"<{tag} id="{id}" gradientUnits="userSpaceOnUse" {head}>{stops}</{tag}>"#)
@@ -71,7 +72,7 @@ impl Ramp {
 }
 
 /// 座標ごとの色の平均に、折れ線を当てる
-fn stops(px: &[[u8; 3]], m: &[usize], w: usize, axis: Axis) -> Vec<(f64, [f64; 3])> {
+fn stops(px: &[[u8; 3]], m: &[usize], w: usize, axis: Axis) -> Vec<(f64, [u8; 3])> {
     let t: Vec<f64> = m.iter().map(|&i| axis.at((i % w) as f64, (i / w) as f64)).collect();
     let (lo, hi) = t.iter().fold((f64::MAX, f64::MIN), |a, &v| (a.0.min(v), a.1.max(v)));
     let n = ((hi - lo).ceil() as usize).clamp(2, 512);
@@ -129,7 +130,7 @@ fn stops(px: &[[u8; 3]], m: &[usize], w: usize, axis: Axis) -> Vec<(f64, [f64; 3
         at.sort_by(f64::total_cmp);
         fit = adjust(&mut at);
     }
-    at.into_iter().zip(fit).collect()
+    at.into_iter().zip(fit.into_iter().map(|c| c.map(|v| v.round() as u8))).collect()
 }
 
 fn value(at: &[f64], fit: &[[f64; 3]], t: f64) -> [f64; 3] {
@@ -138,7 +139,8 @@ fn value(at: &[f64], fit: &[[f64; 3]], t: f64) -> [f64; 3] {
     std::array::from_fn(|c| fit[k - 1][c] + u * (fit[k][c] - fit[k - 1][c]))
 }
 
-/// 折る所を at に決めたときの、一番合う色と、残差の 2 乗の和 (三重対角の最小二乗)
+/// 折る所を at に決めたときの、一番合う色と、残差の 2 乗の和 (三重対角の最小二乗)。
+/// 白や黒で頭打ちになる所では、色が 0〜255 をはみ出すことがある。SVG に書ける色に直してから、残差を測る
 fn solve(bins: &[[f64; 5]], at: &[f64]) -> (Vec<[f64; 3]>, f64) {
     let n = at.len();
     let (mut diag, mut side, mut rhs) = (vec![1e-6; n], vec![0.0; n], vec![[0.0; 3]; n]);
@@ -163,6 +165,7 @@ fn solve(bins: &[[f64; 5]], at: &[f64]) -> (Vec<[f64; 3]>, f64) {
         next = std::array::from_fn(|c| (rhs[k][c] - side[k] * next[c]) / diag[k]);
         rhs[k] = next;
     }
+    rhs.iter_mut().flatten().for_each(|v| *v = v.clamp(0.0, 255.0));
     let err = bins
         .iter()
         .map(|b| {

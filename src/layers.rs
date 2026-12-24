@@ -38,7 +38,7 @@ pub fn cleanup_by(
         let l = labels[s];
         let mut members = vec![s];
         let mut perim = 0usize;
-        let mut nbr = Vec::new(); // 接している別の色
+        let mut nbr = Vec::new(); // 接している別のラベルと、接する所での色
         comp[s] = id;
         q.push_back(s);
         while let Some(i) = q.pop_front() {
@@ -52,9 +52,7 @@ pub fn cleanup_by(
                 let j = ny as usize * w + nx as usize;
                 if labels[j] != l {
                     perim += 1;
-                    if !nbr.contains(&labels[j]) {
-                        nbr.push(labels[j]);
-                    }
+                    touch(&mut nbr, labels[j], color(labels[j], j));
                 } else if comp[j] == u32::MAX {
                     comp[j] = id;
                     members.push(j);
@@ -63,7 +61,7 @@ pub fn cleanup_by(
             }
         }
         let area = members.len() as f64;
-        let thin_between = area / perim as f64 * 1.0 < thin && between_any(color(l, s), &colors(&nbr, s, color));
+        let thin_between = area / perim as f64 * 1.0 < thin && between_any(mean(l, &members, color), &colors(&nbr));
         if area < min_area || thin_between {
             for &m in &members {
                 bad[m] = true;
@@ -149,9 +147,7 @@ fn rescue_diagonal_lines(
                 if labels[j] != l {
                     if side {
                         perim += 1;
-                        if !nbr.contains(&labels[j]) {
-                            nbr.push(labels[j]);
-                        }
+                        touch(&mut nbr, labels[j], color(labels[j], j));
                     }
                 } else if !seen[j] {
                     seen[j] = true;
@@ -160,7 +156,7 @@ fn rescue_diagonal_lines(
             }
         }
         let area = members.len() as f64;
-        let (c, nbr) = (color(l, s), colors(&nbr, s, color));
+        let (c, nbr) = (mean(l, &members, color), colors(&nbr));
         if area >= min_area && area / (perim as f64) < thin && !between_any(c, &nbr) && !near_any(c, &nbr) {
             for &m in members.iter().filter(|&&m| small[m]) {
                 bad[m] = false;
@@ -171,9 +167,28 @@ fn rescue_diagonal_lines(
     kept
 }
 
-/// ラベルの、画素 i での色
-fn colors(labels: &[u8], i: usize, color: &impl Fn(u8, usize) -> [u8; 3]) -> Vec<[u8; 3]> {
-    labels.iter().map(|&l| color(l, i)).collect()
+/// 接しているラベルごとの、接する画素の数と色の和
+type Touch = (u8, usize, [usize; 3]);
+
+fn touch(nbr: &mut Vec<Touch>, l: u8, c: [u8; 3]) {
+    let k = nbr.iter().position(|n| n.0 == l).unwrap_or_else(|| {
+        nbr.push((l, 0, [0; 3]));
+        nbr.len() - 1
+    });
+    nbr[k].1 += 1;
+    (0..3).for_each(|b| nbr[k].2[b] += c[b] as usize);
+}
+
+/// 接しているラベルごとの、接する所での色の平均。色が場所で変わるラベルの、離れた所の色とは比べない
+fn colors(nbr: &[Touch]) -> Vec<[u8; 3]> {
+    nbr.iter().map(|(_, n, c)| c.map(|c| ((c + n / 2) / n) as u8)).collect()
+}
+
+/// 画素 m での、ラベル l の色の平均
+fn mean(l: u8, m: &[usize], color: &impl Fn(u8, usize) -> [u8; 3]) -> [u8; 3] {
+    let mut sum = Vec::new();
+    m.iter().for_each(|&i| touch(&mut sum, l, color(l, i)));
+    colors(&sum)[0]
 }
 
 /// 色 c が隣の色のどれかに近い: RGB の距離が 30 以下か、一番遠い隣の色までの距離の 2 割以下。
@@ -327,6 +342,23 @@ mod tests {
         dots[11 * w + 11] = 1;
         let orig: Vec<[u8; 3]> = dots.iter().map(|&l| palette[l as usize]).collect();
         assert_eq!(cleanup(&mut dots, &orig, &palette, w, h, 4.0, 0.6), 3);
+    }
+
+    /// 細い線の色が、勾配の離れた所の色に近くても (黒い斜めの線)、背景との中間でも (灰色の縦の線)、接する所の色と違えば残す
+    #[test]
+    fn cleanup_ignores_the_color_of_a_gradient_far_from_the_line() {
+        let (w, h) = (120, 120);
+        // 白地、下へ黒から白に変わる勾配、灰色、黒
+        let color = |l: u8, i: usize| [[255; 3], [(i / w * 255 / 119) as u8; 3], [128; 3], [0; 3]][l as usize];
+        let upright = |x: usize, y: usize| if x == 60 { 2 } else { (x >= 70 || x > 60 && y >= 60) as u8 };
+        let diagonal = |x: usize, y: usize| if x == y { 3 } else { (x >= 60) as u8 };
+        for line in [&upright as &dyn Fn(usize, usize) -> u8, &diagonal] {
+            let mut labels: Vec<u8> = (0..w * h).map(|i| line(i % w, i / w)).collect();
+            let orig: Vec<[u8; 3]> = (0..w * h).map(|i| color(labels[i], i)).collect();
+            let before = labels.clone();
+            assert_eq!(cleanup_by(&mut labels, &orig, &color, w, h, 4.0, 0.6), 0);
+            assert_eq!(labels, before);
+        }
     }
 
     /// 白地の黒い四角の縁にある灰色の 1px のリング (アンチエイリアス): 白と黒の中間の色なので吸収する
