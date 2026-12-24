@@ -75,50 +75,30 @@ const EXACT_CONTRAST: i32 = 8;
 /// 写真の上の行に求める点数 (accept)
 const ON_PHOTO_MIN: f64 = 14.9;
 
-fn sliding_min(v: &[f32], r: usize, out: &mut [f32]) {
-    let n = v.len();
-    let mut dq = std::collections::VecDeque::new();
-    for i in 0..n + r {
-        if i < n {
-            while dq.back().is_some_and(|&j: &usize| v[j] >= v[i]) {
-                dq.pop_back();
-            }
-            dq.push_back(i);
-        }
-        if i >= r {
-            let c = i - r;
-            while dq.front().is_some_and(|&j| j + r < c) {
-                dq.pop_front();
-            }
-            out[c] = v[*dq.front().unwrap()];
-        }
+/// 前後 r までの範囲の最小値。範囲は端で切れる。
+/// 範囲の長さを 1 → 2 → 4 … と倍にしていき、最後に 2 つを重ねる。画素ではなく並び (lane 個ずつ) を単位にして、まとめて計算する
+fn sliding_min(v: &[f32], lane: usize, r: usize) -> Vec<f32> {
+    let edge = vec![f32::INFINITY; r * lane];
+    let mut m = [&edge, v, &edge].concat();
+    let min = |a: f32, b: f32| if b < a { b } else { a };
+    let mut len = 1;
+    while 2 * len <= 2 * r + 1 {
+        m = m.iter().zip(&m[len * lane..]).map(|(a, b)| min(*a, *b)).collect();
+        len *= 2;
     }
+    m.iter().zip(&m[(2 * r + 1 - len) * lane..]).map(|(a, b)| min(*a, *b)).collect()
 }
 
-/// (2r+1) 四方の最小値 (収縮)
-fn erode(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    let mut a = vec![0.0; v.len()];
-    for y in 0..h {
-        sliding_min(&v[y * w..(y + 1) * w], r, &mut a[y * w..(y + 1) * w]);
-    }
-    let (mut col, mut res) = (vec![0.0; h], vec![0.0; h]);
-    let mut o = vec![0.0; v.len()];
-    for x in 0..w {
-        for y in 0..h {
-            col[y] = a[y * w + x];
-        }
-        sliding_min(&col, r, &mut res);
-        for y in 0..h {
-            o[y * w + x] = res[y];
-        }
-    }
-    o
+/// (2r + 1) 四方の最小値
+pub fn erode(v: &[f32], w: usize, r: usize) -> Vec<f32> {
+    let rows: Vec<f32> = v.chunks_exact(w).flat_map(|row| sliding_min(row, 1, r)).collect();
+    sliding_min(&rows, w, r)
 }
 
 /// 白いトップハット: 幅 2r 以下の明るい筆画だけが残る
-fn top_hat(y: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    let e: Vec<f32> = erode(y, w, h, r).iter().map(|v| -v).collect();
-    y.iter().zip(erode(&e, w, h, r)).map(|(a, b)| a + b).collect()
+fn top_hat(y: &[f32], w: usize, r: usize) -> Vec<f32> {
+    let e: Vec<f32> = erode(y, w, r).iter().map(|v| -v).collect();
+    y.iter().zip(erode(&e, w, r)).map(|(a, b)| a + b).collect()
 }
 
 /// 8 近傍の連結成分
@@ -258,7 +238,7 @@ pub fn detect(px: &[[u8; 3]], w: usize, h: usize, zones: &Zones, graphic: &[bool
     let mut sources = Vec::new();
     for r in [5, big] {
         for y in [&luma, &inv] {
-            sources.push(strokes(px, &top_hat(y, w, h, r), w, h, max_side));
+            sources.push(strokes(px, &top_hat(y, w, r), w, h, max_side));
         }
     }
     // 単色の面そのもの: 地との明るさの差が小さい文字 (影だけで見分けられる白い文字など) も拾える
