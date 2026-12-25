@@ -76,14 +76,24 @@ fn read_lines(path: &Path) -> Vec<[f64; 4]> {
         .collect()
 }
 
-fn stem(image: &Path) -> PathBuf {
-    image.with_extension("")
+/// 画像 a.png や a.jpg の正解: 種類ごとに塗った a.truth.png と、文字の行の枠 a.lines.tsv
+fn files(image: &Path) -> [PathBuf; 2] {
+    ["truth.png", "lines.tsv"].map(|e| image.with_extension(e))
+}
+
+/// 採点に要るのに無いファイル (画像と正解)
+pub fn missing(images: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = images.iter().flat_map(|f| [f.clone()].into_iter().chain(files(f))).filter(|f| !f.is_file()).collect();
+    // a.png と a.jpg の正解は同じファイル
+    out.sort();
+    out.dedup();
+    out
 }
 
 pub fn score(s: &Segmented, w: usize, h: usize, image: &Path) -> Score {
-    let base = stem(image).display().to_string();
-    let (truth, tw, th) = crate::read_image(Path::new(&format!("{base}.truth.png")));
-    assert_eq!((w, h), (tw, th), "{base}: 正解の大きさが違う");
+    let [colored, lines] = files(image);
+    let (truth, tw, th) = crate::read_image(&colored);
+    assert_eq!((w, h), (tw, th), "{}: 正解の大きさが違う", colored.display());
     let mut r = Score { total: (w * h) as f64, images: 1.0, ..Default::default() };
     for ((&c, plain), t) in s.class.iter().zip(&s.plain).zip(&truth) {
         let (c, t) = (c as usize, truth_class(*t) as usize);
@@ -100,8 +110,7 @@ pub fn score(s: &Segmented, w: usize, h: usize, image: &Path) -> Score {
     }
     // 出力の行は、正解の枠を合わせたもので枠の半分以上が覆われていれば合っていたとする
     let clip = |b: [f64; 4]| [b[0].max(0.0), b[1].max(0.0), b[2].min(w as f64), b[3].min(h as f64)];
-    let t: Vec<_> =
-        read_lines(Path::new(&format!("{base}.lines.tsv"))).into_iter().map(clip).filter(|b| b[2] > b[0] && b[3] > b[1]).collect();
+    let t: Vec<_> = read_lines(&lines).into_iter().map(clip).filter(|b| b[2] > b[0] && b[3] > b[1]).collect();
     let o: Vec<_> = s.lines.iter().map(|l| [l.bbox[0] as f64, l.bbox[1] as f64, l.bbox[2] as f64 + 1.0, l.bbox[3] as f64 + 1.0]).collect();
     // 枠の中の画素
     let inside = |b: &[f64; 4]| {
@@ -185,5 +194,20 @@ mod tests {
         assert_eq!(r.accuracy(), 704.0 / 800.0);
         assert_eq!((r.plain, r.accuracy_outside_plain()), ([100.0, 100.0], 604.0 / 700.0));
         assert_eq!(r.share_err, [0.06, 0.06, 0.0]);
+    }
+
+    /// 採点に要るファイルのうち、無いものだけを、1 つずつ挙げる
+    #[test]
+    fn missing_answers_are_listed_once() {
+        let dir = std::env::temp_dir().join(format!("vecfit-mixed-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a.png", "a.jpg", "a.truth.png", "a.lines.tsv", "b.x.png", "b.x.jpg", "b.x.lines.tsv"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let find = |f: &[&str]| missing(&f.iter().map(|f| dir.join(f)).collect::<Vec<_>>());
+        let (whole, part) = (find(&["a.png", "a.jpg"]), find(&["c.png", "a.png", "b.x.png", "b.x.jpg"]));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(whole.is_empty(), "{whole:?}");
+        assert_eq!(part, ["b.x.truth.png", "c.lines.tsv", "c.png", "c.truth.png"].map(|f| dir.join(f)));
     }
 }
