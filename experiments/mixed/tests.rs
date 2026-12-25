@@ -904,6 +904,25 @@ fn only_a_pattern_that_continues_outside_shows_through() {
     assert!(!shows(20, 0..0, &bleed));
 }
 
+/// 斜めの縁や角のある面でも、一番近い面の外の画素が見つかる
+#[test]
+fn nearest_pixel_outside_a_slanted_face_is_exact() {
+    let (w, h) = (40, 40);
+    let slope = 22f64.to_radians().tan();
+    let face: Vec<bool> = (0..w * h).map(|i| (i / w) as f64 - 12.0 + slope * ((i % w) as f64 - 20.0) >= 0.0 && i % w >= 6).collect();
+    let depth = crate::eval::distance_to(&face.iter().map(|f| !f).collect::<Vec<_>>(), w, h).unwrap();
+    let body: Vec<usize> = (0..w * h).filter(|&i| face[i]).collect();
+    let veil = Veil { body: body.clone(), face, paint: Tint { color: [9; 3], opacity: 0.8 } };
+    for i in body {
+        let (dx, dy) = veil.nearest(i, depth[i], w, h).unwrap();
+        let (x, y) = ((i % w) as f64, (i / w) as f64);
+        assert!(!veil.face[(y + dy) as usize * w + (x + dx) as usize]);
+        let far = |j: usize| ((j % w) as f64 - x).hypot((j / w) as f64 - y);
+        let best = (0..w * h).filter(|&j| !veil.face[j]).map(far).fold(f64::MAX, f64::min);
+        assert!((dx.hypot(dy) - best).abs() < 1e-9, "({x}, {y})");
+    }
+}
+
 /// ほぼ 1 色の面は 1 色で、1 つの座標だけでは表せないむらのある面は色の段で塗る
 #[test]
 fn faint_or_uneven_faces_do_not_become_gradients() {
