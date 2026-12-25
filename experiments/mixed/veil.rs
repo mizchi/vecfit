@@ -93,9 +93,15 @@ const SAME: f64 = 0.8;
 /// 下の写真が見えているかを確かめる、縁からの距離の範囲 [px] と、外側で縁のにじみとして除く距離 [px]
 const BAND: [f64; 2] = [6.0, 16.0];
 const OUTSIDE: f64 = 3.0;
-/// 見えているとみなす、面の中の色の揺れの、外側の写真を面を通して見たときの揺れに対する割合の下限。
-/// 調整用の画像では、不透明な面を取り違えたもの 90 面のうち 75 面が下回り、本当に透ける面は 165 面のうち 2 面だけが下回った
+/// 見えているとみなす、面の中の色の揺れの、外側の写真を面を通して見たときの揺れに対する割合の下限
 const SHOWS: f64 = 0.2;
+/// 中の色と一緒に変わるかを確かめる、外側の画素の、縁からの距離 [px]。縁取りや影が面のすぐ外にあると、近くでは写真の色が取れない
+const BEYOND: [f64; 2] = [3.0, 6.0];
+/// 一緒に変わっているとみなす、変わる度合い (面の透け具合に対する割合) と、相関の下限。
+/// 調整用の画像では、不透明な面を取り違えたもの 229 面のうち、SHOWS だけでは 24 面、これも合わせると 7 面が残り、
+/// 本当に透ける面は 350 面のうち 342 面が 335 面になった
+const FOLLOW: f64 = 0.2;
+const FOLLOW_CORR: f64 = 0.3;
 /// 辺の端で確かめない長さ [px] (角の丸みやにじみ) と、辺の長さの下限 [px]
 const CORNER: usize = 3;
 const SIDE: f64 = 12.0;
@@ -192,9 +198,13 @@ pub struct Veil {
 }
 
 impl Veil {
-    /// 下の写真が見えているか。縁から少し入った所の色の揺れを、外側の写真を面を通して見たときの揺れと比べる。
-    /// 不透明な面でも、縁のにじみ (JPEG や縮小による) だけで式に合うことがある。にじみは奥まで届かないので、そこでは揺れが無くなる
+    /// 下の写真が見えているか。不透明な面でも、縁のにじみ (JPEG や縮小による) だけで式に合うことがある
     pub fn shows(&self, px: &[[u8; 3]], w: usize, h: usize) -> bool {
+        self.varies(px, w, h) && self.follows(px, w, h)
+    }
+
+    /// 縁から少し入った所の色の揺れが、外側の写真を面を通して見たときの揺れに近いか。にじみは奥まで届かないので、そこでは揺れが無くなる
+    fn varies(&self, px: &[[u8; 3]], w: usize, h: usize) -> bool {
         let to = |e: Vec<bool>| crate::eval::distance_to(&e, w, h);
         let (Some(depth), Some(away)) = (to(self.face.iter().map(|f| !f).collect()), to(self.face.clone())) else { return true };
         let near = |d: f64, from: f64| d > from && d <= BAND[1];
@@ -204,6 +214,70 @@ impl Veil {
             (Some(inner), Some(outer)) => inner >= SHOWS * outer.max(0.3),
             _ => true,
         }
+    }
+
+    /// そこの色が、縁の外の写真の色と一緒に変わるか。JPEG の荒れや、写真の中の別の物の模様は、外の色とは関係なく変わる。
+    /// 上下左右で外の様子が違い、透ける面の一部だけを囲んでいることもあるので、どれか 1 つの辺で確かめられればよい
+    fn follows(&self, px: &[[u8; 3]], w: usize, h: usize) -> bool {
+        self.across(px, w, h).iter().filter(|p| p.len() >= 50).any(|p| {
+            let mix = fit_by(p, false);
+            mix.varied >= VARIED && mix.corr >= FOLLOW_CORR && mix.slope >= FOLLOW * (1.0 - self.paint.opacity)
+        })
+    }
+
+    /// 縁から少し入った面の画素と、そこから一番近い縁の外の写真の、色の組 (内, 外)。外側の距離と、縁が画素の上・下・左・右のどれにあるかで分ける
+    fn across(&self, px: &[[u8; 3]], w: usize, h: usize) -> [Vec<(Rgb, Rgb)>; 4 * BEYOND.len()] {
+        let at = |i: usize| ((i % w) as f64, (i / w) as f64);
+        let far = |i: usize, j: usize| (at(i).0 - at(j).0).hypot(at(i).1 - at(j).1);
+        // 面の外から 1 歩ずつ広げて、一番近い外の画素を求める
+        let mut near: Vec<Option<usize>> = (0..w * h).map(|i| (!self.face[i]).then_some(i)).collect();
+        let mut front: Vec<usize> = (0..w * h).filter(|&i| !self.face[i]).collect();
+        while !front.is_empty() {
+            let mut next = Vec::new();
+            for i in front {
+                let Some(edge) = near[i] else { continue };
+                for j in flat::neighbors(i, w, h) {
+                    let d = far(j, edge);
+                    if d <= BAND[1] && near[j].is_none_or(|e| d < far(j, e)) {
+                        near[j] = Some(edge);
+                        next.push(j);
+                    }
+                }
+            }
+            front = next;
+        }
+        let mut body = vec![false; w * h];
+        self.body.iter().for_each(|&i| body[i] = true);
+        // 荒れをならした色: まわり 3 x 3 のうち、同じ側の画素の平均
+        let mean = |i: usize, side: &dyn Fn(usize) -> bool| {
+            let (x, y) = (i % w, i / w);
+            let rows = y.saturating_sub(1)..(y + 2).min(h);
+            let all = rows.flat_map(|y| (x.saturating_sub(1)..(x + 2).min(w)).map(move |x| y * w + x)).filter(|&j| side(j));
+            let (sum, n) = all.fold(([0.0; 3], 0.0), |(s, n): (Rgb, f64), j| (std::array::from_fn(|k| s[k] + px[j][k] as f64), n + 1.0));
+            sum.map(|s| s / n)
+        };
+        let mut out: [Vec<(Rgb, Rgb)>; 4 * BEYOND.len()] = Default::default();
+        for &i in &self.body {
+            let Some(edge) = near[i] else { continue };
+            let ((x, y), (ex, ey)) = (at(i), at(edge));
+            let (dx, dy) = (ex - x, ey - y);
+            let d = far(i, edge);
+            if !(BAND[0]..=BAND[1]).contains(&d) {
+                continue;
+            }
+            let side = if dy.abs() >= dx.abs() { (dy > 0.0) as usize } else { 2 + (dx > 0.0) as usize };
+            for (k, beyond) in BEYOND.iter().enumerate() {
+                let (ox, oy) = ((ex + beyond * dx / d).round(), (ey + beyond * dy / d).round());
+                if ox < 0.0 || oy < 0.0 || ox >= w as f64 || oy >= h as f64 {
+                    continue;
+                }
+                let o = oy as usize * w + ox as usize;
+                if !self.face[o] {
+                    out[4 * k + side].push((mean(i, &|j| body[j]), mean(o, &|j| !self.face[j])));
+                }
+            }
+        }
+        out
     }
 }
 

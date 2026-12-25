@@ -864,6 +864,46 @@ fn solid_face_with_bleeding_edges_stays_opaque() {
     assert!(r.colors.len() == 1 && r.colors[0].opacity.is_none() && r.under.iter().all(Option::is_none), "{:?}", r.colors);
 }
 
+/// 面の中に、外の写真と続いていない模様があっても、下の写真が見えているとはみなさない。
+/// 縁取りの線がすぐ外にあっても、ほかの辺の外に関係のない絵があっても、見えているとみなす
+#[test]
+fn only_a_pattern_that_continues_outside_shows_through() {
+    let color = [40u8, 90, 160];
+    let stripe = |y: usize| (y / 7 % 2 * 255) as u8;
+    // 90 行目より下、x0 より右に、inner の模様が透けた面を置く。その左は縞模様で、bar の行には白い帯を敷く
+    let shows = |x0: usize, bar: std::ops::Range<usize>, inner: &dyn Fn(usize, usize) -> [u8; 3]| {
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], vivid);
+        fill(&mut px, [0, bar.start, W, bar.end], |_, _| [250; 3]);
+        fill(&mut px, [0, 90, x0, H], |_, y| [stripe(y); 3]);
+        fill(&mut px, [x0, 90, W, H], |x, y| mix(inner(x, y), color, 0.85));
+        let face: Vec<bool> = (0..W * H).map(|i| i / W >= 90 && i % W >= x0).collect();
+        let body = (0..W * H).filter(|&i| face[i]).collect();
+        Veil { body, face, paint: Tint { color, opacity: 0.85 } }.shows(&px, W, H)
+    };
+    assert!(shows(0, 0..0, &vivid));
+    // 面のすぐ外に線があるときと、写真が面のすぐ外にしか無いとき
+    assert!(shows(0, 84..90, &vivid));
+    assert!(shows(0, 0..85, &vivid));
+    assert!(shows(W * 3 / 4, 0..0, &vivid));
+    // 外の色とは関係なく変わる、4 px の粒
+    let mut rng = crate::quantize::Rng(5);
+    let grain: Vec<f64> = (0..W * H).map(|_| rng.f64() - 0.5).collect();
+    // 写真の色を a 倍に縮め、振れ幅 b の粒を足した模様
+    let blur = |a: f64, b: f64| {
+        let grain = &grain;
+        move |x: usize, y: usize| vivid(x, y).map(|v| (128.0 + a * (v as f64 - 128.0) + b * grain[y / 4 * W + x / 4]).round() as u8)
+    };
+    // 同じ写真の離れた所の模様、粒だけの模様、写真の色が薄く残る粒、写真の色より粒がずっと強い模様
+    assert!(!shows(0, 0..0, &|x, y| vivid(x + 60, y)));
+    assert!(!shows(0, 0..0, &blur(0.0, 200.0)));
+    assert!(!shows(0, 0..0, &blur(0.14, 80.0)));
+    assert!(!shows(0, 0..0, &blur(0.2, 255.0)));
+    // 左の縁の近くの一部だけに、隣の縞がにじんだ面
+    let bleed = |x, y| if x < 38 && y >= 170 { mix([128; 3], [stripe(y); 3], 0.6) } else { [128; 3] };
+    assert!(!shows(20, 0..0, &bleed));
+}
+
 /// ほぼ 1 色の面は 1 色で、1 つの座標だけでは表せないむらのある面は色の段で塗る
 #[test]
 fn faint_or_uneven_faces_do_not_become_gradients() {
