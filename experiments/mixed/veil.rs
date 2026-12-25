@@ -200,13 +200,14 @@ pub struct Veil {
 impl Veil {
     /// 下の写真が見えているか。不透明な面でも、縁のにじみ (JPEG や縮小による) だけで式に合うことがある
     pub fn shows(&self, px: &[[u8; 3]], w: usize, h: usize) -> bool {
-        self.varies(px, w, h) && self.follows(px, w, h)
+        // 一番近い、面の外の画素までの距離。画像全体が面なら、比べる外の写真が無い
+        let Some(depth) = crate::eval::distance_to(&self.face.iter().map(|f| !f).collect::<Vec<_>>(), w, h) else { return false };
+        self.varies(px, &depth, w, h) && self.follows(px, &depth, w, h)
     }
 
     /// 縁から少し入った所の色の揺れが、外側の写真を面を通して見たときの揺れに近いか。にじみは奥まで届かないので、そこでは揺れが無くなる
-    fn varies(&self, px: &[[u8; 3]], w: usize, h: usize) -> bool {
-        let to = |e: Vec<bool>| crate::eval::distance_to(&e, w, h);
-        let (Some(depth), Some(away)) = (to(self.face.iter().map(|f| !f).collect()), to(self.face.clone())) else { return true };
+    fn varies(&self, px: &[[u8; 3]], depth: &[f64], w: usize, h: usize) -> bool {
+        let Some(away) = crate::eval::distance_to(&self.face, w, h) else { return true };
         let near = |d: f64, from: f64| d > from && d <= BAND[1];
         let inner: Vec<[u8; 3]> = self.body.iter().filter(|&&i| near(depth[i], BAND[0])).map(|&i| px[i]).collect();
         let outer = (0..w * h).filter(|&i| near(away[i], OUTSIDE)).map(|i| self.paint.over(px[i])).collect();
@@ -218,34 +219,27 @@ impl Veil {
 
     /// そこの色が、縁の外の写真の色と一緒に変わるか。JPEG の荒れや、写真の中の別の物の模様は、外の色とは関係なく変わる。
     /// 上下左右で外の様子が違い、透ける面の一部だけを囲んでいることもあるので、どれか 1 つの辺で確かめられればよい
-    fn follows(&self, px: &[[u8; 3]], w: usize, h: usize) -> bool {
-        self.across(px, w, h).iter().filter(|p| p.len() >= 50).any(|p| {
+    fn follows(&self, px: &[[u8; 3]], depth: &[f64], w: usize, h: usize) -> bool {
+        self.across(px, depth, w, h).iter().filter(|p| p.len() >= 50).any(|p| {
             let mix = fit_by(p, false);
             mix.varied >= VARIED && mix.corr >= FOLLOW_CORR && mix.slope >= FOLLOW * (1.0 - self.paint.opacity)
         })
     }
 
+    /// 画素 i から、一番近い面の外の画素 (距離 d) への向き。距離が分かっているので、ちょうどその距離にある画素だけを見る
+    pub fn nearest(&self, i: usize, d: f64, w: usize, h: usize) -> Option<(f64, f64)> {
+        let (x, y, dd) = ((i % w) as i64, (i / w) as i64, (d * d).round() as i64);
+        let r = d as i64;
+        let out = |&(dx, dy): &(i64, i64)| {
+            let (x, y) = (x + dx, y + dy);
+            (0..w as i64).contains(&x) && (0..h as i64).contains(&y) && !self.face[y as usize * w + x as usize]
+        };
+        let at = (-r..=r).filter_map(|dx| Some((dx, (dd - dx * dx).isqrt())).filter(|(dx, dy)| dx * dx + dy * dy == dd));
+        at.flat_map(|(dx, dy)| [(dx, dy), (dx, -dy)]).find(out).map(|(dx, dy)| (dx as f64, dy as f64))
+    }
+
     /// 縁から少し入った面の画素と、そこから一番近い縁の外の写真の、色の組 (内, 外)。外側の距離と、縁が画素の上・下・左・右のどれにあるかで分ける
-    fn across(&self, px: &[[u8; 3]], w: usize, h: usize) -> [Vec<(Rgb, Rgb)>; 4 * BEYOND.len()] {
-        let at = |i: usize| ((i % w) as f64, (i / w) as f64);
-        let far = |i: usize, j: usize| (at(i).0 - at(j).0).hypot(at(i).1 - at(j).1);
-        // 面の外から 1 歩ずつ広げて、一番近い外の画素を求める
-        let mut near: Vec<Option<usize>> = (0..w * h).map(|i| (!self.face[i]).then_some(i)).collect();
-        let mut front: Vec<usize> = (0..w * h).filter(|&i| !self.face[i]).collect();
-        while !front.is_empty() {
-            let mut next = Vec::new();
-            for i in front {
-                let Some(edge) = near[i] else { continue };
-                for j in flat::neighbors(i, w, h) {
-                    let d = far(j, edge);
-                    if d <= BAND[1] && near[j].is_none_or(|e| d < far(j, e)) {
-                        near[j] = Some(edge);
-                        next.push(j);
-                    }
-                }
-            }
-            front = next;
-        }
+    fn across(&self, px: &[[u8; 3]], depth: &[f64], w: usize, h: usize) -> [Vec<(Rgb, Rgb)>; 4 * BEYOND.len()] {
         let mut body = vec![false; w * h];
         self.body.iter().for_each(|&i| body[i] = true);
         // 荒れをならした色: まわり 3 x 3 のうち、同じ側の画素の平均
@@ -258,13 +252,12 @@ impl Veil {
         };
         let mut out: [Vec<(Rgb, Rgb)>; 4 * BEYOND.len()] = Default::default();
         for &i in &self.body {
-            let Some(edge) = near[i] else { continue };
-            let ((x, y), (ex, ey)) = (at(i), at(edge));
-            let (dx, dy) = (ex - x, ey - y);
-            let d = far(i, edge);
+            let d = depth[i];
             if !(BAND[0]..=BAND[1]).contains(&d) {
                 continue;
             }
+            let Some((dx, dy)) = self.nearest(i, d, w, h) else { continue };
+            let (ex, ey) = ((i % w) as f64 + dx, (i / w) as f64 + dy);
             let side = if dy.abs() >= dx.abs() { (dy > 0.0) as usize } else { 2 + (dx > 0.0) as usize };
             for (k, beyond) in BEYOND.iter().enumerate() {
                 let (ox, oy) = ((ex + beyond * dx / d).round(), (ey + beyond * dy / d).round());
