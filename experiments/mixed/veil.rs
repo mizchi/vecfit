@@ -138,6 +138,20 @@ const PARALLEL: f64 = 5.0;
 /// 弱い候補では色から集めた輪郭だけで面とみなさず、辺としても、傾いていない辺だけでは囲めないときに限って使う
 const LEVEL: f64 = 14.0;
 
+/// 色の近い塊: 色の刻みと、塊の色とみなす差 (チャンネルごと)、調べる色の数の上限、塊の広さの下限 (画像に対する割合)
+const BIN: usize = 8;
+const ALIKE: [u8; 2] = [16, 28];
+const BLOBS: usize = 16;
+const BLOB: f64 = 0.012;
+/// 塊の輪郭のうち、内外の色の差が見えない割合の上限。描いた面の輪郭は、ほとんどの所で見える
+const BLOB_BLANK: f64 = 0.02;
+/// 塊の輪郭では、細かい揺れをまわり FINE_NEAR px の平均からのずれで測り、輪郭を 4 つに分けたどこでも、相関が FINE_PART 以上であること。
+/// 写真に写った物でも、外側が 2 つの色に分かれていると、その境目の 1〜2 か所だけで全体の相関は高くなる。
+/// 画素が FINE_LEAST 個より少ない所は、確かめない
+const FINE_NEAR: f64 = 16.0;
+const FINE_PART: f64 = 0.1;
+const FINE_LEAST: usize = 8;
+
 type Rgb = [f64; 3];
 /// 直線と、その端から数えた (画像の中にある所, 式の成り立つ所, 合わない所) の数の累計
 type Edge = (Line, Vec<[u32; 3]>);
@@ -677,7 +691,151 @@ pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Veil> {
         let hit = hit(&q, &face);
         settle(&mut out, &mut taken, Veil::new(px, &q.mix, face), hit);
     }
+    // 塊は、下の写真が見えていることだけを根拠に面とみなす。見えていなければ、写真に写った物かもしれない。
+    // 縁から見つけた面と同じものは、縁で決めた範囲の方が正確なので、加えない
+    for face in blobs(px, w, h) {
+        if out.iter().any(|(v, _)| same(&v.face, &face)) {
+            continue;
+        }
+        let found = outlined(&rim_at(px, w, h, &face, every_other(edge(&face, w, h), w)));
+        let veil = found.map(|(mix, hit)| (Veil::new(px, &mix, face), hit));
+        if let Some((veil, hit)) = veil.filter(|(v, _)| v.shows(px, w, h)) {
+            settle(&mut out, &mut taken, veil, hit);
+        }
+    }
     out.into_iter().map(|(v, _)| v).collect()
+}
+
+/// 色の近い画素の塊。多い色から順に、その色に近い画素のつながりを、穴と小さな切れ目を埋めて返す
+fn blobs(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Vec<bool>> {
+    const SIDE: usize = 256 / BIN;
+    let bin = |c: [usize; 3]| (c[0] * SIDE + c[1]) * SIDE + c[2];
+    let color = |b: usize| [b / SIDE / SIDE, b / SIDE % SIDE, b % SIDE].map(|v| (v * BIN + BIN / 2) as u8);
+    let mut count = vec![0usize; SIDE * SIDE * SIDE];
+    px.iter().for_each(|c| count[bin(c.map(|v| v as usize / BIN))] += 1);
+    // 隣の刻みも合わせた数
+    let mut near = vec![0usize; count.len()];
+    for b in (0..count.len()).filter(|b| count[*b] > 0) {
+        let c = [b / SIDE / SIDE, b / SIDE % SIDE, b % SIDE];
+        for d in 0..27 {
+            let e = [c[0] + d / 9, c[1] + d / 3 % 3, c[2] + d % 3];
+            if e.iter().all(|v| (1..=SIDE).contains(v)) {
+                near[bin(e.map(|v| v - 1))] += count[b];
+            }
+        }
+    }
+    let least = |share: f64| (share * (w * h) as f64) as usize;
+    let pw = w + 2;
+    let mut m = Vec::new();
+    let mut out: Vec<(usize, Vec<bool>)> = Vec::new();
+    for _ in 0..BLOBS {
+        let Some(best) = (0..near.len()).max_by_key(|b| near[*b]).filter(|b| near[*b] >= least(BLOB)) else { break };
+        let c = color(best);
+        let alike = |a: [u8; 3], d: u8| (a[0].abs_diff(c[0]) <= d) & (a[1].abs_diff(c[1]) <= d) & (a[2].abs_diff(c[2]) <= d);
+        (0..near.len()).filter(|b| alike(color(*b), ALIKE[0])).for_each(|b| near[b] = 0);
+        for d in ALIKE {
+            // まわりに 1 画素の余白を付けて、画像の外に出ないかを確かめずに隣を見る
+            let mut left = vec![false; pw * (h + 2)];
+            for (row, line) in left.chunks_exact_mut(pw).skip(1).zip(px.chunks_exact(w)) {
+                row[1..].iter_mut().zip(line).for_each(|(l, p)| *l = alike(*p, d));
+            }
+            for i in pw..pw * (h + 1) {
+                if !std::mem::replace(&mut left[i], false) {
+                    continue;
+                }
+                m.clear();
+                m.push(i);
+                let mut k = 0;
+                while k < m.len() {
+                    for j in [m[k] - pw, m[k] - 1, m[k] + 1, m[k] + pw] {
+                        if std::mem::replace(&mut left[j], false) {
+                            m.push(j);
+                        }
+                    }
+                    k += 1;
+                }
+                if m.len() < least(BLOB) {
+                    continue;
+                }
+                m.iter_mut().for_each(|i| *i = (*i / pw - 1) * w + *i % pw - 1);
+                let Some(mask) = whole(&m, w, h) else { continue };
+                let n = mask.iter().filter(|m| **m).count();
+                // 同じ塊を 2 度は返さない
+                let same = |(m, o): &(usize, Vec<bool>)| {
+                    let both = || o.iter().zip(&mask).filter(|(a, b)| **a && **b).count();
+                    let near = |both: usize| both as f64 > 0.97 * (n + m - both) as f64;
+                    near(n.min(*m)) && near(both())
+                };
+                if (least(AREA)..=least(1.0 - BROAD)).contains(&n) && !out.iter().any(same) {
+                    out.push((n, mask));
+                }
+            }
+        }
+    }
+    out.into_iter().map(|(_, m)| m).collect()
+}
+
+/// 塊の輪郭のどこでも、内外の色が 1 つの式に合えば、その式と、式の成り立つ割合
+fn outlined(rim: &Rim) -> Option<(Mix, f64)> {
+    let blank = rim.iter().filter(|p| step(&p.1.0, &p.1.1) < STEP_SURE).count();
+    if rim.len() < RIM || blank as f64 > BLOB_BLANK * rim.len() as f64 {
+        return None;
+    }
+    let mix = fit_by(&rim.iter().map(|p| p.1).collect::<Vec<_>>(), false);
+    let hit = traced(rim, &mix, RIM_CORR);
+    if hit == 0.0 {
+        return None;
+    }
+    let (all, worst) = fine(&agree(rim, &mix).1, FINE_NEAR);
+    (all >= FINE_CORR && worst >= FINE_PART).then_some((mix, hit))
+}
+
+/// 範囲を、距離 CLOSE まで広げる
+fn grow(mask: Vec<bool>, w: usize, h: usize) -> Vec<bool> {
+    const R: usize = CLOSE as usize;
+    // 行の中での、一番近い範囲の画素までの距離 (R を超えたら R + 1)
+    let mut along = vec![R as u8 + 1; w * h];
+    for (row, m) in along.chunks_exact_mut(w).zip(mask.chunks_exact(w)) {
+        let mut d = R as u8 + 1;
+        for x in 0..w {
+            d = if m[x] { 0 } else { (d + 1).min(R as u8 + 1) };
+            row[x] = d;
+        }
+        d = R as u8 + 1;
+        for x in (0..w).rev() {
+            d = if m[x] { 0 } else { (d + 1).min(R as u8 + 1) };
+            row[x] = row[x].min(d);
+        }
+    }
+    let mut out = vec![false; w * h];
+    for (y, row) in out.chunks_exact_mut(w).enumerate() {
+        for v in y.saturating_sub(R)..(y + R + 1).min(h) {
+            let reach = (R * R - y.abs_diff(v) * y.abs_diff(v)).isqrt() as u8;
+            row.iter_mut().zip(&along[v * w..][..w]).for_each(|(o, d)| *o |= *d <= reach);
+        }
+    }
+    out
+}
+
+/// 塊の、CLOSE までの切れ目と、穴を埋めたもの
+fn whole(block: &[usize], w: usize, h: usize) -> Option<Vec<bool>> {
+    // 塊のある範囲。閉じる幅より広く余白を取れば、外は変わらない
+    let pad = CLOSE as usize + 2;
+    let span = |n: usize, f: &dyn Fn(usize) -> usize| {
+        let (a, b) = block.iter().map(|&i| f(i)).fold((n, 0), |(a, b), v| (a.min(v), b.max(v)));
+        (a.saturating_sub(pad), (b + 1 + pad).min(n))
+    };
+    let ((x0, x1), (y0, y1)) = (span(w, &|i| i % w), span(h, &|i| i / w));
+    let (bw, bh) = (x1.checked_sub(x0)?, y1 - y0);
+    let mut part = vec![false; bw * bh];
+    block.iter().for_each(|&i| part[(i / w - y0) * bw + i % w - x0] = true);
+    // 小さな切れ目を閉じてから、穴 (上に載った文字や図) を埋める
+    let far = grow(part, bw, bh).into_iter().map(|m| !m).collect();
+    let part: Vec<bool> = grow(far, bw, bh).into_iter().map(|m| !m).collect();
+    let part = flat::fill_inside(&part, bw, bh);
+    let mut mask = vec![false; w * h];
+    part.chunks_exact(bw).enumerate().for_each(|(y, r)| mask[(y0 + y) * w + x0..][..bw].copy_from_slice(r));
+    Some(mask)
 }
 
 /// 後から見つけた面 new を、見つけた面 out に加える。hit は、輪郭のうち式の成り立つ割合。taken は、out の面の占める所。
@@ -701,13 +859,18 @@ pub(super) fn settle(out: &mut Vec<(Veil, f64)>, taken: &mut [bool], new: Veil, 
     taken.iter_mut().enumerate().for_each(|(i, t)| *t = out.iter().any(|(v, _)| v.face[i]));
 }
 
-/// 同じ面を別の縁からもう一度見つけたもの (範囲の SAME 以上が互いに重なる) を、先に見つけた方にまとめる
-pub fn join(veils: impl IntoIterator<Item = Veil>) -> Vec<Veil> {
+/// 同じ面の範囲か (SAME 以上が互いに重なる)
+fn same(a: &[bool], b: &[bool]) -> bool {
     let size = |f: &[bool]| f.iter().filter(|f| **f).count();
-    let common = |a: &[bool], b: &[bool]| a.iter().zip(b).filter(|(a, b)| **a && **b).count();
+    let common = a.iter().zip(b).filter(|(a, b)| **a && **b).count();
+    common as f64 >= SAME * size(a).max(size(b)) as f64
+}
+
+/// 同じ面を別の縁からもう一度見つけたものを、先に見つけた方にまとめる
+pub fn join(veils: impl IntoIterator<Item = Veil>) -> Vec<Veil> {
     let mut out: Vec<Veil> = Vec::new();
     for v in veils {
-        match out.iter_mut().find(|u| common(&u.face, &v.face) as f64 >= SAME * size(&u.face).max(size(&v.face)) as f64) {
+        match out.iter_mut().find(|u| same(&u.face, &v.face)) {
             Some(u) => {
                 u.body.extend(&v.body);
                 u.body.sort_unstable();
@@ -942,9 +1105,29 @@ type Rim = Vec<([f64; 2], (Rgb, Rgb))>;
 /// 範囲の輪郭に沿った、すぐ内側と外側の色の組。輪郭が枠線の縁か、ぼけた縁なら空。縁の向きは、まわりで範囲の外にある画素の向きから決める。
 /// 画像の外周と、角や細い所で内か外の色を取れない画素は使わない
 fn rim(px: &[[u8; 3]], w: usize, h: usize, mask: &[bool]) -> Rim {
+    // 上の行から順に 1 つおきなので、縦の辺は左右の片側だけになることがある。縁から見つけた面のしきい値は、この選び方で決めた
+    rim_at(px, w, h, mask, edge(mask, w, h).step_by(2))
+}
+
+/// 範囲の縁の画素
+fn edge(mask: &[bool], w: usize, h: usize) -> impl Iterator<Item = usize> {
+    (0..w * h).filter(move |&i| mask[i] && flat::neighbors(i, w, h).any(|j| !mask[j]))
+}
+
+/// 画素を行ごとに 1 つおきに選ぶ。始まりは行ごとに交互にずらすので、行に左右の縁の 2 つしか無くても、片側だけにはならない
+fn every_other(edge: impl Iterator<Item = usize>, w: usize) -> impl Iterator<Item = usize> {
+    let (mut row, mut skip) = (usize::MAX, false);
+    edge.filter(move |i| {
+        skip = if i / w == row { !skip } else { i / w % 2 == 1 };
+        row = i / w;
+        !skip
+    })
+}
+
+/// 縁の画素 edge での、すぐ内側と外側の色の組 (rim)
+fn rim_at(px: &[[u8; 3]], w: usize, h: usize, mask: &[bool], edge: impl Iterator<Item = usize>) -> Rim {
     const AROUND: i64 = 5;
     let at = |x: f64, y: f64| ((0.0..w as f64).contains(&x) && (0.0..h as f64).contains(&y)).then(|| y as usize * w + x as usize);
-    let edge = (0..w * h).filter(|&i| mask[i] && flat::neighbors(i, w, h).any(|j| !mask[j]));
     let mut deep = [0; 2];
     let mut jumps = Vec::new();
     let mut pair = |i: usize| {
@@ -980,7 +1163,7 @@ fn rim(px: &[[u8; 3]], w: usize, h: usize, mask: &[bool]) -> Rim {
         }
         Some(([x, y], (inner, outer)))
     };
-    let all: Rim = edge.step_by(2).filter_map(&mut pair).collect();
+    let all: Rim = edge.filter_map(&mut pair).collect();
     jumps.sort_unstable_by(f64::total_cmp);
     let sharp = jumps.get(jumps.len().saturating_sub(1) / 2).is_some_and(|j| *j >= SHARP);
     if sharp && deep[1] as f64 >= INNER_NEAR * (deep[0] + deep[1]) as f64 { all } else { Vec::new() }
@@ -1003,23 +1186,30 @@ fn traced(rim: &Rim, mix: &Mix, corr: f64) -> f64 {
     }
     let all = fit_by(&rim.iter().map(|p| p.1).collect::<Vec<_>>(), false);
     let fair = all.is_veil(corr) && all.residual <= RIM_RESIDUAL;
-    if fair && fine(&good) >= FINE_CORR { hit } else { 0.0 }
+    if fair && fine(&good, FINE).0 >= FINE_CORR { hit } else { 0.0 }
 }
 
-/// 輪郭に沿った内外の色の、細かい揺れ (まわり FINE px の平均からのずれ) の相関
-fn fine(rim: &Rim) -> f64 {
-    let (mut both, mut inner, mut outer) = (0.0, 0.0, 0.0);
+/// 輪郭に沿った内外の色の、細かい揺れ (まわり near px の平均からのずれ) の相関と、輪郭を右上・右下・左上・左下に分けたときの、一番低い所の相関
+fn fine(rim: &Rim, near: f64) -> (f64, f64) {
+    let n = rim.len().max(1) as f64;
+    let mid: [f64; 2] = std::array::from_fn(|k| rim.iter().map(|p| p.0[k]).sum::<f64>() / n);
+    // 4 か所それぞれの、画素の数と、内 × 外・内 × 内・外 × 外の和
+    let mut parts = [(0, [0.0; 3]); 4];
     for ([x, y], (i, o)) in rim {
-        let near = rim.iter().filter(|([u, v], _)| (u - x).hypot(v - y) <= FINE);
+        let near = rim.iter().filter(|([u, v], _)| (u - x).hypot(v - y) <= near);
         let (n, si, so) = near.fold((0.0, [0.0; 3], [0.0; 3]), |(n, si, so): (f64, Rgb, Rgb), (_, (i, o))| {
             (n + 1.0, std::array::from_fn(|c| si[c] + i[c]), std::array::from_fn(|c| so[c] + o[c]))
         });
+        let (count, sums) = &mut parts[2 * (*x < mid[0]) as usize + (*y > mid[1]) as usize];
+        *count += 1;
         for c in 0..3 {
             let (a, b) = (i[c] - si[c] / n, o[c] - so[c] / n);
-            (both, inner, outer) = (both + a * b, inner + a * a, outer + b * b);
+            sums.iter_mut().zip([a * b, a * a, b * b]).for_each(|(s, v)| *s += v);
         }
     }
-    both / (inner * outer).sqrt().max(1e-9)
+    let corr = |[both, inner, outer]: [f64; 3]| both / (inner * outer).sqrt().max(1e-9);
+    let all = parts.iter().fold([0.0; 3], |a, (_, s)| std::array::from_fn(|k| a[k] + s[k]));
+    (corr(all), parts.iter().filter(|(n, _)| *n >= FINE_LEAST).map(|(_, s)| corr(*s)).fold(1.0, f64::min))
 }
 
 /// 縁の内側から、辺を越えずに、式で作れる色の画素を集める。
@@ -1065,26 +1255,7 @@ fn gather(made: &[bool], w: usize, h: usize, q: &Cut, bounds: &[Line]) -> (Vec<u
 
 /// 集めた塊の穴を埋め、輪郭が縁に乗っているかを測る
 fn enclose(made: &[bool], w: usize, h: usize, bounds: &[Line], marks: &[[Vec<Mark>; 2]; 2], block: &[usize]) -> Option<Region> {
-    // 塊のある範囲。閉じる幅より広く余白を取れば、外は変わらない
-    let pad = CLOSE as usize + 2;
-    let span = |n: usize, f: &dyn Fn(usize) -> usize| {
-        let (a, b) = block.iter().map(|&i| f(i)).fold((n, 0), |(a, b), v| (a.min(v), b.max(v)));
-        (a.saturating_sub(pad), (b + 1 + pad).min(n))
-    };
-    let ((x0, x1), (y0, y1)) = (span(w, &|i| i % w), span(h, &|i| i / w));
-    let (bw, bh) = (x1.checked_sub(x0)?, y1 - y0);
-    let mut part = vec![false; bw * bh];
-    block.iter().for_each(|&i| part[(i / w - y0) * bw + i % w - x0] = true);
-    // 小さな切れ目を閉じてから、穴 (上に載った文字や図) を埋める
-    let wide: Vec<bool> = crate::eval::distance_to(&part, bw, bh)?.iter().map(|d| *d > CLOSE).collect();
-    if let Some(d) = crate::eval::distance_to(&wide, bw, bh) {
-        part.iter_mut().zip(&d).for_each(|(m, d)| *m |= *d > CLOSE);
-    } else {
-        part.fill(true);
-    }
-    let part = flat::fill_inside(&part, bw, bh);
-    let mut mask = vec![false; w * h];
-    part.chunks_exact(bw).enumerate().for_each(|(y, r)| mask[(y0 + y) * w + x0..][..bw].copy_from_slice(r));
+    let mask = whole(block, w, h)?;
     let area = mask.iter().filter(|m| **m).count();
     // 画像の外周は、輪郭に数えない
     let edge: Vec<usize> = (0..w * h).filter(|&i| mask[i] && flat::neighbors(i, w, h).any(|j| !mask[j])).collect();
