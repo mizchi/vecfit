@@ -111,6 +111,12 @@ pub fn run(cmd: Cmd) {
             measure::run(&images, out_dir.as_deref(), k as usize, load(model).as_ref(), threads)
         }
         Cmd::Eval { images, out_dir, model, threads } => {
+            // 測った後で採点できないと分かると、ほかの画像の結果まで失う
+            let missing = truth::missing(&images);
+            if !missing.is_empty() {
+                missing.iter().for_each(|f| eprintln!("{}: 採点に要るファイルが無い", f.display()));
+                std::process::exit(2);
+            }
             let model = load(model);
             if let Some(d) = &out_dir {
                 std::fs::create_dir_all(d).unwrap();

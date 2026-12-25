@@ -130,6 +130,8 @@ node experiments/mixed/scenes.mjs
 ./target/release/vecfit mixed eval $(ls data/mixed/test/*.png | grep -v truth) --out-dir /tmp/mixed-eval
 ```
 
+`a.png` や `a.jpg` の採点には、同じ場所の `a.truth.png`（写真を赤、図形を緑、文字を青で塗ったもの）と `a.lines.tsv`（文字の行の枠）を使う。1 つでも無ければ、無いファイルをすべて挙げて、測らずに終わる。
+
 指標は、種類ごとの画素の IoU、画素の正解率、無地の割合と、無地を除いた画素の正解率、行の適合率・再現率（枠の半分以上が合えば正解）、面積の割合の誤差（画像ごとの差の絶対値の平均、ポイント）。
 
 ### 結果
