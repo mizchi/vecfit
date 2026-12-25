@@ -13,6 +13,8 @@
 //!    弱い候補と、辺を外したものは、広い面に限り、輪郭の条件も厳しくする
 //! 6. それでも面とみなせなければ、同じ式に合う縁から上下左右を 1 本ずつ選んで四角形を作り、その 4 辺で確かめる (corner, quad)。
 //!    面の上の文字や、面と似た色の写真で、色から集めた領域の形が崩れていても、縁がそろっていれば見つかる
+//! 7. 広い面は、輪郭の一部しか直線の縁に乗っていなくても、輪郭に沿って並べた内外の色が同じ式に合えば残す (rim, traced)。
+//!    残りの辺がどれも画像の外周で、縁が 1 本しか見えない面も、その縁の端から端までの色で確かめる (half)
 
 use super::flat;
 
@@ -79,6 +81,31 @@ const SIDES_RESIDUAL: f64 = 5.0;
 const OPEN_HIT: f64 = 0.5;
 const OPEN_MISS: f64 = 0.3;
 const OPEN_RESIDUAL: f64 = 8.0;
+/// 広い面は、輪郭が直線の縁に乗っていなくても、輪郭に沿った内外の色が式に合うかで確かめる:
+/// 式の成り立つ割合の下限、当て直した相関の下限、残差の上限、使う画素の数の下限
+const RIM_HIT: f64 = 0.6;
+const RIM_CORR: f64 = 0.6;
+const RIM_RESIDUAL: f64 = 5.0;
+const RIM: usize = 25;
+/// 輪郭のすぐ外の色のうち、面の色で作れるものの割合の上限。外も作れる色ばかりなら、縁とはいえない。
+/// 調整用の画像の正しい面では 0.56 まで、取り違えでは 0.91 だった
+const RIM_MADE: f64 = 0.7;
+/// 輪郭に沿った色から、まわり FINE px の平均を引いた残り (細かい揺れ) の、内と外の相関の下限。
+/// 白い本や壁のような明るい物の縁でも、なだらかな明るさの変化は内と外で同じになるが、細かい模様は続かない。
+/// 調整用の画像では、正しい面 93 個のうち 87 個が 0.33 以上で、取り違え 13 個のうち 10 個がそれより低かった
+const FINE: f64 = 24.0;
+const FINE_CORR: f64 = 0.33;
+/// 輪郭から INNER px 奥の色が、外側よりも内側の色に近い画素の割合の下限。枠線の縁を輪郭にしたときは、奥も外も
+/// 線の下の写真なので低い。調整用の画像では、正しい面は 0.72 以上で、枠線では 0.14 だった
+const INNER: f64 = 10.0;
+const INNER_NEAR: f64 = 0.5;
+/// 輪郭を 1 px 横切る間に進む色の変化の最大 (内外の色の差に対する割合) の、中央値の下限。
+/// 描いた縁は 1〜2 px で切り替わるが、写真に写った物の縁は、ぼけて広がっていることが多い。
+/// 調整用の画像では、正しい面 152 個のうち 150 個がこれ以上で、取り違え 18 個のうち 6 個がこれより低かった
+const SHARP: f64 = 0.45;
+/// 辺を外して囲み直した領域は、画像の LOOSE_AREA より狭ければ、相関の下限をこちらにする
+const LOOSE_AREA: f64 = 0.25;
+const LOOSE_CORR: f64 = 0.9;
 /// 弱い候補からできた、広くない (BROAD 未満) 四角形の、式の成り立つ縁のある割合の下限
 const SIDES_HIT_WEAK: f64 = 0.8;
 /// 縁から奥へ入った所 [px] で、縁に沿った色のばらつきが、外側の CALM 倍まで縮んでいること (もともと小さければよい)。
@@ -198,6 +225,11 @@ pub struct Veil {
 }
 
 impl Veil {
+    fn new(px: &[[u8; 3]], mix: &Mix, face: Vec<bool>) -> Veil {
+        let body = (0..px.len()).filter(|&i| face[i] && mix.makes(px[i])).collect();
+        Veil { body, face, paint: Tint::new(mix) }
+    }
+
     /// 下の写真が見えているか。不透明な面でも、縁のにじみ (JPEG や縮小による) だけで式に合うことがある
     pub fn shows(&self, px: &[[u8; 3]], w: usize, h: usize) -> bool {
         // 一番近い、面の外の画素までの距離。画像全体が面なら、比べる外の写真が無い
@@ -606,7 +638,11 @@ pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Veil> {
     let weight = |c: &Cut| c.mix.corr * (c.span[1] - c.span[0]) as f64;
     all.sort_by(|a, b| weight(b).total_cmp(&weight(a)));
     let mut taken = vec![false; w * h];
-    let mut out = Vec::new();
+    // 見つけた面と、その輪郭のうち式の成り立つ割合
+    let mut out: Vec<(Veil, f64)> = Vec::new();
+    let hit = |q: &Cut, face: &[bool]| agree(&rim(px, w, h, face), &q.mix).0;
+    // 辺で囲めた面を先に決める。見える縁が 1 本だけの面と、辺を外して輪郭の色だけで確かめた面は、後から足す
+    let mut later: Vec<(Cut, Option<Vec<bool>>)> = Vec::new();
     for q in all {
         let mid = q.line.seed((q.span[0] + q.span[1]) / 2, w);
         if taken[mid] || !calm(&q, &views[q.line.upright as usize]) {
@@ -622,19 +658,41 @@ pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Veil> {
         usual.retain(Line::level);
         usual.push(q.line);
         let slanted = usual.len() < bounds.len();
-        let first = search(px, w, h, &q, usual, &marks);
-        let found = first.or_else(|| slanted.then(|| search(px, w, h, &q, bounds.clone(), &marks))?);
-        let Some((mask, body)) = found.or_else(|| {
-            let mask = quad(px, w, h, &q, &corner(&q, &bounds, &marks), &views, &taken)?;
-            let body = (0..w * h).filter(|&i| mask[i] && q.mix.makes(px[i])).collect();
-            Some((mask, body))
-        }) else {
-            continue;
+        let mut loose: Option<Loose> = None;
+        let mut look = |bounds: Vec<Line>| {
+            let found = search(px, w, h, &q, bounds, &marks);
+            found.map_err(|l| loose = loose.take().into_iter().chain(l).max_by(|a, b| a.0.total_cmp(&b.0))).ok()
         };
-        taken.iter_mut().zip(&mask).for_each(|(t, m)| *t |= m);
-        out.push(Veil { body, face: mask, paint: Tint::new(&q.mix) });
+        let first = look(usual);
+        let found = first.or_else(|| slanted.then(|| look(bounds.clone()))?);
+        if let Some(face) = found.or_else(|| quad(px, w, h, &q, &corner(&q, &bounds, &marks), &views, &taken)) {
+            taken.iter_mut().zip(&face).for_each(|(t, m)| *t |= m);
+            let hit = hit(&q, &face);
+            out.push((Veil::new(px, &q.mix, face), hit));
+        }
+        later.push((q, loose.map(|l| l.1)));
     }
-    out
+    for (q, loose) in later {
+        let Some(face) = half(px, w, h, &q, &taken).or(loose) else { continue };
+        let hit = hit(&q, &face);
+        let new = Veil::new(px, &q.mix, face);
+        // 先に見つけた面が、同じ面の一部なら、輪郭が式によく合う方を残し、逆なら加えない。
+        // 中に重ねた別の色の面は、色が合わないので、どちらも残る
+        let part = |a: &Veil, b: &Veil| {
+            let both = a.body.iter().filter(|i| b.body.binary_search(i).is_ok()).count();
+            both as f64 >= SAME * a.body.len() as f64
+        };
+        let (inside, rest): (Vec<_>, Vec<_>) = out.into_iter().partition(|(v, _)| part(v, &new));
+        let keep = inside.iter().any(|(_, h)| *h > hit) || inside.is_empty() && rest.iter().any(|(v, _)| part(&new, v));
+        out = rest;
+        if keep {
+            out.extend(inside);
+            continue;
+        }
+        taken.iter_mut().zip(&new.face).for_each(|(t, m)| *t |= m);
+        out.push((new, hit));
+    }
+    out.into_iter().map(|(v, _)| v).collect()
 }
 
 /// 同じ面を別の縁からもう一度見つけたもの (範囲の SAME 以上が互いに重なる) を、先に見つけた方にまとめる
@@ -676,7 +734,11 @@ fn calm(q: &Cut, view: &View) -> bool {
     DEEP.iter().filter_map(|d| spread(q.line.below, *d)).any(|s| s <= (CALM * outer).max(VARIED))
 }
 
-/// 縁 q から、辺 bounds の中で色の合う所を集め、透ける面とみなせれば、その領域と面の画素を返す
+/// 輪郭に沿った色だけで確かめた領域: 式の成り立つ割合と範囲
+type Loose = (f64, Vec<bool>);
+
+/// 縁 q から、辺 bounds の中で色の合う所を集め、直線の縁か、輪郭に沿った色で、透ける面とみなせれば、その領域を返す。
+/// みなせなければ、辺を外した領域のうち、輪郭に沿った色が式に一番よく合うものを返す
 fn search(
     px: &[[u8; 3]],
     w: usize,
@@ -684,24 +746,35 @@ fn search(
     q: &Cut,
     mut bounds: Vec<Line>,
     marks: &[[Vec<Mark>; 2]; 2],
-) -> Option<(Vec<bool>, Vec<usize>)> {
+) -> Result<Vec<bool>, Option<Loose>> {
     let made: Vec<bool> = px.iter().map(|c| q.mix.makes(*c)).collect();
     let around = |b: &[Line], block: &[usize]| enclose(&made, w, h, b, marks, block);
     let (mut block, mut stops) = gather(&made, w, h, q, &bounds);
-    let mut best = around(&bounds, &block)?;
+    let Some(mut best) = around(&bounds, &block) else { return Err(None) };
     // 透けて見える模様の縁を、面の辺と取り違えて、面が切れていることがある。面とみなせなければ、辺を 1 本外して囲み直し、
     // みなせるもののうち一番広いものを採る。みなせるなら、ほかの辺も、外しても面とみなせる限り外して広げる。
     // 広い面は、どちらの場合も厳しい方の条件で確かめる。
     // 外しても塊が変わらない辺は、外しても結果は変わらない
+    // 直線の縁に乗っていない所の多い、広い領域は、輪郭に沿った色で確かめる
+    let fits = |r: &Region, corr: f64| if r.area < BROAD { 0.0 } else { traced(&rim(px, w, h, &r.mask), &q.mix, corr) };
     let mut found = best.is_veil(q, false);
+    // 囲んだままの領域の輪郭も式に合うなら、辺を外した領域は、輪郭が同じかそれ以上に式に合うものだけを採る
+    let first = if found { 0.0 } else { fits(&best, RIM_CORR) };
+    let mut loose: Option<Loose> = None;
     if !found && best.on >= ON_AGAIN {
         for k in (0..bounds.len() - 1).filter(|k| stops[*k]) {
             let rest: Vec<Line> = bounds.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, b)| *b).collect();
-            let wider = gather(&made, w, h, q, &rest).0;
+            let (wider, _) = gather(&made, w, h, q, &rest);
             if wider.len() <= block.len() || (wider.len() as f64) < BROAD / 2.0 * (w * h) as f64 {
                 continue;
             }
-            if let Some(r) = around(&rest, &wider).filter(|r| r.is_veil(q, true) && (!found || r.body.len() > best.body.len())) {
+            let Some(r) = around(&rest, &wider) else { continue };
+            let hit = fits(&r, if r.area < LOOSE_AREA { LOOSE_CORR } else { RIM_CORR });
+            if !r.is_veil(q, true) || hit < first {
+                if hit > loose.as_ref().map_or(0.0, |l| l.0) {
+                    loose = Some((hit, r.mask));
+                }
+            } else if !found || r.size > best.size {
                 (best, found) = (r, true);
             }
         }
@@ -714,12 +787,16 @@ fn search(
             let (wider, next) = gather(&made, w, h, q, &bounds);
             let more = wider.len() > block.len();
             match more.then(|| around(&bounds, &wider)).flatten().filter(|r| r.is_veil(q, r.area >= BROAD)) {
-                Some(r) if r.body.len() > best.body.len() => (best, block, stops) = (r, wider, next),
+                Some(r) if r.size > best.size => (best, block, stops) = (r, wider, next),
                 _ => bounds.insert(k, l),
             }
         }
     }
-    found.then_some((best.mask, best.body))
+    match loose {
+        Some((hit, wider)) if !found && first > 0.0 && hit >= first => Ok(wider),
+        _ if found || first > 0.0 => Ok(best.mask),
+        _ => Err(loose),
+    }
 }
 
 /// 四角形の辺 (上・下・左・右)。None は画像の外周
@@ -839,6 +916,106 @@ fn quad(px: &[[u8; 3]], w: usize, h: usize, q: &Cut, sides: &Sides, views: &[Vie
     (closed && seen as f64 <= TAKEN * area as f64 || sure()).then_some(mask)
 }
 
+/// 縁 q から画像の外周までが、すべて 1 つの面か (縁が 1 本しか見えない帯やパネル)。
+/// taken は、先に見つけた面
+fn half(px: &[[u8; 3]], w: usize, h: usize, q: &Cut, taken: &[bool]) -> Option<Vec<bool>> {
+    let mask: Vec<bool> = (0..w * h).map(|i| q.line.holds(i, w)).collect();
+    let share = |n: usize| n as f64 / (w * h) as f64;
+    let area = share(mask.iter().filter(|m| **m).count());
+    let rest = || (0..w * h).filter(|&i| mask[i] && !taken[i]);
+    let (left, made) = (rest().count(), rest().filter(|&i| q.mix.makes(px[i])).count());
+    if !(BROAD..=1.0 - BROAD).contains(&area) || share(left) < AREA || (made as f64) < SIDES_FILL * left as f64 {
+        return None;
+    }
+    (traced(&rim(px, w, h, &mask), &q.mix, RIM_CORR) > 0.0).then_some(mask)
+}
+
+/// 輪郭の画素の位置と、すぐ内側・外側の色
+type Rim = Vec<([f64; 2], (Rgb, Rgb))>;
+
+/// 範囲の輪郭に沿った、すぐ内側と外側の色の組。輪郭が枠線の縁か、ぼけた縁なら空。縁の向きは、まわりで範囲の外にある画素の向きから決める。
+/// 画像の外周と、角や細い所で内か外の色を取れない画素は使わない
+fn rim(px: &[[u8; 3]], w: usize, h: usize, mask: &[bool]) -> Rim {
+    const AROUND: i64 = 5;
+    let at = |x: f64, y: f64| ((0.0..w as f64).contains(&x) && (0.0..h as f64).contains(&y)).then(|| y as usize * w + x as usize);
+    let edge = (0..w * h).filter(|&i| mask[i] && flat::neighbors(i, w, h).any(|j| !mask[j]));
+    let mut deep = [0; 2];
+    let mut jumps = Vec::new();
+    let mut pair = |i: usize| {
+        let (x, y) = ((i % w) as f64, (i / w) as f64);
+        let near = (-AROUND..=AROUND).flat_map(|dy| (-AROUND..=AROUND).map(move |dx| (dx as f64, dy as f64)));
+        let out = near.filter(|(dx, dy)| at(x + dx, y + dy).is_some_and(|j| !mask[j]));
+        let (nx, ny) = out.fold((0.0, 0.0), |s, d| (s.0 + d.0, s.1 + d.1));
+        let far = f64::hypot(nx, ny);
+        // 縁を横切る線の上の、外へ d 進んだ画素
+        let across = |d: f64| at((x + d * nx / far).round(), (y + d * ny / far).round());
+        // 縁から from だけ離れた所から 3px の平均。にじみの画素は避ける
+        let mean = |from: f64, inside: bool| {
+            (0..3).try_fold([0.0; 3], |sum: Rgb, k| {
+                let d = (from + k as f64) * if inside { -1.0 } else { 1.0 };
+                let j = across(d).filter(|j| mask[*j] == inside)?;
+                Some(std::array::from_fn(|c| sum[c] + px[j][c] as f64 / 3.0))
+            })
+        };
+        if far == 0.0 {
+            return None;
+        }
+        let (inner, outer) = (mean(2.0, true)?, mean(3.0, false)?);
+        if let Some(c) = mean(INNER, true) {
+            deep[(step(&c, &inner) < step(&c, &outer)) as usize] += 1;
+        }
+        let way: Rgb = std::array::from_fn(|c| outer[c] - inner[c]);
+        let long = way.iter().map(|v| v * v).sum::<f64>();
+        // 内側を 0、外側を 1 とした、縁を横切る間の色
+        let part = |d: i64| across(d as f64).map(|j| (0..3).map(|c| (px[j][c] as f64 - inner[c]) * way[c]).sum::<f64>() / long);
+        let run: Option<Vec<f64>> = (-4..=5).map(part).collect();
+        if let Some(run) = run.filter(|_| step(&inner, &outer) >= STEP_SURE) {
+            jumps.push(run.windows(2).map(|p| p[1] - p[0]).fold(0.0, f64::max));
+        }
+        Some(([x, y], (inner, outer)))
+    };
+    let all: Rim = edge.step_by(2).filter_map(&mut pair).collect();
+    jumps.sort_unstable_by(f64::total_cmp);
+    let sharp = jumps.get(jumps.len().saturating_sub(1) / 2).is_some_and(|j| *j >= SHARP);
+    if sharp && deep[1] as f64 >= INNER_NEAR * (deep[0] + deep[1]) as f64 { all } else { Vec::new() }
+}
+
+/// 輪郭に沿った内外の色の組のうち、式 mix の成り立つ割合と、その組
+fn agree(rim: &Rim, mix: &Mix) -> (f64, Rim) {
+    let limit = (2.0 * mix.residual).max(8.0);
+    let holds = |(i, o): &(Rgb, Rgb)| mix.miss(i, o) <= limit && step(i, o) >= STEP_SURE;
+    let good: Rim = rim.iter().filter(|p| holds(&p.1)).copied().collect();
+    (good.len() as f64 / rim.len().max(1) as f64, good)
+}
+
+/// 輪郭に沿った内外の色の組のうち、式 mix の成り立つ割合。面の輪郭とみなせなければ 0。corr は、当て直した相関の下限
+fn traced(rim: &Rim, mix: &Mix, corr: f64) -> f64 {
+    let (hit, good) = agree(rim, mix);
+    let made = rim.iter().filter(|p| mix.makes(p.1.1.map(|v| v.round() as u8))).count();
+    if rim.len() < RIM || hit < RIM_HIT || made as f64 > RIM_MADE * rim.len() as f64 {
+        return 0.0;
+    }
+    let all = fit_by(&rim.iter().map(|p| p.1).collect::<Vec<_>>(), false);
+    let fair = all.is_veil(corr) && all.residual <= RIM_RESIDUAL;
+    if fair && fine(&good) >= FINE_CORR { hit } else { 0.0 }
+}
+
+/// 輪郭に沿った内外の色の、細かい揺れ (まわり FINE px の平均からのずれ) の相関
+fn fine(rim: &Rim) -> f64 {
+    let (mut both, mut inner, mut outer) = (0.0, 0.0, 0.0);
+    for ([x, y], (i, o)) in rim {
+        let near = rim.iter().filter(|([u, v], _)| (u - x).hypot(v - y) <= FINE);
+        let (n, si, so) = near.fold((0.0, [0.0; 3], [0.0; 3]), |(n, si, so): (f64, Rgb, Rgb), (_, (i, o))| {
+            (n + 1.0, std::array::from_fn(|c| si[c] + i[c]), std::array::from_fn(|c| so[c] + o[c]))
+        });
+        for c in 0..3 {
+            let (a, b) = (i[c] - si[c] / n, o[c] - so[c] / n);
+            (both, inner, outer) = (both + a * b, inner + a * a, outer + b * b);
+        }
+    }
+    both / (inner * outer).sqrt().max(1e-9)
+}
+
 /// 縁の内側から、辺を越えずに、式で作れる色の画素を集める。
 /// 2 つめの返り値は、辺ごとに、その 1 本だけに止められた画素があったか。無い辺は、外しても集まるものは変わらない
 fn gather(made: &[bool], w: usize, h: usize, q: &Cut, bounds: &[Line]) -> (Vec<usize>, Vec<bool>) {
@@ -919,15 +1096,15 @@ fn enclose(made: &[bool], w: usize, h: usize, bounds: &[Line], marks: &[[Vec<Mar
     let ratio = |n: usize| n as f64 / edge.len().max(1) as f64;
     let held = ratio(edge.iter().filter(|i| mark(i) == Some(&Mark::Hit)).count());
     let blank = ratio(edge.iter().filter(|i| mark(i) == Some(&Mark::Blank)).count());
-    let body = (0..w * h).filter(|&i| mask[i] && made[i]).collect();
-    Some(Region { mask, body, area: area as f64 / (w * h) as f64, on: ratio(on), held, blank })
+    let size = (0..w * h).filter(|&i| mask[i] && made[i]).count();
+    Some(Region { mask, size, area: area as f64 / (w * h) as f64, on: ratio(on), held, blank })
 }
 
 struct Region {
     /// 穴を埋めた領域
     mask: Vec<bool>,
-    /// そのうち、式で作れる色の画素
-    body: Vec<usize>,
+    /// そのうち、式で作れる色の画素の数
+    size: usize,
     /// 広さ (画像に対する割合)
     area: f64,
     /// 輪郭のうち、縁に乗っている割合と、そこで式が成り立っている割合
