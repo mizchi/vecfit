@@ -5,7 +5,8 @@ use super::measure::{self, contrast};
 use super::model::{self, Grid};
 use super::palette;
 use super::ramp;
-use super::segment::{Class, segment, segment_restored};
+use super::segment::{Class, Segmented, segment, segment_restored};
+use super::veil::{Tint, Veil};
 use super::vit::Vit;
 
 const W: usize = 320;
@@ -382,7 +383,7 @@ fn translucent_shapes_are_graphic() {
 /// 透ける面として見つけた画素が、inside とどれだけ重なるか (IoU)
 fn veil_overlap(px: &[[u8; 3]], inside: impl Fn(usize, usize) -> bool) -> f64 {
     let mut found = vec![false; W * H];
-    super::veil::find(px, W, H).iter().flatten().for_each(|&i| found[i] = true);
+    super::veil::find(px, W, H).iter().flat_map(|v| &v.body).for_each(|&i| found[i] = true);
     let both = (0..W * H).filter(|&i| found[i] && inside(i % W, i / W)).count() as f64;
     let either = (0..W * H).filter(|&i| found[i] || inside(i % W, i / W)).count() as f64;
     both / either
@@ -461,7 +462,7 @@ fn sides_leaving_the_image_do_not_panic() {
             fill(&mut px, [0, 0, W, H], |x, y| vivid(x + seed, y));
             blend(&mut px, 0.8, c, inside);
             let mut found = vec![false; W * H];
-            super::veil::find(&px, W, H).iter().flatten().for_each(|&i| found[i] = true);
+            super::veil::find(&px, W, H).iter().flat_map(|v| &v.body).for_each(|&i| found[i] = true);
             let both = (0..W * H).filter(|&i| found[i] && inside(i % W, i / W)).count() as f64;
             let either = (0..W * H).filter(|&i| found[i] || inside(i % W, i / W)).count() as f64;
             assert!(both / either > 0.9, "{tilt} {row} {left} {flip} {seed}: {:.3}", both / either);
@@ -629,7 +630,7 @@ fn measures_shares_and_vectorizes_only_flat_parts() {
     assert_eq!(r.photos.len(), 1);
     // 図形は白地と青の 2 色、文字は 1 色
     assert_eq!((r.graphic.colors, r.text.colors), (2, 1));
-    assert_eq!(r.colors[0].0, [255; 3]);
+    assert_eq!(r.colors[0].color, [255; 3]);
     assert!(r.de.unwrap() < 0.5, "{:?}", r.de);
     // 写真の所は何も描かない: 描いても背景の白のまま
     let out = crate::render(&r.svg, W as u32, H as u32);
@@ -677,13 +678,13 @@ fn drawn_gradient_becomes_one_fill() {
     for (r, tol, de) in
         [(measure::measure(&px, &px, W, H, &segment(&px, W, H), 1), 2, 0.4), (measure::measure(&noisy, &clean, W, H, &s, 16), 6, 1.0)]
     {
-        let ramps: Vec<_> = r.colors.iter().filter(|c| !c.2.is_empty()).collect();
+        let ramps: Vec<_> = r.colors.iter().filter(|c| !c.stops.is_empty()).collect();
         assert_eq!((ramps.len(), r.graphic.colors), (1, 2), "{:?}", r.colors);
-        assert_near(&ramps[0].2, &[a, b], tol);
-        assert!(ramps[0].1 as f64 > 0.9 * (W * H - W * 12 - 4 * 60 * 6 - 8 * 240 - 5000) as f64, "{}", ramps[0].1);
+        assert_near(&ramps[0].stops, &[a, b], tol);
+        assert!(ramps[0].area as f64 > 0.9 * (W * H - W * 12 - 4 * 60 * 6 - 8 * 240 - 5000) as f64, "{}", ramps[0].area);
         // 縁のにじみは、選んだ色 (上限が 1 色のとき、青だけ) と勾配の、近い方に分かれる
         let blue = (W * 12 + 2 * 60 * 6 + 2 * 48 * 6) as f64 + 40f64.powi(2) * std::f64::consts::PI;
-        assert!((r.colors[1].1 as f64 / blue - 1.0).abs() < 0.01, "{} {blue}", r.colors[1].1);
+        assert!((r.colors[1].area as f64 / blue - 1.0).abs() < 0.01, "{} {blue}", r.colors[1].area);
         assert!(r.de.unwrap() < de, "{:?}", r.de);
         assert_eq!((r.svg.matches("<linearGradient").count(), r.svg.matches("url(#").count()), (1, 1));
         assert!(r.graphic.bytes < 450, "{}", r.graphic.bytes);
@@ -698,7 +699,7 @@ fn radial_and_bent_gradients_keep_their_stops() {
     fill(&mut px, [0, 0, W, H], |x, y| mix(c[0], c[1], (x as f64 - 120.0).hypot(y as f64 - 100.0) / 240.0));
     let r = painted(&px);
     let far = (W as f64 - 121.0).hypot(H as f64 - 101.0) / 240.0;
-    assert_near(&r.colors[0].2, &[c[0], mix(c[0], c[1], far)], 3);
+    assert_near(&r.colors[0].stops, &[c[0], mix(c[0], c[1], far)], 3);
     assert!(r.svg.contains("<radialGradient") && r.colors.len() == 1 && r.de.unwrap() < 0.4, "{:?} {:?}", r.colors, r.de);
     // はっきり折れるものと、少しだけ折れるもの
     for c in [c, [[240, 150, 110], [190, 100, 90], [130, 60, 80]]] {
@@ -708,7 +709,7 @@ fn radial_and_bent_gradients_keep_their_stops() {
             |_, y| if y < 80 { mix(c[0], c[1], y as f64 / 80.0) } else { mix(c[1], c[2], (y - 80) as f64 / 159.0) },
         );
         let r = painted(&px);
-        assert_near(&r.colors[0].2, &c, 4);
+        assert_near(&r.colors[0].stops, &c, 4);
         assert!(r.colors.len() == 1 && r.de.unwrap() < 0.5, "{:?} {:?}", r.colors, r.de);
     }
 }
@@ -728,13 +729,148 @@ fn gradient_is_written_as_it_was_fitted() {
     assert!(off <= Some(1), "{off:?}");
 }
 
+/// 写真が透ける面は、透けて見える模様を描かずに、不透明度のある 1 色で塗る。色と不透明度、面を除いた下の写真が戻る
+#[test]
+fn translucent_face_becomes_one_translucent_fill() {
+    let mut photo = vec![[0; 3]; W * H];
+    fill(&mut photo, [0, 0, W, H], vivid);
+    for (c, a) in [([20, 40, 90], 0.8), ([250, 250, 245], 0.9)] {
+        let mut px = photo.clone();
+        blend(&mut px, a, c.map(|v: u8| v as f64), |_, y| y >= 110);
+        // 見えている面より広い、不透明なカード
+        blend(&mut px, 1.0, [220.0, 60.0, 40.0], |x, y| (90..310).contains(&x) && (135..230).contains(&y));
+        letters(&mut px, 4, 150, 5, if c[0] < 128 { [250; 3] } else { [20; 3] });
+        let r = painted(&px);
+        let [card, face] = &r.colors[..] else { panic!("{:?}", r.colors) };
+        assert!(card.opacity.is_none() && face.area < card.area, "{:?}", r.colors);
+        assert!((face.opacity.unwrap() - a).abs() < 0.02, "{a} {face:?}");
+        assert_near(&[face.color], &[c], 5);
+        assert!(r.graphic.bytes < 450 && r.de.unwrap() < 0.5, "{} {:?}", r.graphic.bytes, r.de);
+        // 上に載ったものから離れた所の、下の写真。面の色の四捨五入のずれは、1 / (1 − 不透明度) 倍になる
+        let off = |i: usize| super::flat::cdiff(r.under[i].unwrap(), photo[i]);
+        assert!((114 * W..132 * W).map(off).sum::<i32>() < 15 * 18 * W as i32);
+        assert!((0..106 * W).all(|i| r.under[i].is_none()));
+        // 上に載ったものの下も埋まっている
+        assert!((114 * W..W * H).all(|i| r.under[i].is_some()));
+    }
+}
+
+/// 透ける面に載った文字の縁のにじみと、JPEG の荒れには、新しい色を使わない
+#[test]
+fn text_on_a_translucent_face_adds_no_colors() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], vivid);
+    blend(&mut px, 0.85, [20.0, 40.0, 90.0], |_, y| y >= 110);
+    let plain = px.clone();
+    for y in [130, 160, 190] {
+        letters(&mut px, 40, y, 14, [250; 3]);
+    }
+    // 筆画の周りの 1px は、半分だけ塗る
+    let ink: Vec<bool> = px.iter().map(|p| *p == [250; 3]).collect();
+    for i in (0..W * H).filter(|&i| !ink[i] && super::flat::neighbors(i, W, H).any(|j| ink[j])) {
+        px[i] = mix(plain[i], [250; 3], 0.5);
+    }
+    let (file, noisy) = to_jpeg(&px, 80);
+    let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
+    let s = segment_restored(&clean, Some(&noisy), W, H);
+    for (r, bytes) in [(painted(&px), 260), (measure::measure(&noisy, &clean, W, H, &s, 16), 450)] {
+        assert_eq!((r.lines.len(), r.colors.len()), (3, 1), "{:?}", r.colors);
+        assert!((r.colors[0].opacity.unwrap() - 0.85).abs() < 0.03, "{:?}", r.colors);
+        assert!(r.graphic.bytes < bytes, "{}", r.graphic.bytes);
+    }
+    // 下の写真は、荒れを戻した絵から求める。読んだままの画素からだと、荒れが 1 / (1 − 不透明度) 倍に強まる
+    let r = measure::measure(&noisy, &clean, W, H, &s, 16);
+    let paint = Tint { color: r.colors[0].color, opacity: r.colors[0].opacity.unwrap() };
+    let off = |q: &Px| (212 * W..236 * W).map(|i| super::flat::cdiff(paint.over(r.under[i].unwrap()), q[i])).sum::<i32>();
+    assert!(4 * off(&clean) < off(&noisy), "{} {}", off(&clean), off(&noisy));
+}
+
+/// 同じ面を 2 度見つけたら 1 つにまとめ、面の一部に重なるだけの小さい面は別に残す
+#[test]
+fn face_found_twice_is_one_veil() {
+    let veil = |x: std::ops::Range<usize>, opacity| Veil {
+        body: x.clone().collect(),
+        face: (0..200).map(|i| x.contains(&i)).collect(),
+        paint: Tint { color: [9; 3], opacity },
+    };
+    let out = super::veil::join([veil(0..100, 0.8), veil(10..105, 0.7), veil(60..90, 0.6), veil(95..200, 0.5)]);
+    let on = |f: &[bool]| (0..200).filter(|&i| f[i]).collect::<Vec<usize>>();
+    assert!(out.iter().all(|v| v.body == on(&v.face)));
+    let out: Vec<_> = out.into_iter().map(|v| (v.body, v.paint.opacity)).collect();
+    assert_eq!(out, [((0..105).collect(), 0.8), ((60..90).collect(), 0.6), ((95..200).collect(), 0.5)]);
+}
+
+/// 細かい模様の上では、縁の内と外で下の写真の色がずれるが、不透明度は大きめに出ない
+#[test]
+fn opacity_is_right_over_coarse_grain() {
+    let mut rng = crate::quantize::Rng(3);
+    let grain: Vec<f64> = (0..W * H).map(|_| 110.0 * rng.f64() - 55.0).collect();
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], |x, y| vivid(x, y).map(|v| (v as f64 + grain[y / 5 * W + x / 5]).clamp(0.0, 255.0) as u8));
+    blend(&mut px, 0.8, [20.0, 40.0, 90.0], |_, y| y >= 110);
+    let r = painted(&px);
+    let found: Vec<f64> = r.colors.iter().filter_map(|c| c.opacity).collect();
+    assert!(found.len() == 1 && (found[0] - 0.8).abs() < 0.015, "{:?}", r.colors);
+}
+
+/// 隣り合う面と、面に囲まれた面は、重ねずに並べる。下の絵の上に描くと、元の画像に戻る
+#[test]
+fn translucent_fills_do_not_overlap() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], vivid);
+    let tints = [([20, 40, 90], 0.6), ([250, 250, 245], 0.7), ([200, 30, 60], 0.5)];
+    // 左右に並んだ 2 つと、左の中にある 1 つ
+    let of = |i: usize| match (i % W, i / W) {
+        (60..120, 80..160) => 2,
+        (x, _) => (x >= W / 2) as usize,
+    };
+    let veils: Vec<Veil> = tints
+        .iter()
+        .enumerate()
+        .map(|(k, &(color, opacity))| Veil {
+            body: (0..W * H).filter(|&i| of(i) == k).collect(),
+            face: (0..W * H).map(|i| of(i) == k).collect(),
+            paint: Tint { color, opacity },
+        })
+        .collect();
+    for (k, (c, a)) in tints.into_iter().enumerate() {
+        blend(&mut px, a, c.map(|v| v as f64), |x, y| of(y * W + x) == k);
+    }
+    let s = Segmented { class: vec![Class::Graphic; W * H], lines: Vec::new(), plain: vec![None; W * H], veils };
+    let r = measure::measure(&px, &px, W, H, &s, 16);
+    assert_eq!((r.colors.len(), r.svg.matches("fill-opacity").count()), (3, 3));
+    let under: Px = r.under.iter().map(|c| c.unwrap()).collect();
+    let out = crate::render_over(&r.svg, &under, W as u32, H as u32);
+    // 面どうしの境目の 1px は、アンチエイリアスで少しずれる
+    let worst = (0..W * H).filter(|&i| super::flat::neighbors(i, W, H).all(|j| of(j) == of(i)));
+    let worst = worst.map(|i| super::flat::cdiff(out[i], px[i])).max();
+    assert!(worst <= Some(2) && r.de.unwrap() < 0.3, "{worst:?} {:?}", r.de);
+}
+
+/// 縁の近くだけに隣の写真の色がにじんだ不透明な面は、透ける面と同じ式に合うが、下の写真は見えないので、不透明な色で塗る
+#[test]
+fn solid_face_with_bleeding_edges_stays_opaque() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], vivid);
+    let photo = px.clone();
+    blend(&mut px, 1.0, [40.0, 90.0, 160.0], |_, y| y >= 100);
+    for y in 100..107 {
+        for x in 0..W {
+            px[y * W + x] = mix(px[y * W + x], photo[(199 - y) * W + x], 0.1);
+        }
+    }
+    assert!(!super::veil::find(&px, W, H).is_empty());
+    let r = painted(&px);
+    assert!(r.colors.len() == 1 && r.colors[0].opacity.is_none() && r.under.iter().all(Option::is_none), "{:?}", r.colors);
+}
+
 /// ほぼ 1 色の面は 1 色で、1 つの座標だけでは表せないむらのある面は色の段で塗る
 #[test]
 fn faint_or_uneven_faces_do_not_become_gradients() {
     let solid = |px: &Px| {
         let class = segment(px, W, H).class;
         assert!(share(&class, [0, 0, W, H], Class::Graphic) > 0.9);
-        painted(px).colors.iter().all(|c| c.2.is_empty())
+        painted(px).colors.iter().all(|c| c.stops.is_empty())
     };
     let mut px = vec![[0; 3]; W * H];
     fill(&mut px, [0, 0, W, H], |x, _| [100 + (x / 80) as u8, 150, 200]);

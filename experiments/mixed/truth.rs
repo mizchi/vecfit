@@ -170,7 +170,12 @@ mod tests {
         };
         // 左上の 10 × 10 は無地 (正解は写真で、種類も写真)
         let plain = (0..w * h).map(|i| (i % w < 10 && i / w < 10).then_some([255; 3])).collect();
-        let r = score(&Segmented { plain, class, lines: vec![line([24, 4, 35, 7]), line([24, 14, 35, 17])] }, w, h, &dir.join("a.png"));
+        let r = score(
+            &Segmented { plain, class, veils: Vec::new(), lines: vec![line([24, 4, 35, 7]), line([24, 14, 35, 17])] },
+            w,
+            h,
+            &dir.join("a.png"),
+        );
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(r.lines, [1.0, 2.0, 1.0, 2.0]);
         assert_eq!(r.line_pr(), (0.5, 0.5));
