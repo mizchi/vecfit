@@ -675,24 +675,30 @@ pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Veil> {
     for (q, loose) in later {
         let Some(face) = half(px, w, h, &q, &taken).or(loose) else { continue };
         let hit = hit(&q, &face);
-        let new = Veil::new(px, &q.mix, face);
-        // 先に見つけた面が、同じ面の一部なら、輪郭が式によく合う方を残し、逆なら加えない。
-        // 中に重ねた別の色の面は、色が合わないので、どちらも残る
-        let part = |a: &Veil, b: &Veil| {
-            let both = a.body.iter().filter(|i| b.body.binary_search(i).is_ok()).count();
-            both as f64 >= SAME * a.body.len() as f64
-        };
-        let (inside, rest): (Vec<_>, Vec<_>) = out.into_iter().partition(|(v, _)| part(v, &new));
-        let keep = inside.iter().any(|(_, h)| *h > hit) || inside.is_empty() && rest.iter().any(|(v, _)| part(&new, v));
-        out = rest;
-        if keep {
-            out.extend(inside);
-            continue;
-        }
-        taken.iter_mut().zip(&new.face).for_each(|(t, m)| *t |= m);
-        out.push((new, hit));
+        settle(&mut out, &mut taken, Veil::new(px, &q.mix, face), hit);
     }
     out.into_iter().map(|(v, _)| v).collect()
+}
+
+/// 後から見つけた面 new を、見つけた面 out に加える。hit は、輪郭のうち式の成り立つ割合。taken は、out の面の占める所。
+/// 先に見つけた面が、同じ面の一部なら、輪郭が式によく合う方を残し、逆なら加えない。
+/// 中に重ねた別の色の面は、色が合わないので、どちらも残る
+pub(super) fn settle(out: &mut Vec<(Veil, f64)>, taken: &mut [bool], new: Veil, hit: f64) {
+    let part = |a: &Veil, b: &Veil| {
+        let both = a.body.iter().filter(|i| b.body.binary_search(i).is_ok()).count();
+        both as f64 >= SAME * a.body.len() as f64
+    };
+    let inside: Vec<bool> = out.iter().map(|(v, _)| part(v, &new)).collect();
+    let better = out.iter().zip(&inside).any(|((_, h), i)| *i && *h > hit);
+    if better || !inside.contains(&true) && out.iter().any(|(v, _)| part(&new, v)) {
+        return;
+    }
+    // 面の重なる所は先の面の色とみなすので、残す面の順は変えない
+    let mut inside = inside.into_iter();
+    out.retain(|_| inside.next() == Some(false));
+    out.push((new, hit));
+    // 除いた面だけが占めていた所は、空きに戻す
+    taken.iter_mut().enumerate().for_each(|(i, t)| *t = out.iter().any(|(v, _)| v.face[i]));
 }
 
 /// 同じ面を別の縁からもう一度見つけたもの (範囲の SAME 以上が互いに重なる) を、先に見つけた方にまとめる

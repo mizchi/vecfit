@@ -951,14 +951,32 @@ fn text_on_a_translucent_face_adds_no_colors() {
     assert!(4 * off(&clean) < off(&noisy), "{} {}", off(&clean), off(&noisy));
 }
 
+/// 200 画素のうち、x の範囲を占める面
+fn veil(x: std::ops::Range<usize>, opacity: f64) -> Veil {
+    Veil { body: x.clone().collect(), face: (0..200).map(|i| x.contains(&i)).collect(), paint: Tint { color: [9; 3], opacity } }
+}
+
+/// 後から見つけた面は、輪郭が同じかそれ以上に式に合うときだけ、その一部だった面と置き換える。
+/// 加えないときは、面の並びも変えない。置き換えたら、前の面だけが占めていた所は空く
+#[test]
+fn later_face_replaces_its_part_only_when_it_fits_as_well() {
+    let settled = |new: std::ops::Range<usize>, hit| {
+        let mut out = vec![(veil(0..100, 0.8), 0.7), (veil(95..200, 0.5), 0.9)];
+        let mut taken = vec![true; 200];
+        super::veil::settle(&mut out, &mut taken, veil(new, 0.6), hit);
+        let free: Vec<usize> = (0..200).filter(|&i| !taken[i]).collect();
+        (out.iter().map(|(v, _)| (v.body[0]..v.body[v.body.len() - 1] + 1, v.paint.opacity)).collect::<Vec<_>>(), free)
+    };
+    let before = vec![(0..100, 0.8), (95..200, 0.5)];
+    assert_eq!(settled(10..105, 0.6), (before.clone(), vec![]));
+    assert_eq!(settled(10..105, 0.7), (vec![(95..200, 0.5), (10..105, 0.6)], (0..10).collect()));
+    // 先に見つけた面の中に収まるものは、どれだけ式に合っても加えない
+    assert_eq!(settled(20..60, 1.0), (before, vec![]));
+}
+
 /// 同じ面を 2 度見つけたら 1 つにまとめ、面の一部に重なるだけの小さい面は別に残す
 #[test]
 fn face_found_twice_is_one_veil() {
-    let veil = |x: std::ops::Range<usize>, opacity| Veil {
-        body: x.clone().collect(),
-        face: (0..200).map(|i| x.contains(&i)).collect(),
-        paint: Tint { color: [9; 3], opacity },
-    };
     let out = super::veil::join([veil(0..100, 0.8), veil(10..105, 0.7), veil(60..90, 0.6), veil(95..200, 0.5)]);
     let on = |f: &[bool]| (0..200).filter(|&i| f[i]).collect::<Vec<usize>>();
     assert!(out.iter().all(|v| v.body == on(&v.face)));
