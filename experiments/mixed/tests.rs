@@ -437,6 +437,172 @@ fn card_split_by_an_opaque_bar_is_found_by_its_sides() {
     }
 }
 
+/// 両端の丸い面のように、輪郭の半分ほどしか直線の縁に乗っていなくても、輪郭に沿った色が式に合えば見つける。
+/// 形と色が同じでも、中に見えるのが離れた所の写真なら、輪郭の内と外で色が続かないので、面とはみなさない
+#[test]
+fn face_with_round_ends_is_found_by_its_outline() {
+    let inside = |x: usize, y: usize| (x as f64 - (x as f64).clamp(110.0, 210.0)).hypot(y as f64 - 120.0) < 60.0;
+    for c in [[20.0, 40.0, 90.0], [250.0, 250.0, 245.0]] {
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], vivid);
+        let photo = px.clone();
+        blend(&mut px, 0.85, c, inside);
+        let v = veil_overlap(&px, inside);
+        assert!(v > 0.97, "{c:?}: {v:.3}");
+        // 透けているのが、離れた所の写真のとき
+        let mut px = photo.clone();
+        for i in (0..W * H).filter(|&i| inside(i % W, i / W)) {
+            px[i] = mix(photo[(i + 60 * W + 90) % (W * H)], c.map(|v| v as u8), 0.85);
+        }
+        assert!(super::veil::find(&px, W, H).is_empty(), "{c:?}");
+    }
+}
+
+/// 上の辺だけがまっすぐで、下が波や弧になった面も、輪郭に沿った色で見つける。
+/// 2 つめと 3 つめは、下の写真の模様を面の辺と取り違えて途中で切れるので、その辺を外して確かめる。
+#[test]
+fn faces_with_one_straight_side_are_found_by_their_outline() {
+    let wave = |x: usize, y: usize| y >= 110 && (y as f64) < 190.0 + 12.0 * (x as f64 / 14.0).sin();
+    let bowl = |x: usize, y: usize| x >= 100 && ((x as f64 - 100.0) / 130.0).hypot((y as f64 - 120.0) / 90.0) < 1.0;
+    type Shape<'a> = &'a dyn Fn(usize, usize) -> bool;
+    let cases: [(Shape, [f64; 3], f64); 3] =
+        [(&wave, [250.0, 250.0, 245.0], 0.85), (&wave, [200.0, 60.0, 50.0], 0.85), (&bowl, [250.0, 250.0, 245.0], 0.75)];
+    for (k, (inside, c, a)) in cases.into_iter().enumerate() {
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], vivid);
+        blend(&mut px, a, c, inside);
+        let v = veil_overlap(&px, inside);
+        assert!(v > 0.93, "{k}: {v:.3}");
+    }
+}
+
+/// 写真に写った黒い物の縁でも、なだらかな明るさの変化は内と外で同じになる。細かい模様も続いているときだけ面とみなす
+#[test]
+fn object_under_the_same_light_is_not_translucent() {
+    let wave = |x: usize, y: usize| y >= 110 && (y as f64) < 190.0 + 12.0 * (x as f64 / 14.0).sin();
+    let light = |x: usize, y: usize| 120.0 + 80.0 * (x as f64 / 40.0 + y as f64 / 200.0).sin();
+    // 幅 16 px の、明るさのまちまちな縦縞
+    let stripes = |seed: u64| {
+        let mut rng = crate::quantize::Rng(seed);
+        let v: Vec<f64> = (0..W).map(|_| 60.0 * (rng.f64() - 0.5)).collect();
+        move |x: usize| v[x / 16]
+    };
+    let (outside, inside) = (stripes(3), stripes(4));
+    for through in [true, false] {
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], |x, y| [(light(x, y) + outside(x)) as u8; 3]);
+        for i in (0..W * H).filter(|&i| wave(i % W, i / W)) {
+            let (x, y) = (i % W, i / W);
+            let below = light(x, y) + if through { outside(x) } else { inside(x) };
+            px[i] = [(0.85 * 30.0 + 0.15 * below).round() as u8; 3];
+        }
+        let v = veil_overlap(&px, wave);
+        assert!(if through { v > 0.9 } else { v == 0.0 }, "{through}: {v:.3}");
+    }
+}
+
+/// 写真に重ねた太い枠線も、縁では透ける面と同じ式に合う。線の奥が外と同じ写真なら、囲まれた写真を面とみなさない
+#[test]
+fn photo_inside_a_translucent_frame_is_not_a_face() {
+    let depth = |x: usize, y: usize| (x.min(320 - x) as f64 - 50.0).min(y.min(240 - y) as f64 - 50.0);
+    // 白っぽい写真の所々に、暗い所がある
+    let photo = |x: usize, y: usize| {
+        let dark = (x as f64 / 16.0).sin() * (y as f64 / 16.0 + 0.8).sin() > 0.5;
+        vivid(x, y).map(|v| if dark { v / 2 } else { 196 + v / 5 })
+    };
+    for width in [f64::MAX, 10.0, 6.0] {
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], photo);
+        blend(&mut px, 0.85, [250.0; 3], |x, y| (0.0..width).contains(&depth(x, y)));
+        let v = veil_overlap(&px, |x, y| depth(x, y) >= 0.0);
+        assert!(if width == f64::MAX { v > 0.97 } else { v == 0.0 }, "{width}: {v:.3}");
+    }
+}
+
+/// 描いた面の縁は 1〜2 px で切り替わる。輪郭の色が式に合っていても、縁がぼけて広がっていれば、写真に写った物とみなす
+#[test]
+fn soft_outline_is_not_a_face() {
+    let mut rng = crate::quantize::Rng(3);
+    let stripes: Vec<f64> = (0..W).map(|_| 60.0 * (rng.f64() - 0.5)).collect();
+    let photo = |x: usize, y: usize| {
+        let light = 120.0 + 80.0 * (x as f64 / 40.0 + y as f64 / 200.0).sin();
+        [(light + stripes[x / 16]) as u8; 3]
+    };
+    let depth = |x: usize, y: usize| (y as f64 - 110.0).min(190.0 + 12.0 * (x as f64 / 14.0).sin() - y as f64);
+    for (soft, found) in [(1.0, true), (4.0, false), (8.0, false)] {
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], photo);
+        for (i, p) in px.iter_mut().enumerate() {
+            let a = (depth(i % W, i / W) / soft + 0.5).clamp(0.0, 1.0);
+            *p = mix(*p, [30; 3], 0.85 * a);
+        }
+        let v = veil_overlap(&px, |x, y| depth(x, y) > 0.0);
+        assert!(if found { v > 0.9 } else { v == 0.0 }, "{soft}: {v:.3}");
+    }
+}
+
+/// 輪郭に沿った色だけで確かめるのは広い面に限る。小さいものは、写真に写った物と紛れるため
+#[test]
+fn small_faces_are_not_found_by_their_outline_alone() {
+    for (c, half, r) in [([20.0, 40.0, 90.0], 40.0, 22.0), ([250.0, 250.0, 245.0], 60.0, 25.0)] {
+        let inside = |x: usize, y: usize| (x as f64 - (x as f64).clamp(160.0 - half, 160.0 + half)).hypot(y as f64 - 120.0) < r;
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], vivid);
+        blend(&mut px, 0.85, c, inside);
+        assert!(super::veil::find(&px, W, H).is_empty(), "{c:?}");
+    }
+}
+
+/// 縁の先に、面の色では作れない所が広く残っていれば、1 本の縁から外周までが面とはみなさない。
+/// 帯の全体と、載った絵で切れた片方を、2 つの面として数えることもない
+#[test]
+fn band_that_ends_before_the_border_is_not_extended() {
+    for (c, end, x0) in [([20.0, 40.0, 90.0], 170, 130), ([250.0, 250.0, 245.0], 200, 60)] {
+        let inside = |_: usize, y: usize| (90..end).contains(&y);
+        let bar = |x: usize, y: usize| inside(x, y) && (x0..x0 + 40).contains(&x);
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], vivid);
+        blend(&mut px, 0.85, c, inside);
+        blend(&mut px, 1.0, [220.0, 60.0, 40.0], bar);
+        let all = super::veil::find(&px, W, H);
+        assert_eq!(all.len(), 1, "{c:?}");
+        let face = all[0].face.iter().filter(|f| **f).count() as f64 / (W * (end - 90)) as f64;
+        assert!((face - 1.0).abs() < 0.05, "{c:?}: {face:.3}");
+    }
+}
+
+/// 縁が 1 本しか見えない帯が、上に載った絵で 2 つに切れていても、1 本の縁から外周まで広げて見つける
+#[test]
+fn band_split_by_a_picture_is_found_by_its_only_edge() {
+    // 2 つめは、切れた片方だけでも面とみなせる
+    for (c, top, x0, x1) in
+        [([20.0, 40.0, 90.0], 120, 130, 170), ([250.0, 250.0, 245.0], 120, 130, 170), ([20.0, 40.0, 90.0], 160, 240, 260)]
+    {
+        let inside = |_: usize, y: usize| y >= top;
+        let bar = |x: usize, y: usize| y >= top && (x0..x1).contains(&x);
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], vivid);
+        blend(&mut px, 0.85, c, inside);
+        blend(&mut px, 1.0, [220.0, 60.0, 40.0], bar);
+        let v = veil_overlap(&px, |x, y| inside(x, y) && !bar(x, y));
+        assert!(v > 0.95, "{c:?}: {v:.3}");
+        let all = super::veil::find(&px, W, H);
+        assert_eq!(all.len(), 1);
+        // 切れた 2 つの片方だけではなく、絵の下も含めた帯の全体
+        let face = all[0].face.iter().filter(|f| **f).count() as f64 / (W * (H - top)) as f64;
+        assert!((face - 1.0).abs() < 0.01, "{c:?}: {face:.3}");
+    }
+}
+
+/// 縁の外側の写真も、ほとんどが面の色で作れるときは、縁が 1 本だけでは面とみなさない
+#[test]
+fn edge_between_similar_colors_is_not_a_band() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], |x, y| [if (x / 20 + y / 60) % 2 == 0 { 112 } else { 158 } + (x * 7919 + y * 104729) as u8 % 3; 3]);
+    blend(&mut px, 0.8, [135.0; 3], |_, y| y >= 130);
+    assert!(super::veil::find(&px, W, H).is_empty());
+}
+
 /// 写真の上に描いた細い枠線の中は、写真のまま。線の縁では、線と写真の混ざった色が、透ける面と同じ 1 次式になる
 #[test]
 fn thin_frame_on_photo_is_not_translucent() {
