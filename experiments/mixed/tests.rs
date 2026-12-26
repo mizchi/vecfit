@@ -541,16 +541,77 @@ fn soft_outline_is_not_a_face() {
     }
 }
 
-/// 輪郭に沿った色だけで確かめるのは広い面に限る。小さいものは、写真に写った物と紛れるため
+/// 写真の代わり: 細かい揺らぎの無い、くっきりした模様
+fn leafy(x: usize, y: usize) -> [u8; 3] {
+    let (x, y) = (x as f64, y as f64);
+    let v = [(x / 9.0 + y / 19.0).sin(), (y / 11.0 - x / 23.0).sin(), (x / 12.0).cos() * (y / 10.0).sin()];
+    v.map(|v| (128.0 + 80.0 * v) as u8)
+}
+
+/// 両端の丸い横長の形。半分の長さ half、半径 r
+fn pill(half: f64, r: f64) -> impl Fn(usize, usize) -> bool {
+    move |x, y| (x as f64 - (x as f64).clamp(160.0 - half, 160.0 + half)).hypot(y as f64 - 120.0) < r
+}
+
+/// 直線の縁の無い小さい面は、色の近い塊として見つける。上に載った文字が塊を切っていてもよい。
+/// 形と色が同じでも、中に見えるのが離れた所の写真なら、面とはみなさない
 #[test]
-fn small_faces_are_not_found_by_their_outline_alone() {
-    for (c, half, r) in [([20.0, 40.0, 90.0], 40.0, 22.0), ([250.0, 250.0, 245.0], 60.0, 25.0)] {
-        let inside = |x: usize, y: usize| (x as f64 - (x as f64).clamp(160.0 - half, 160.0 + half)).hypot(y as f64 - 120.0) < r;
+fn small_faces_are_found_from_their_color() {
+    for (c, half, r) in [([20.0, 40.0, 90.0], 40.0, 22.0), ([250.0, 250.0, 245.0], 60.0, 25.0), ([240.0, 210.0, 40.0], 0.0, 45.0)] {
+        let inside = pill(half, r);
         let mut px = vec![[0; 3]; W * H];
-        fill(&mut px, [0, 0, W, H], vivid);
-        blend(&mut px, 0.85, c, inside);
+        fill(&mut px, [0, 0, W, H], leafy);
+        let photo = px.clone();
+        blend(&mut px, 0.85, c, &inside);
+        let before = px.clone();
+        letters(&mut px, 130, 110, 4, [200, 30, 40]);
+        // 文字の画素は、面の画素に数えない
+        let v = veil_overlap(&px, |x, y| inside(x, y) && px[y * W + x] == before[y * W + x]);
+        assert!(v > 0.97, "{c:?}: {v:.3}");
+        let mut px = photo.clone();
+        for i in (0..W * H).filter(|&i| inside(i % W, i / W)) {
+            px[i] = mix(photo[(i + 60 * W + 90) % (W * H)], c.map(|v| v as u8), 0.85);
+        }
         assert!(super::veil::find(&px, W, H).is_empty(), "{c:?}");
     }
+}
+
+/// 写真に写った物の後ろで背景が 2 つの色に分かれていて、物の色もそこで変わっていると、その境目だけで内と外の相関は高くなる。
+/// 輪郭のほかの所で細かい模様が続いていなければ、面とはみなさない
+#[test]
+fn object_across_two_backgrounds_is_not_translucent() {
+    let inside = pill(0.0, 45.0);
+    let far = |x: usize, y: usize| leafy(x + 70, y + 50);
+    for (texture, found) in [(&leafy as &dyn Fn(usize, usize) -> [u8; 3], true), (&far, false)] {
+        let mut px = vec![[0; 3]; W * H];
+        let two = |x: usize, c: [u8; 3]| c.map(|v| if x < 185 { 130 + v / 5 } else { 40 + v / 5 });
+        fill(&mut px, [0, 0, W, H], |x, y| if inside(x, y) { mix(two(x, texture(x, y)), [200, 60, 50], 0.8) } else { two(x, leafy(x, y)) });
+        assert_eq!(!super::veil::find(&px, W, H).is_empty(), found);
+    }
+}
+
+/// 内と外の色が揃うのが輪郭のそばだけで、奥が 1 色なら、縁のにじみを見ているだけなので、塊を透ける面とはみなさない
+#[test]
+fn blob_with_a_blank_middle_is_not_translucent() {
+    for (deep, found) in [(45.0, true), (6.0, false)] {
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], leafy);
+        blend(&mut px, 0.85, [200.0, 60.0, 50.0], pill(0.0, 45.0));
+        blend(&mut px, 1.0, [200.0, 60.0, 50.0], pill(0.0, 45.0 - deep));
+        assert_eq!(!super::veil::find(&px, W, H).is_empty(), found, "{deep}");
+    }
+}
+
+/// 直線の縁から見つけた面を、同じ面を色で集めた塊で置き換えない。塊には、縁に接した写真の中の、面と似た色の物も入る
+#[test]
+fn blob_does_not_widen_a_face_found_from_its_edges() {
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], leafy);
+    fill(&mut px, [100, 122, 110, 130], |_, _| [43, 63, 123]);
+    blend(&mut px, 0.85, [40.0, 60.0, 120.0], |_, y| y >= 130);
+    let found = super::veil::find(&px, W, H);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].face.iter().take(129 * W).filter(|f| **f).count(), 0);
 }
 
 /// 縁の先に、面の色では作れない所が広く残っていれば、1 本の縁から外周までが面とはみなさない。
