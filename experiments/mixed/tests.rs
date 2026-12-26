@@ -1411,26 +1411,33 @@ fn face_is_compared_with_the_patches_just_outside() {
     assert!(model::sides(&vec![true; W * H], W, H, &g)[1].iter().all(|v| *v == 0.0));
 }
 
-/// 同じ点数の面でも、はがした下が外の写真と同じものに見えれば残り、違うものに見えるか、内側だけが写真らしければ外れる
+/// 同じ点数の面でも、はがした下が外の写真と同じものに見えるか、いろいろな物が写っていれば残り、
+/// 一様で外と違うものに見えるか、内側だけが写真らしければ外れる
 #[test]
 fn model_tells_overlaid_faces_from_objects_in_the_photo() {
     let left = |i: usize| i % W < 112;
-    let look = |apart: f32, p: [f64; 2]| {
+    // 内側の特徴の平均は外側と apart だけ違い、区画ごとに ±spread だけ揺れる
+    let look = |apart: f32, spread: f32, p: [f64; 2]| {
         let grid = grid(|x, _| p[(x >= 112) as usize]);
-        let feats = (0..grid.p.len()).flat_map(|k| if k % grid.w < 4 { [apart, 1.0] } else { [0.0, 1.0] }).collect();
-        Look { feats, grid }
+        let inner = |k: usize| k % grid.w < 4;
+        let feats =
+            (0..grid.p.len()).flat_map(|k| if inner(k) { [apart, if k / grid.w % 2 == 0 { spread } else { -spread }] } else { [0.0; 2] });
+        Look { feats: feats.collect(), grid }
     };
     let sides = |all: bool| model::sides(&(0..W * H).map(|i| all || left(i)).collect::<Vec<_>>(), W, H, &grid(|_, _| 0.0));
-    let kept = |score, apart, p, all| model::overlaid(score, &sides(all), &look(0.0, p), || look(apart, [0.5; 2]));
+    let kept = |score, [apart, spread]: [f32; 2], p, all| {
+        model::overlaid(score, &sides(all), &look(0.0, 0.0, p), || look(apart, spread, [0.5; 2]))
+    };
     let same = [0.8, 0.8];
-    assert!(kept(5.0, 12.0, same, false));
-    assert!(!kept(5.0, 24.0, same, false));
+    assert!(kept(7.0, [15.0, 20.0], same, false));
+    assert!(!kept(7.0, [30.0, 20.0], same, false));
+    assert!(kept(7.0, [30.0, 45.0], same, false));
     // 内側だけが写真らしい。逆に、外側だけが写真らしいのは、重ねた面でよくある
-    assert!(!kept(5.0, 12.0, [0.8, 0.2], false));
-    assert!(kept(5.0, 24.0, [0.2, 0.8], false));
+    assert!(!kept(7.0, [15.0, 20.0], [0.8, 0.2], false));
+    assert!(kept(7.0, [30.0, 20.0], [0.2, 0.8], false));
     // 輪郭が短くて点数の付かない面は残さない。比べる外側が無ければ、点数だけで決める
-    assert!(!kept(f64::NEG_INFINITY, 0.0, same, false));
-    assert!(kept(7.0, 99.0, same, true) && !kept(6.0, 0.0, same, true));
+    assert!(!kept(f64::NEG_INFINITY, [0.0, 99.0], same, false));
+    assert!(kept(7.0, [99.0, 0.0], same, true) && !kept(6.0, [0.0, 99.0], same, true));
 }
 
 /// モデルを渡したときは、色の点数だけなら外れる面も、モデルの見たものと合わせて決める

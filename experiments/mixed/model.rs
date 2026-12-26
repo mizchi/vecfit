@@ -35,10 +35,11 @@ const TEXT_WEIGHT: f64 = 1e-3;
 /// 面にかかっているとみなす、区画の中の面の割合の下限と、面のすぐ外側とみなす幅 [区画]
 const TOUCH: f64 = 0.05;
 const RING: usize = 3;
-/// 色で決めた点数に足す、面をはがした絵での内外の特徴の差と、もとの絵での内外の写真らしさの差の重みと、面とみなす下限
+/// 色で決めた点数に足し引きする、面をはがした絵での内外の特徴の差・内側の特徴のばらつき・もとの絵での内外の写真らしさの差の重みと、面とみなす下限
 const APART: f64 = 0.5;
-const RISE: f64 = 10.0;
-const OVERLAID_LEAST: f64 = -5.0;
+const SPREAD: f64 = 0.3;
+const RISE: f64 = 12.0;
+const OVERLAID_LEAST: f64 = 4.5;
 
 pub struct Model {
     pub vit: Vit,
@@ -126,27 +127,43 @@ impl View<'_> {
 }
 
 /// 色で決めた点数に、モデルの見たものを足して、重ねた面かを決める。first はもとの絵、under は面をはがした絵を見たもの。
-/// 重ねた面なら、はがした下の写真は、すぐ外の写真と同じものに見える。写真に写った物は、内側だけが写真らしいことがある
+/// 重ねた面なら、はがした下の写真は、すぐ外の写真と同じものに見えるか、いろいろな物が写っている。
+/// 写真に写った紙や壁は、はがしても一様で、外と違うものに見える。無地の上に置いた写真は、内側だけが写真らしい
 pub fn overlaid(score: f64, sides: &[Vec<f64>; 2], first: &Look, under: impl FnOnce() -> Look) -> bool {
     // 面が画像のほとんどを占めていて、比べる外側が無い
     if sides[1].iter().all(|s| *s == 0.0) {
         return score >= LIKELY_LEAST;
     }
-    score > f64::NEG_INFINITY && score - APART * under().apart(sides) - RISE * first.rise(sides) >= OVERLAID_LEAST
+    // 輪郭が短くて点数の付かない面は、どのみち残らないので、モデルに通さない
+    if score == f64::NEG_INFINITY {
+        return false;
+    }
+    let under = under();
+    score - APART * under.apart(sides) + SPREAD * under.spread(&sides[0]) - RISE * first.rise(sides) >= OVERLAID_LEAST
 }
 
 impl Look {
+    /// 区画の重みの付いた、特徴の平均
+    fn mean(&self, weight: &[f64]) -> Vec<f64> {
+        let dim = self.feats.len() / self.grid.p.len();
+        let n: f64 = weight.iter().sum();
+        let mut mean = vec![0.0; dim];
+        self.feats.chunks_exact(dim).zip(weight).for_each(|(f, w)| mean.iter_mut().zip(f).for_each(|(m, f)| *m += w * *f as f64 / n));
+        mean
+    }
+
     /// 面の内側とすぐ外側の、特徴の平均の差
     fn apart(&self, sides: &[Vec<f64>; 2]) -> f64 {
-        let dim = self.feats.len() / self.grid.p.len();
-        let [a, b] = sides.each_ref().map(|s| {
-            let mut mean = vec![0.0; dim];
-            self.feats.chunks_exact(dim).zip(s).for_each(|(f, s)| mean.iter_mut().zip(f).for_each(|(m, f)| *m += s * *f as f64));
-            let n: f64 = s.iter().sum();
-            mean.iter_mut().for_each(|m| *m /= n);
-            mean
-        });
+        let [a, b] = sides.each_ref().map(|s| self.mean(s));
         a.iter().zip(&b).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt()
+    }
+
+    /// 区画ごとの特徴の、平均からのずれ (二乗平均の平方根)
+    fn spread(&self, weight: &[f64]) -> f64 {
+        let mean = self.mean(weight);
+        let off = |f: &[f32]| f.iter().zip(&mean).map(|(f, m)| (*f as f64 - m).powi(2)).sum::<f64>();
+        let sum: f64 = self.feats.chunks_exact(mean.len()).zip(weight).map(|(f, w)| w * off(f)).sum();
+        (sum / weight.iter().sum::<f64>()).sqrt()
     }
 
     /// 面の内側の写真らしさが、すぐ外側よりどれだけ高いか
