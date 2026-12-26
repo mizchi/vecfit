@@ -117,7 +117,7 @@ impl View<'_> {
         }
     }
 
-    /// 見つけた面が、写真に写った物ではなく、写真に重ねたものか。score は、色で決めた点数 (Veil::likely)。
+    /// 見つけた面が、写真に写った物ではなく、写真に重ねたものか。score は、色で決めた点数 (Veil::score)。
     /// 重ねた面なら、はがした下の写真は、すぐ外の写真と同じものに見える。写真に写った物は、内側だけが写真らしいことがある
     pub fn overlaid(&self, v: &Veil, score: f64) -> bool {
         if score == f64::NEG_INFINITY {

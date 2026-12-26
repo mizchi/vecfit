@@ -831,7 +831,7 @@ fn likely_face_survives_a_wrong_guess() {
         fill(&mut px, [0, 0, bar, H], |_, _| [0; 3]);
         let paint = super::veil::Tint { color: [250; 3], opacity };
         let veil = super::veil::Veil { body: Vec::new(), face: face.clone(), paint };
-        assert!(veil.likely(&px, W, H), "{opacity} {bar}");
+        assert!(veil.score(&px, W, H) >= super::veil::LIKELY_LEAST, "{opacity} {bar}");
     }
 }
 
@@ -849,7 +849,7 @@ fn small_share_of_the_image_is_less_likely_a_face() {
         }
         let paint = super::veil::Tint { color: [250; 3], opacity: 0.7 };
         let face = (0..w * h).map(|i| inside(i % w, i / w)).collect();
-        super::veil::Veil { body: Vec::new(), face, paint }.likely(&px, w, h)
+        super::veil::Veil { body: Vec::new(), face, paint }.score(&px, w, h) >= super::veil::LIKELY_LEAST
     };
     assert!(likely(1));
     assert!(!likely(4));

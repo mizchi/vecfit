@@ -152,7 +152,7 @@ const FINE_NEAR: f64 = 16.0;
 const FINE_PART: f64 = 0.1;
 const FINE_LEAST: usize = 8;
 
-/// 写真に写った物ではなく、重ねた面らしいかの点数 (`Veil::likely`) の重みと、面とみなす下限。
+/// 写真に写った物ではなく、重ねた面らしいかの点数 (`Veil::score`) の重みと、面とみなす下限。
 /// 重みは、レイヤを重ね直した画像と写真で見つけた面から、ロジスティック回帰で決めた
 const LIKELY: [f64; 5] = [2.1, 3.5, 1.2, -1.5, 0.7];
 pub const LIKELY_LEAST: f64 = 6.75;
@@ -262,15 +262,9 @@ impl Veil {
         self.varies(px, &depth, w, h) && self.follows(px, &depth, w, h)
     }
 
-    /// 写真に写った物ではなく、重ねた面らしいか。写真の物でも、外の色が 2〜3 色しか無ければ、その境目だけで内と外の色が一緒に変わって見える。
-    /// 縁の外の写真が多彩で細かく、それでも内の色が式に合うほど、重ねた面らしい
-    #[cfg(test)]
-    pub fn likely(&self, px: &[[u8; 3]], w: usize, h: usize) -> bool {
-        self.score(px, w, h) >= LIKELY_LEAST
-    }
-
-    /// likely の点数。輪郭が短くて決められなければ、一番低い点数にする
-    fn score(&self, px: &[[u8; 3]], w: usize, h: usize) -> f64 {
+    /// 写真に写った物ではなく、重ねた面らしいかの点数。写真の物でも、外の色が 2〜3 色しか無ければ、その境目だけで内と外の色が一緒に変わって見える。
+    /// 縁の外の写真が多彩で細かく、それでも内の色が式に合うほど、重ねた面らしい。輪郭が短くて決められなければ、一番低い点数にする
+    pub fn score(&self, px: &[[u8; 3]], w: usize, h: usize) -> f64 {
         let rim = pairs(px, w, h, &self.face, every_other(edge(&self.face, w, h), w)).0;
         if rim.len() < RIM {
             return f64::NEG_INFINITY;
@@ -705,7 +699,7 @@ pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Veil> {
     find_by(px, w, h, &|_, score| score >= LIKELY_LEAST)
 }
 
-/// find と同じ。見つけた面を残すかを、面とその点数 (Veil::likely) から judge で決める
+/// find と同じ。見つけた面を残すかを、面とその点数 (Veil::score) から judge で決める
 pub fn find_by(px: &[[u8; 3]], w: usize, h: usize, judge: &dyn Fn(&Veil, f64) -> bool) -> Vec<Veil> {
     if w < 32 || h < 32 {
         return Vec::new();
