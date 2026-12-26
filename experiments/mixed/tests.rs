@@ -2,7 +2,7 @@
 
 use super::jpeg;
 use super::measure::{self, contrast};
-use super::model::{self, Grid};
+use super::model::{self, Grid, Look, Model};
 use super::palette;
 use super::ramp;
 use super::segment::{Class, Segmented, segment, segment_restored};
@@ -1087,6 +1087,29 @@ fn veil(x: std::ops::Range<usize>, opacity: f64) -> Veil {
     Veil { body: x.clone().collect(), face: (0..200).map(|i| x.contains(&i)).collect(), paint: Tint { color: [9; 3], opacity } }
 }
 
+/// 面をはがすと下の写真に戻る。ほとんど不透明な面でも、値が範囲を超えて回り込まない
+#[test]
+fn peeling_a_face_restores_the_photo_below() {
+    let inside = |x: usize, y: usize| (60..260).contains(&x) && (50..200).contains(&y);
+    let mut photo = vec![[0; 3]; W * H];
+    fill(&mut photo, [0, 0, W, H], leafy);
+    for opacity in [0.3, 0.8, 1.0] {
+        let mut px = photo.clone();
+        blend(&mut px, opacity, [250.0, 30.0, 90.0], inside);
+        let face: Vec<bool> = (0..W * H).map(|i| inside(i % W, i / W)).collect();
+        let peeled = Veil { body: Vec::new(), face: face.clone(), paint: Tint { color: [250, 30, 90], opacity } }.peeled(&px);
+        for i in 0..W * H {
+            // 下の色は、丸めの誤差が 1 / (1 − opacity) 倍に広がる分だけずれる
+            let (want, tol) = match opacity {
+                _ if !face[i] => (photo[i], 0),
+                1.0 => ([250, 30, 90], 0),
+                _ => (photo[i], (0.5 / (1.0 - opacity)) as u8 + 1),
+            };
+            assert!((0..3).all(|k| peeled[i][k].abs_diff(want[k]) <= tol), "{opacity} {i}: {:?} {want:?}", peeled[i]);
+        }
+    }
+}
+
 /// 後から見つけた面は、輪郭が同じかそれ以上に式に合うときだけ、その一部だった面と置き換える。
 /// 加えないときは、面の並びも変えない。置き換えたら、前の面だけが占めていた所は空く
 #[test]
@@ -1372,6 +1395,58 @@ fn model_turns_only_the_drawn_photo_into_graphic() {
     let mut s = segment(&px, W, H);
     model::redraw(&mut s, W, H, &grid(|_, _| 0.9));
     assert_eq!(s.class, first.class);
+}
+
+/// 面の内側は、縁をまたぐ区画ほど軽く、外側は、面にかからない近くの区画だけを見る
+#[test]
+fn face_is_compared_with_the_patches_just_outside() {
+    // 左から 3 列半
+    let face: Vec<bool> = (0..W * H).map(|i| i % W < 112).collect();
+    let g = grid(|_, _| 0.0);
+    let [inner, outer] = model::sides(&face, W, H, &g);
+    let row = |v: &[f64]| v[g.w..2 * g.w].to_vec();
+    assert_eq!(row(&inner), [1.0, 1.0, 1.0, 0.0625, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(row(&outer), [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+    // 画像全体が面なら、外側は無い
+    assert!(model::sides(&vec![true; W * H], W, H, &g)[1].iter().all(|v| *v == 0.0));
+}
+
+/// 同じ点数の面でも、はがした下が外の写真と同じものに見えれば残り、違うものに見えるか、内側だけが写真らしければ外れる
+#[test]
+fn model_tells_overlaid_faces_from_objects_in_the_photo() {
+    let left = |i: usize| i % W < 112;
+    let look = |apart: f32, p: [f64; 2]| {
+        let grid = grid(|x, _| p[(x >= 112) as usize]);
+        let feats = (0..grid.p.len()).flat_map(|k| if k % grid.w < 4 { [apart, 1.0] } else { [0.0, 1.0] }).collect();
+        Look { feats, grid }
+    };
+    let sides = |all: bool| model::sides(&(0..W * H).map(|i| all || left(i)).collect::<Vec<_>>(), W, H, &grid(|_, _| 0.0));
+    let kept = |score, apart, p, all| model::overlaid(score, &sides(all), &look(0.0, p), || look(apart, [0.5; 2]));
+    let same = [0.8, 0.8];
+    assert!(kept(5.0, 12.0, same, false));
+    assert!(!kept(5.0, 24.0, same, false));
+    // 内側だけが写真らしい。逆に、外側だけが写真らしいのは、重ねた面でよくある
+    assert!(!kept(5.0, 12.0, [0.8, 0.2], false));
+    assert!(kept(5.0, 24.0, [0.2, 0.8], false));
+    // 輪郭が短くて点数の付かない面は残さない。比べる外側が無ければ、点数だけで決める
+    assert!(!kept(f64::NEG_INFINITY, 0.0, same, false));
+    assert!(kept(7.0, 99.0, same, true) && !kept(6.0, 0.0, same, true));
+}
+
+/// モデルを渡したときは、色の点数だけなら外れる面も、モデルの見たものと合わせて決める
+#[test]
+fn faces_are_judged_with_the_model_when_given() {
+    let inside = |x: usize, y: usize| (60..260).contains(&x) && (50..200).contains(&y);
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], |_, y| if y < 140 { [255; 3] } else { [196, 158, 96] });
+    fill(&mut px, [60, 50, 260, 200], |x, y| sky(x, y).map(|v| if y < 140 { v } else { v - 16 }));
+    // 写真らしさがどこも同じで、特徴の差が小さいモデル
+    let model = Model { vit: read_tiny(&tiny_weights()).unwrap(), head: vec![3.0, 0.0, 0.0, 0.0, 0.0] };
+    let view = model.view(&px, W, H);
+    let found =
+        |s: &Segmented| s.veils.iter().any(|v| v.face.iter().enumerate().filter(|(i, on)| **on && inside(i % W, i / W)).count() > 25_000);
+    assert!(!found(&segment(&px, W, H)));
+    assert!(found(&segment_restored(&px, None, W, H, Some(&view))));
 }
 
 #[test]

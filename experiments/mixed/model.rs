@@ -41,8 +41,8 @@ const RISE: f64 = 10.0;
 const OVERLAID_LEAST: f64 = -5.0;
 
 pub struct Model {
-    vit: Vit,
-    head: Vec<f32>,
+    pub vit: Vit,
+    pub head: Vec<f32>,
 }
 
 /// 区画ごとの写真らしさ (0〜1)
@@ -91,9 +91,9 @@ impl Model {
 }
 
 /// モデルの見た画像。区画ごとの特徴を並べたものと、写真らしさ
-struct Look {
-    feats: Vec<f32>,
-    grid: Grid,
+pub struct Look {
+    pub feats: Vec<f32>,
+    pub grid: Grid,
 }
 
 /// 1 枚の画像と、それをモデルで見たもの。見るのは、初めて要るときに 1 回だけ
@@ -117,20 +117,22 @@ impl View<'_> {
         }
     }
 
-    /// 見つけた面が、写真に写った物ではなく、写真に重ねたものか。score は、色で決めた点数 (Veil::score)。
-    /// 重ねた面なら、はがした下の写真は、すぐ外の写真と同じものに見える。写真に写った物は、内側だけが写真らしいことがある
+    /// 見つけた面が、写真に写った物ではなく、写真に重ねたものか。score は、色で決めた点数 (Veil::score)
     pub fn overlaid(&self, v: &Veil, score: f64) -> bool {
-        if score == f64::NEG_INFINITY {
-            return false;
-        }
         let first = self.first();
-        let sides = sides(&v.face, self.w, self.h, &first.grid);
-        if sides[1].iter().all(|s| *s == 0.0) {
-            return score >= LIKELY_LEAST;
-        }
-        let under = self.model.look(&v.peeled(self.px), self.w, self.h);
-        score - APART * under.apart(&sides) - RISE * first.rise(&sides) >= OVERLAID_LEAST
+        let under = || self.model.look(&v.peeled(self.px), self.w, self.h);
+        overlaid(score, &sides(&v.face, self.w, self.h, &first.grid), first, under)
     }
+}
+
+/// 色で決めた点数に、モデルの見たものを足して、重ねた面かを決める。first はもとの絵、under は面をはがした絵を見たもの。
+/// 重ねた面なら、はがした下の写真は、すぐ外の写真と同じものに見える。写真に写った物は、内側だけが写真らしいことがある
+pub fn overlaid(score: f64, sides: &[Vec<f64>; 2], first: &Look, under: impl FnOnce() -> Look) -> bool {
+    // 面が画像のほとんどを占めていて、比べる外側が無い
+    if sides[1].iter().all(|s| *s == 0.0) {
+        return score >= LIKELY_LEAST;
+    }
+    score > f64::NEG_INFINITY && score - APART * under().apart(sides) - RISE * first.rise(sides) >= OVERLAID_LEAST
 }
 
 impl Look {
@@ -155,7 +157,7 @@ impl Look {
 }
 
 /// 面の内側とすぐ外側を見るときの、区画ごとの重み。内側は、縁をまたぐ区画ほど軽くする
-fn sides(face: &[bool], w: usize, h: usize, grid: &Grid) -> [Vec<f64>; 2] {
+pub fn sides(face: &[bool], w: usize, h: usize, grid: &Grid) -> [Vec<f64>; 2] {
     let (gw, gh) = (grid.w, grid.h);
     let mut n = vec![[0usize; 2]; gw * gh];
     for (i, on) in face.iter().enumerate() {
