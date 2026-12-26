@@ -2,7 +2,7 @@
 
 use super::jpeg;
 use super::measure::{self, contrast};
-use super::model::{self, Grid};
+use super::model::{self, Grid, Look, Model};
 use super::palette;
 use super::ramp;
 use super::segment::{Class, Segmented, segment, segment_restored};
@@ -731,7 +731,7 @@ fn translucent_card_over_fine_texture_is_graphic() {
     fill(&mut clean, [0, 0, W, H], |x, y| wood((x + 57) % W, (y + 91) % H));
     blend(&mut clean, 0.85, [235.0, 235.0, 222.0], card);
     (0..W * H).filter(|i| !card(i % W, i / W)).for_each(|i| clean[i] = px[i]);
-    let (alone, both) = (score(&segment(&clean, W, H).class), score(&segment_restored(&clean, Some(&px), W, H).class));
+    let (alone, both) = (score(&segment(&clean, W, H).class), score(&segment_restored(&clean, Some(&px), W, H, None).class));
     assert!(alone[0] < 0.5 && both[0] > 0.95 && both[1] > 0.97, "{alone:.3?} {both:.3?}");
 }
 
@@ -831,7 +831,7 @@ fn likely_face_survives_a_wrong_guess() {
         fill(&mut px, [0, 0, bar, H], |_, _| [0; 3]);
         let paint = super::veil::Tint { color: [250; 3], opacity };
         let veil = super::veil::Veil { body: Vec::new(), face: face.clone(), paint };
-        assert!(veil.likely(&px, W, H), "{opacity} {bar}");
+        assert!(veil.score(&px, W, H) >= super::veil::LIKELY_LEAST, "{opacity} {bar}");
     }
 }
 
@@ -849,7 +849,7 @@ fn small_share_of_the_image_is_less_likely_a_face() {
         }
         let paint = super::veil::Tint { color: [250; 3], opacity: 0.7 };
         let face = (0..w * h).map(|i| inside(i % w, i / w)).collect();
-        super::veil::Veil { body: Vec::new(), face, paint }.likely(&px, w, h)
+        super::veil::Veil { body: Vec::new(), face, paint }.score(&px, w, h) >= super::veil::LIKELY_LEAST
     };
     assert!(likely(1));
     assert!(!likely(4));
@@ -971,7 +971,7 @@ fn drawn_gradient_becomes_one_fill() {
     }
     let (file, noisy) = to_jpeg(&px, 85);
     let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
-    let s = segment_restored(&clean, Some(&noisy), W, H);
+    let s = segment_restored(&clean, Some(&noisy), W, H, None);
     for (r, tol, de) in
         [(measure::measure(&px, &px, W, H, &segment(&px, W, H), 1), 2, 0.4), (measure::measure(&noisy, &clean, W, H, &s, 16), 6, 1.0)]
     {
@@ -1069,7 +1069,7 @@ fn text_on_a_translucent_face_adds_no_colors() {
     }
     let (file, noisy) = to_jpeg(&px, 80);
     let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
-    let s = segment_restored(&clean, Some(&noisy), W, H);
+    let s = segment_restored(&clean, Some(&noisy), W, H, None);
     for (r, bytes) in [(painted(&px), 260), (measure::measure(&noisy, &clean, W, H, &s, 16), 450)] {
         assert_eq!((r.lines.len(), r.colors.len()), (3, 1), "{:?}", r.colors);
         assert!((r.colors[0].opacity.unwrap() - 0.85).abs() < 0.03, "{:?}", r.colors);
@@ -1085,6 +1085,29 @@ fn text_on_a_translucent_face_adds_no_colors() {
 /// 200 画素のうち、x の範囲を占める面
 fn veil(x: std::ops::Range<usize>, opacity: f64) -> Veil {
     Veil { body: x.clone().collect(), face: (0..200).map(|i| x.contains(&i)).collect(), paint: Tint { color: [9; 3], opacity } }
+}
+
+/// 面をはがすと下の写真に戻る。ほとんど不透明な面でも、値が範囲を超えて回り込まない
+#[test]
+fn peeling_a_face_restores_the_photo_below() {
+    let inside = |x: usize, y: usize| (60..260).contains(&x) && (50..200).contains(&y);
+    let mut photo = vec![[0; 3]; W * H];
+    fill(&mut photo, [0, 0, W, H], leafy);
+    for opacity in [0.3, 0.8, 1.0] {
+        let mut px = photo.clone();
+        blend(&mut px, opacity, [250.0, 30.0, 90.0], inside);
+        let face: Vec<bool> = (0..W * H).map(|i| inside(i % W, i / W)).collect();
+        let peeled = Veil { body: Vec::new(), face: face.clone(), paint: Tint { color: [250, 30, 90], opacity } }.peeled(&px);
+        for i in 0..W * H {
+            // 下の色は、丸めの誤差が 1 / (1 − opacity) 倍に広がる分だけずれる
+            let (want, tol) = match opacity {
+                _ if !face[i] => (photo[i], 0),
+                1.0 => ([250, 30, 90], 0),
+                _ => (photo[i], (0.5 / (1.0 - opacity)) as u8 + 1),
+            };
+            assert!((0..3).all(|k| peeled[i][k].abs_diff(want[k]) <= tol), "{opacity} {i}: {:?} {want:?}", peeled[i]);
+        }
+    }
 }
 
 /// 後から見つけた面は、輪郭が同じかそれ以上に式に合うときだけ、その一部だった面と置き換える。
@@ -1374,6 +1397,65 @@ fn model_turns_only_the_drawn_photo_into_graphic() {
     assert_eq!(s.class, first.class);
 }
 
+/// 面の内側は、縁をまたぐ区画ほど軽く、外側は、面にかからない近くの区画だけを見る
+#[test]
+fn face_is_compared_with_the_patches_just_outside() {
+    // 左から 3 列半
+    let face: Vec<bool> = (0..W * H).map(|i| i % W < 112).collect();
+    let g = grid(|_, _| 0.0);
+    let [inner, outer] = model::sides(&face, W, H, &g);
+    let row = |v: &[f64]| v[g.w..2 * g.w].to_vec();
+    assert_eq!(row(&inner), [1.0, 1.0, 1.0, 0.0625, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(row(&outer), [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+    // 画像全体が面なら、外側は無い
+    assert!(model::sides(&vec![true; W * H], W, H, &g)[1].iter().all(|v| *v == 0.0));
+}
+
+/// 同じ点数の面でも、はがした下が外の写真と同じものに見えるか、いろいろな物が写っていれば残り、
+/// 一様で外と違うものに見えるか、内側だけが写真らしければ外れる
+#[test]
+fn model_tells_overlaid_faces_from_objects_in_the_photo() {
+    let left = |i: usize| i % W < 112;
+    // 内側の特徴の平均は外側と apart だけ違い、区画ごとに ±spread だけ揺れる
+    let look = |apart: f32, spread: f32, p: [f64; 2]| {
+        let grid = grid(|x, _| p[(x >= 112) as usize]);
+        let inner = |k: usize| k % grid.w < 4;
+        let feats =
+            (0..grid.p.len()).flat_map(|k| if inner(k) { [apart, if k / grid.w % 2 == 0 { spread } else { -spread }] } else { [0.0; 2] });
+        Look { feats: feats.collect(), grid }
+    };
+    let sides = |all: bool| model::sides(&(0..W * H).map(|i| all || left(i)).collect::<Vec<_>>(), W, H, &grid(|_, _| 0.0));
+    let kept = |score, [apart, spread]: [f32; 2], p, all| {
+        model::overlaid(score, &sides(all), &look(0.0, 0.0, p), || look(apart, spread, [0.5; 2]))
+    };
+    let same = [0.8, 0.8];
+    assert!(kept(7.0, [15.0, 20.0], same, false));
+    assert!(!kept(7.0, [30.0, 20.0], same, false));
+    assert!(kept(7.0, [30.0, 45.0], same, false));
+    // 内側だけが写真らしい。逆に、外側だけが写真らしいのは、重ねた面でよくある
+    assert!(!kept(7.0, [15.0, 20.0], [0.8, 0.2], false));
+    assert!(kept(7.0, [30.0, 20.0], [0.2, 0.8], false));
+    // 輪郭が短くて点数の付かない面は残さない。比べる外側が無ければ、点数だけで決める
+    assert!(!kept(f64::NEG_INFINITY, [0.0, 99.0], same, false));
+    assert!(kept(7.0, [99.0, 0.0], same, true) && !kept(6.0, [0.0, 99.0], same, true));
+}
+
+/// モデルを渡したときは、色の点数だけなら外れる面も、モデルの見たものと合わせて決める
+#[test]
+fn faces_are_judged_with_the_model_when_given() {
+    let inside = |x: usize, y: usize| (60..260).contains(&x) && (50..200).contains(&y);
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], |_, y| if y < 140 { [255; 3] } else { [196, 158, 96] });
+    fill(&mut px, [60, 50, 260, 200], |x, y| sky(x, y).map(|v| if y < 140 { v } else { v - 16 }));
+    // 写真らしさがどこも同じで、特徴の差が小さいモデル
+    let model = Model { vit: read_tiny(&tiny_weights()).unwrap(), head: vec![3.0, 0.0, 0.0, 0.0, 0.0] };
+    let view = model.view(&px, W, H);
+    let found =
+        |s: &Segmented| s.veils.iter().any(|v| v.face.iter().enumerate().filter(|(i, on)| **on && inside(i % W, i / W)).count() > 25_000);
+    assert!(!found(&segment(&px, W, H)));
+    assert!(found(&segment_restored(&px, None, W, H, Some(&view))));
+}
+
 #[test]
 fn model_ignores_small_parts_and_text() {
     // 全面の写真に文字。文字のある区画の値が低くても、下の写真は写真のまま
@@ -1478,7 +1560,7 @@ fn restored_jpeg_is_split_like_the_original() {
     let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
     let art = |class: &[Class]| share(class, [0, 0, 152, H], Class::Graphic);
     let before = segment(&noisy, W, H).class;
-    let after = segment_restored(&clean, Some(&noisy), W, H).class;
+    let after = segment_restored(&clean, Some(&noisy), W, H, None).class;
     assert!(art(&before) < 0.5 && art(&after) > 0.95, "{:.3} {:.3}", art(&before), art(&after));
     assert!(share(&after, [168, 0, W, H], Class::Photo) > 0.95, "{:.3}", share(&after, [168, 0, W, H], Class::Photo));
 }
@@ -1508,8 +1590,8 @@ fn smooth_photo_parts_are_not_graphic_after_restoration() {
         let of: Vec<usize> = (0..W * H).filter(|i| f(i % W, i / W)).collect();
         of.iter().filter(|i| s[**i] == Class::Graphic).count() as f64 / of.len() as f64
     };
-    let (alone, checked) = (segment(&clean, W, H).class, segment_restored(&clean, Some(&raw), W, H).class);
-    let same = segment_restored(&clean, Some(&clean), W, H).class;
+    let (alone, checked) = (segment(&clean, W, H).class, segment_restored(&clean, Some(&raw), W, H, None).class);
+    let same = segment_restored(&clean, Some(&clean), W, H, None).class;
     for part in [&sky as &dyn Fn(usize, usize) -> bool, &spot] {
         assert!(graphic(&alone, part) > 0.8 && graphic(&same, part) > 0.8 && graphic(&checked, part) < 0.05);
     }
@@ -1577,7 +1659,7 @@ fn text_is_read_from_the_pixels_as_they_are() {
     let clean = vec![[250, 240, 220]; W * H];
     let mut raw = clean.clone();
     letters(&mut raw, 40, 100, 10, [60, 50, 40]);
-    assert_eq!(segment_restored(&clean, Some(&raw), W, H).lines.len(), 1);
+    assert_eq!(segment_restored(&clean, Some(&raw), W, H, None).lines.len(), 1);
 }
 
 /// JPEG のファイルだけを戻す

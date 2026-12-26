@@ -152,13 +152,16 @@ const FINE_NEAR: f64 = 16.0;
 const FINE_PART: f64 = 0.1;
 const FINE_LEAST: usize = 8;
 
-/// 写真に写った物ではなく、重ねた面らしいかの点数 (`Veil::likely`) の重みと、面とみなす下限。
+/// 写真に写った物ではなく、重ねた面らしいかの点数 (`Veil::score`) の重みと、面とみなす下限。
 /// 重みは、レイヤを重ね直した画像と写真で見つけた面から、ロジスティック回帰で決めた
 const LIKELY: [f64; 5] = [2.1, 3.5, 1.2, -1.5, 0.7];
-const LIKELY_LEAST: f64 = 6.75;
+pub const LIKELY_LEAST: f64 = 6.75;
 /// 外の色の種類を数えるときの色の刻みと、外の色が面の色とはっきり違うとみなす差
 const KIND: usize = 24;
 const DISTINCT: f64 = 40.0;
+
+/// 面をはがすときの、不透明度の上限
+const PEEL_MAX: f64 = 0.95;
 
 type Rgb = [f64; 3];
 /// 直線と、その端から数えた (画像の中にある所, 式の成り立つ所, 合わない所) の数の累計
@@ -259,12 +262,12 @@ impl Veil {
         self.varies(px, &depth, w, h) && self.follows(px, &depth, w, h)
     }
 
-    /// 写真に写った物ではなく、重ねた面らしいか。写真の物でも、外の色が 2〜3 色しか無ければ、その境目だけで内と外の色が一緒に変わって見える。
-    /// 縁の外の写真が多彩で細かく、それでも内の色が式に合うほど、重ねた面らしい
-    pub fn likely(&self, px: &[[u8; 3]], w: usize, h: usize) -> bool {
+    /// 写真に写った物ではなく、重ねた面らしいかの点数。写真の物でも、外の色が 2〜3 色しか無ければ、その境目だけで内と外の色が一緒に変わって見える。
+    /// 縁の外の写真が多彩で細かく、それでも内の色が式に合うほど、重ねた面らしい。輪郭が短くて決められなければ、一番低い点数にする
+    pub fn score(&self, px: &[[u8; 3]], w: usize, h: usize) -> f64 {
         let rim = pairs(px, w, h, &self.face, every_other(edge(&self.face, w, h), w)).0;
         if rim.len() < RIM {
-            return false;
+            return f64::NEG_INFINITY;
         }
         let n = rim.len() as f64;
         // 外の色が実質何種類あるか
@@ -290,7 +293,15 @@ impl Veil {
         let area = self.face.iter().filter(|f| **f).count() as f64 / self.face.len() as f64;
         let log = |v: f64| v.max(0.01).ln();
         let signs = [log(kinds), corr, log(detail), log(miss), log(area)];
-        LIKELY.iter().zip(signs).map(|(a, b)| a * b).sum::<f64>() >= LIKELY_LEAST
+        LIKELY.iter().zip(signs).map(|(a, b)| a * b).sum()
+    }
+
+    /// 面をはがして、下の写真に戻した画像。ほとんど不透明な面では、画素の値の丸めが大きく広がるので、不透明度を PEEL_MAX までとみなす
+    pub fn peeled(&self, px: &[[u8; 3]]) -> Vec<[u8; 3]> {
+        let a = self.paint.opacity.min(PEEL_MAX);
+        let under = |v: u8, c: u8| ((v as f64 - a * c as f64) / (1.0 - a)).round() as u8;
+        let peel = |(p, on): (&[u8; 3], &bool)| if *on { std::array::from_fn(|k| under(p[k], self.paint.color[k])) } else { *p };
+        px.iter().zip(&self.face).map(peel).collect()
     }
 
     /// 縁から少し入った所の色の揺れが、外側の写真を面を通して見たときの揺れに近いか。にじみは奥まで届かないので、そこでは揺れが無くなる
@@ -685,6 +696,11 @@ fn sides_of(mix: &Mix, im: &View) -> (Vec<Line>, [Vec<Mark>; 2]) {
 
 /// 写真に重ねた、下が透けて見える面を、縁のはっきりしたものから順に探す
 pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Veil> {
+    find_by(px, w, h, &|_, score| score >= LIKELY_LEAST)
+}
+
+/// find と同じ。見つけた面を残すかを、面とその点数 (Veil::score) から judge で決める
+pub fn find_by(px: &[[u8; 3]], w: usize, h: usize, judge: &dyn Fn(&Veil, f64) -> bool) -> Vec<Veil> {
     if w < 32 || h < 32 {
         return Vec::new();
     }
@@ -745,7 +761,7 @@ pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Veil> {
             settle(&mut out, &mut taken, veil, hit);
         }
     }
-    out.into_iter().map(|(v, _)| v).filter(|v| v.likely(px, w, h)).collect()
+    out.into_iter().map(|(v, _)| v).filter(|v| judge(v, v.score(px, w, h))).collect()
 }
 
 /// 色の近い画素の塊。多い色から順に、その色に近い画素のつながりを、穴と小さな切れ目を埋めて返す

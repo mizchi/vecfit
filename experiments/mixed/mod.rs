@@ -95,12 +95,10 @@ fn load(path: Option<PathBuf>) -> Option<model::Model> {
 /// 画像 px を分ける。path はその画像のファイルで、JPEG なら荒れを戻してから分け、戻した絵も返す。モデルがあれば、写真とみた所を直す
 fn split(path: &Path, px: &[[u8; 3]], w: usize, h: usize, model: Option<&model::Model>) -> (segment::Segmented, Option<Vec<[u8; 3]>>) {
     let clean = std::fs::read(path).ok().and_then(|f| jpeg::tables(&f)).map(|t| jpeg::restore(px, w, h, &t));
-    let mut s = match &clean {
-        Some(c) => segment::segment_restored(c, Some(px), w, h),
-        None => segment::segment(px, w, h),
-    };
-    if let Some(m) = model {
-        m.fix(px, w, h, &mut s);
+    let view = model.map(|m| m.view(px, w, h));
+    let mut s = segment::segment_restored(clean.as_deref().unwrap_or(px), clean.is_some().then_some(px), w, h, view.as_ref());
+    if let Some(v) = &view {
+        v.fix(&mut s);
     }
     (s, clean)
 }
