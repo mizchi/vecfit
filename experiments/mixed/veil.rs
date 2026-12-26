@@ -152,6 +152,14 @@ const FINE_NEAR: f64 = 16.0;
 const FINE_PART: f64 = 0.1;
 const FINE_LEAST: usize = 8;
 
+/// 写真に写った物ではなく、重ねた面らしいかの点数 (`Veil::likely`) の重みと、面とみなす下限。
+/// 重みは、レイヤを重ね直した画像と写真で見つけた面から、ロジスティック回帰で決めた
+const LIKELY: [f64; 5] = [2.1, 3.5, 1.2, -1.5, 0.7];
+const LIKELY_LEAST: f64 = 6.75;
+/// 外の色の種類を数えるときの色の刻みと、外の色が面の色とはっきり違うとみなす差
+const KIND: usize = 24;
+const DISTINCT: f64 = 40.0;
+
 type Rgb = [f64; 3];
 /// 直線と、その端から数えた (画像の中にある所, 式の成り立つ所, 合わない所) の数の累計
 type Edge = (Line, Vec<[u32; 3]>);
@@ -249,6 +257,40 @@ impl Veil {
         // 一番近い、面の外の画素までの距離。画像全体が面なら、比べる外の写真が無い
         let Some(depth) = crate::eval::distance_to(&self.face.iter().map(|f| !f).collect::<Vec<_>>(), w, h) else { return false };
         self.varies(px, &depth, w, h) && self.follows(px, &depth, w, h)
+    }
+
+    /// 写真に写った物ではなく、重ねた面らしいか。写真の物でも、外の色が 2〜3 色しか無ければ、その境目だけで内と外の色が一緒に変わって見える。
+    /// 縁の外の写真が多彩で細かく、それでも内の色が式に合うほど、重ねた面らしい
+    pub fn likely(&self, px: &[[u8; 3]], w: usize, h: usize) -> bool {
+        let rim = pairs(px, w, h, &self.face, every_other(edge(&self.face, w, h), w)).0;
+        if rim.len() < RIM {
+            return false;
+        }
+        let n = rim.len() as f64;
+        // 外の色が実質何種類あるか
+        let mut kinds = std::collections::BTreeMap::new();
+        rim.iter().for_each(|(_, (_, o))| *kinds.entry(o.map(|v| v as usize / KIND)).or_insert(0.0) += 1.0 / n);
+        let kinds = (-kinds.values().map(|p: &f64| p * p.ln()).sum::<f64>()).exp();
+        // 外の色が面の色とはっきり違う所だけでも、内と外の色が一緒に変わるか。暗い写真に重ねた黒い面のように、そういう所が足りなければ、輪郭全体で見る
+        let color = self.paint.color.map(f64::from);
+        let all: Vec<(Rgb, Rgb)> = rim.iter().map(|p| p.1).collect();
+        let far: Vec<(Rgb, Rgb)> = all.iter().filter(|(_, o)| step(&color, o) >= DISTINCT).copied().collect();
+        let whole = fit_by(&all, false);
+        let corr = if far.len() < RIM { whole.corr } else { fit_by(&far, false).corr };
+        // 外の細かい模様の強さ
+        let detail = ripples(&rim, FINE).iter().flat_map(|(_, o)| o).map(|v| v * v / (3.0 * n)).sum::<f64>().sqrt();
+        // 内の色の、式で作った色からのずれ。面の式は 1 本の縁から決めたもので、外れていることもあるので、輪郭全体で当て直した式とも比べる
+        let made = |o: &Rgb| std::array::from_fn(|k| self.paint.opacity * color[k] + (1.0 - self.paint.opacity) * o[k]);
+        let middle = |miss: &dyn Fn(&Rgb, &Rgb) -> f64| {
+            let mut miss: Vec<f64> = all.iter().map(|(i, o)| miss(i, o)).collect();
+            miss.sort_unstable_by(f64::total_cmp);
+            miss[miss.len() / 2]
+        };
+        let miss = middle(&|i, o| step(i, &made(o))).min(middle(&|i, o| whole.miss(i, o)));
+        let area = self.face.iter().filter(|f| **f).count() as f64 / self.face.len() as f64;
+        let log = |v: f64| v.max(0.01).ln();
+        let signs = [log(kinds), corr, log(detail), log(miss), log(area)];
+        LIKELY.iter().zip(signs).map(|(a, b)| a * b).sum::<f64>() >= LIKELY_LEAST
     }
 
     /// 縁から少し入った所の色の揺れが、外側の写真を面を通して見たときの揺れに近いか。にじみは奥まで届かないので、そこでは揺れが無くなる
@@ -703,7 +745,7 @@ pub fn find(px: &[[u8; 3]], w: usize, h: usize) -> Vec<Veil> {
             settle(&mut out, &mut taken, veil, hit);
         }
     }
-    out.into_iter().map(|(v, _)| v).collect()
+    out.into_iter().map(|(v, _)| v).filter(|v| v.likely(px, w, h)).collect()
 }
 
 /// 色の近い画素の塊。多い色から順に、その色に近い画素のつながりを、穴と小さな切れ目を埋めて返す
@@ -1126,6 +1168,12 @@ fn every_other(edge: impl Iterator<Item = usize>, w: usize) -> impl Iterator<Ite
 
 /// 縁の画素 edge での、すぐ内側と外側の色の組 (rim)
 fn rim_at(px: &[[u8; 3]], w: usize, h: usize, mask: &[bool], edge: impl Iterator<Item = usize>) -> Rim {
+    let (rim, clean) = pairs(px, w, h, mask, edge);
+    if clean { rim } else { Vec::new() }
+}
+
+/// 縁の画素 edge での、すぐ内側と外側の色の組と、輪郭が枠線の縁でも、ぼけた縁でもないか
+fn pairs(px: &[[u8; 3]], w: usize, h: usize, mask: &[bool], edge: impl Iterator<Item = usize>) -> (Rim, bool) {
     const AROUND: i64 = 5;
     let at = |x: f64, y: f64| ((0.0..w as f64).contains(&x) && (0.0..h as f64).contains(&y)).then(|| y as usize * w + x as usize);
     let mut deep = [0; 2];
@@ -1166,7 +1214,7 @@ fn rim_at(px: &[[u8; 3]], w: usize, h: usize, mask: &[bool], edge: impl Iterator
     let all: Rim = edge.filter_map(&mut pair).collect();
     jumps.sort_unstable_by(f64::total_cmp);
     let sharp = jumps.get(jumps.len().saturating_sub(1) / 2).is_some_and(|j| *j >= SHARP);
-    if sharp && deep[1] as f64 >= INNER_NEAR * (deep[0] + deep[1]) as f64 { all } else { Vec::new() }
+    (all, sharp && deep[1] as f64 >= INNER_NEAR * (deep[0] + deep[1]) as f64)
 }
 
 /// 輪郭に沿った内外の色の組のうち、式 mix の成り立つ割合と、その組
@@ -1189,21 +1237,28 @@ fn traced(rim: &Rim, mix: &Mix, corr: f64) -> f64 {
     if fair && fine(&good, FINE).0 >= FINE_CORR { hit } else { 0.0 }
 }
 
-/// 輪郭に沿った内外の色の、細かい揺れ (まわり near px の平均からのずれ) の相関と、輪郭を右上・右下・左上・左下に分けたときの、一番低い所の相関
+/// 輪郭に沿った内外の色の、細かい揺れ: まわり near px の平均からのずれ
+fn ripples(rim: &Rim, near: f64) -> Vec<(Rgb, Rgb)> {
+    let off = |([x, y], (i, o)): &([f64; 2], (Rgb, Rgb))| {
+        let near = rim.iter().filter(|([u, v], _)| (u - x).hypot(v - y) <= near);
+        let (n, si, so) = near.fold((0.0, [0.0; 3], [0.0; 3]), |(n, si, so): (f64, Rgb, Rgb), (_, (i, o))| {
+            (n + 1.0, std::array::from_fn(|c| si[c] + i[c]), std::array::from_fn(|c| so[c] + o[c]))
+        });
+        (std::array::from_fn(|c| i[c] - si[c] / n), std::array::from_fn(|c| o[c] - so[c] / n))
+    };
+    rim.iter().map(off).collect()
+}
+
+/// 輪郭に沿った内外の色の、細かい揺れ (ripples) の相関と、輪郭を右上・右下・左上・左下に分けたときの、一番低い所の相関
 fn fine(rim: &Rim, near: f64) -> (f64, f64) {
     let n = rim.len().max(1) as f64;
     let mid: [f64; 2] = std::array::from_fn(|k| rim.iter().map(|p| p.0[k]).sum::<f64>() / n);
     // 4 か所それぞれの、画素の数と、内 × 外・内 × 内・外 × 外の和
     let mut parts = [(0, [0.0; 3]); 4];
-    for ([x, y], (i, o)) in rim {
-        let near = rim.iter().filter(|([u, v], _)| (u - x).hypot(v - y) <= near);
-        let (n, si, so) = near.fold((0.0, [0.0; 3], [0.0; 3]), |(n, si, so): (f64, Rgb, Rgb), (_, (i, o))| {
-            (n + 1.0, std::array::from_fn(|c| si[c] + i[c]), std::array::from_fn(|c| so[c] + o[c]))
-        });
+    for (([x, y], _), (i, o)) in rim.iter().zip(ripples(rim, near)) {
         let (count, sums) = &mut parts[2 * (*x < mid[0]) as usize + (*y > mid[1]) as usize];
         *count += 1;
-        for c in 0..3 {
-            let (a, b) = (i[c] - si[c] / n, o[c] - so[c] / n);
+        for (a, b) in i.into_iter().zip(o) {
             sums.iter_mut().zip([a * b, a * a, b * b]).for_each(|(s, v)| *s += v);
         }
     }

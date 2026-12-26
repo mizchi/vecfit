@@ -785,6 +785,76 @@ fn photos_side_by_side_are_not_translucent() {
     assert!(segment(&px, W, H).class.iter().all(|&c| c == Class::Photo));
 }
 
+/// 2 色の地にまたがって置いた淡い写真は、地の境目に合わせて明るさが変わっていても、透ける面とはみなさない。
+/// 同じ形の透ける面は、下が多彩な写真なら見つかる
+#[test]
+fn photo_across_two_flat_colors_is_not_translucent() {
+    let inside = |x: usize, y: usize| (60..260).contains(&x) && (50..200).contains(&y);
+    for (top, low) in [([255; 3], [196, 158, 96]), ([240, 240, 236], [60, 70, 90])] {
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], |_, y| if y < 140 { top } else { low });
+        fill(&mut px, [60, 50, 260, 200], |x, y| sky(x, y).map(|v| if y < 140 { v } else { v - 16 }));
+        assert!(super::veil::find(&px, W, H).is_empty(), "{top:?} {low:?}");
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], leafy);
+        blend(&mut px, 0.85, top.map(f64::from), inside);
+        assert!(veil_overlap(&px, inside) > 0.97, "{top:?}");
+    }
+}
+
+/// 暗い写真に重ねた黒い面は、外の色が面の色とはっきり違う所がほとんど無くても、面とみなす
+#[test]
+fn dark_face_on_a_dark_photo_is_translucent() {
+    let inside = |x: usize, y: usize| (60..260).contains(&x) && (50..200).contains(&y);
+    let mut px = vec![[0; 3]; W * H];
+    fill(&mut px, [0, 0, W, H], |x, y| {
+        let c = leafy(x, y);
+        // 粒のある、暗い所と少し明るい所
+        [c[0], c[1], c[0]].map(|v| v / 24 + if v > 128 { 60 } else { 0 } + ((x * 7 + y * 13) % 7) as u8)
+    });
+    blend(&mut px, 0.8, [37.0; 3], inside);
+    // JPEG の荒れの代わり
+    (0..W * H).for_each(|i| px[i] = px[i].map(|v| v + ((i % W * 11 + i / W * 5) % 6) as u8));
+    let v = veil_overlap(&px, inside);
+    assert!(v > 0.95, "{v:.3}");
+}
+
+/// 面らしいかは、1 本の縁から決めた不透明度が外れていても、後から描いた帯が面の端を隠していても変わらない
+#[test]
+fn likely_face_survives_a_wrong_guess() {
+    let inside = |x: usize, y: usize| (60..260).contains(&x) && (50..200).contains(&y);
+    let face: Vec<bool> = (0..W * H).map(|i| inside(i % W, i / W)).collect();
+    for (opacity, bar) in [(0.75, 0), (0.88, 100)] {
+        let mut px = vec![[0; 3]; W * H];
+        fill(&mut px, [0, 0, W, H], |x, y| [leafy(x, y)[0]; 3]);
+        blend(&mut px, 0.88, [250.0; 3], inside);
+        fill(&mut px, [0, 0, bar, H], |_, _| [0; 3]);
+        let paint = super::veil::Tint { color: [250; 3], opacity };
+        let veil = super::veil::Veil { body: Vec::new(), face: face.clone(), paint };
+        assert!(veil.likely(&px, W, H), "{opacity} {bar}");
+    }
+}
+
+/// 輪郭の見え方が同じでも、画像に占める広さが小さい面は、写真に写った物とみなす
+#[test]
+fn small_share_of_the_image_is_less_likely_a_face() {
+    let likely = |scale: usize| {
+        let (w, h) = (W * scale, H * scale);
+        let inside = |x: usize, y: usize| (90..230).contains(&x) && (50..190).contains(&y);
+        // 面のまわりだけが細かい模様で、残りは無地
+        let mut px = vec![[90; 3]; w * h];
+        for (x, y) in (0..W * H).map(|i| (i % W, i / W)) {
+            let c = [leafy(x, y)[0]; 3];
+            px[y * w + x] = if inside(x, y) { c.map(|v| (0.3 * v as f64 + 0.7 * 250.0).round() as u8) } else { c };
+        }
+        let paint = super::veil::Tint { color: [250; 3], opacity: 0.7 };
+        let face = (0..w * h).map(|i| inside(i % w, i / w)).collect();
+        super::veil::Veil { body: Vec::new(), face, paint }.likely(&px, w, h)
+    };
+    assert!(likely(1));
+    assert!(!likely(4));
+}
+
 /// 写真の空の代わり: 明るく、ゆっくり色の変わる、細かい粒のある所
 fn sky(x: usize, y: usize) -> [u8; 3] {
     let grain = (x * 7919 + y * 104729 + x * y * 31) % 5;
