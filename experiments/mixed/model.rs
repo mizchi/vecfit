@@ -5,7 +5,9 @@
 
 use super::segment::{Class, Segmented};
 use super::text::components;
+use super::veil::{LIKELY_LEAST, Veil};
 use super::vit::Vit;
+use std::cell::OnceCell;
 use std::path::Path;
 
 /// 読み込める重み: facebook/dinov2-small (特徴 384・attention 6 本・12 層・区画 14px・学習時は 37×37 区画)
@@ -29,6 +31,14 @@ const TEXT_MAX: f64 = 0.02;
 /// 置き換えるときに見る範囲 [区画] (正規分布の標準偏差) と、文字のある区画の重み
 const BLUR: f64 = 2.0;
 const TEXT_WEIGHT: f64 = 1e-3;
+
+/// 面にかかっているとみなす、区画の中の面の割合の下限と、面のすぐ外側とみなす幅 [区画]
+const TOUCH: f64 = 0.05;
+const RING: usize = 3;
+/// 色で決めた点数に足す、面をはがした絵での内外の特徴の差と、もとの絵での内外の写真らしさの差の重みと、面とみなす下限
+const APART: f64 = 0.5;
+const RISE: f64 = 10.0;
+const OVERLAID_LEAST: f64 = -5.0;
 
 pub struct Model {
     vit: Vit,
@@ -59,15 +69,12 @@ impl Model {
         })
     }
 
-    /// 写真とみた所のうち、写真らしさの低い所を図形に直す
-    pub fn fix(&self, px: &[[u8; 3]], w: usize, h: usize, s: &mut Segmented) {
-        if (0..w * h).any(|i| is_photo(s, i)) {
-            redraw(s, w, h, &self.grid(px, w, h));
-        }
+    pub fn view<'a>(&'a self, px: &'a [[u8; 3]], w: usize, h: usize) -> View<'a> {
+        View { model: self, px, w, h, first: OnceCell::new() }
     }
 
     /// 画像を、縦横比を保って 37×37 区画と同じ広さに伸び縮みさせてから、モデルに通す
-    fn grid(&self, px: &[[u8; 3]], w: usize, h: usize) -> Grid {
+    fn look(&self, px: &[[u8; 3]], w: usize, h: usize) -> Look {
         let p = self.vit.patch;
         let zoom = SIDE as f64 / ((w * h) as f64).sqrt();
         let [gw, gh] = [w, h].map(|v| ((v as f64 * zoom).round() as usize).max(2));
@@ -78,8 +85,88 @@ impl Model {
             let z = self.head[0] as f64 + row.iter().zip(&self.head[1..]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>();
             1.0 / (1.0 + (-z).exp())
         };
-        Grid { p: self.vit.features(&input, gw, gh).chunks_exact(self.vit.dim).map(prob).collect(), w: gw, h: gh }
+        let feats = self.vit.features(&input, gw, gh);
+        Look { grid: Grid { p: feats.chunks_exact(self.vit.dim).map(prob).collect(), w: gw, h: gh }, feats }
     }
+}
+
+/// モデルの見た画像。区画ごとの特徴を並べたものと、写真らしさ
+struct Look {
+    feats: Vec<f32>,
+    grid: Grid,
+}
+
+/// 1 枚の画像と、それをモデルで見たもの。見るのは、初めて要るときに 1 回だけ
+pub struct View<'a> {
+    model: &'a Model,
+    px: &'a [[u8; 3]],
+    w: usize,
+    h: usize,
+    first: OnceCell<Look>,
+}
+
+impl View<'_> {
+    fn first(&self) -> &Look {
+        self.first.get_or_init(|| self.model.look(self.px, self.w, self.h))
+    }
+
+    /// 写真とみた所のうち、写真らしさの低い所を図形に直す
+    pub fn fix(&self, s: &mut Segmented) {
+        if (0..self.w * self.h).any(|i| is_photo(s, i)) {
+            redraw(s, self.w, self.h, &self.first().grid);
+        }
+    }
+
+    /// 見つけた面が、写真に写った物ではなく、写真に重ねたものか。score は、色で決めた点数 (Veil::likely)。
+    /// 重ねた面なら、はがした下の写真は、すぐ外の写真と同じものに見える。写真に写った物は、内側だけが写真らしいことがある
+    pub fn overlaid(&self, v: &Veil, score: f64) -> bool {
+        if score == f64::NEG_INFINITY {
+            return false;
+        }
+        let first = self.first();
+        let sides = sides(&v.face, self.w, self.h, &first.grid);
+        if sides[1].iter().all(|s| *s == 0.0) {
+            return score >= LIKELY_LEAST;
+        }
+        let under = self.model.look(&v.peeled(self.px), self.w, self.h);
+        score - APART * under.apart(&sides) - RISE * first.rise(&sides) >= OVERLAID_LEAST
+    }
+}
+
+impl Look {
+    /// 面の内側とすぐ外側の、特徴の平均の差
+    fn apart(&self, sides: &[Vec<f64>; 2]) -> f64 {
+        let dim = self.feats.len() / self.grid.p.len();
+        let [a, b] = sides.each_ref().map(|s| {
+            let mut mean = vec![0.0; dim];
+            self.feats.chunks_exact(dim).zip(s).for_each(|(f, s)| mean.iter_mut().zip(f).for_each(|(m, f)| *m += s * *f as f64));
+            let n: f64 = s.iter().sum();
+            mean.iter_mut().for_each(|m| *m /= n);
+            mean
+        });
+        a.iter().zip(&b).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt()
+    }
+
+    /// 面の内側の写真らしさが、すぐ外側よりどれだけ高いか
+    fn rise(&self, sides: &[Vec<f64>; 2]) -> f64 {
+        let [a, b] = sides.each_ref().map(|s| s.iter().zip(&self.grid.p).map(|(s, p)| s * p).sum::<f64>() / s.iter().sum::<f64>());
+        a - b
+    }
+}
+
+/// 面の内側とすぐ外側を見るときの、区画ごとの重み。内側は、縁をまたぐ区画ほど軽くする
+fn sides(face: &[bool], w: usize, h: usize, grid: &Grid) -> [Vec<f64>; 2] {
+    let (gw, gh) = (grid.w, grid.h);
+    let mut n = vec![[0usize; 2]; gw * gh];
+    for (i, on) in face.iter().enumerate() {
+        let k = (i / w * gh / h) * gw + i % w * gw / w;
+        n[k] = [n[k][0] + 1, n[k][1] + *on as usize];
+    }
+    let cover: Vec<f64> = n.iter().map(|[all, on]| *on as f64 / *all as f64).collect();
+    let on: Vec<usize> = (0..cover.len()).filter(|&k| cover[k] >= TOUCH).collect();
+    let near = |k: usize| on.iter().any(|j| (k % gw).abs_diff(j % gw).pow(2) + (k / gw).abs_diff(j / gw).pow(2) <= RING * RING);
+    let ring = (0..cover.len()).map(|k| (cover[k] < TOUCH && near(k)) as usize as f64).collect();
+    [cover.iter().map(|c| c.powi(4)).collect(), ring]
 }
 
 fn is_photo(s: &Segmented, i: usize) -> bool {

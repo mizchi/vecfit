@@ -7,6 +7,7 @@
 //! 5. 写真の背景か図形の地かを画素から決められない、広い 1 色の面 (無地) に印を付ける。種類は付けたまま残す
 
 use super::flat::{self, NONE, Zone, Zones};
+use super::model::View;
 use super::text::{self, Line};
 use super::veil::Veil;
 
@@ -149,18 +150,22 @@ fn is_veil(z: &Zone, share: f64, neat: bool, inset: bool) -> bool {
     !is_black(z) && (straight || tinted || framed)
 }
 
+#[cfg(test)]
 pub fn segment(px: &[[u8; 3]], w: usize, h: usize) -> Segmented {
-    segment_restored(px, None, w, h)
+    segment_restored(px, None, w, h, None)
 }
 
-/// raw は、px が荒れを戻した絵 (jpeg.rs) のときの、戻す前の画素
-pub fn segment_restored(px: &[[u8; 3]], raw: Option<&[[u8; 3]]>, w: usize, h: usize) -> Segmented {
+/// raw は、px が荒れを戻した絵 (jpeg.rs) のときの、戻す前の画素。view は、画像を画像認識モデルで見たもの
+pub fn segment_restored(px: &[[u8; 3]], raw: Option<&[[u8; 3]]>, w: usize, h: usize, view: Option<&View>) -> Segmented {
     let n = w * h;
     let (mut zones, mut graphic) = fills(px, raw, w, h, &[]);
     // 写真に重ねた透ける面のうち、まだ図形になっていないものは、1 色に塗り直してから、ほかの塗りと同じように扱う
     // 塗り直すのは面の全体。図形と分かった部分を除いて塗ると、1 つの面が割れて、残りが写真に戻ることがある
     // 荒れを戻すと、透けて見える下の模様も均されて式が当てられなくなるので、戻す前の画素で探す
-    let veils = super::veil::find(raw.unwrap_or(px), w, h);
+    let veils = match view {
+        Some(v) => super::veil::find_by(raw.unwrap_or(px), w, h, &|veil, score| v.overlaid(veil, score)),
+        None => super::veil::find(raw.unwrap_or(px), w, h),
+    };
     let known = |m: &[usize]| m.iter().filter(|&&i| zones.id[i] != NONE && graphic[zones.id[i] as usize]).count() as f64;
     let new: Vec<&Vec<usize>> = veils.iter().map(|v| &v.body).filter(|m| known(m) < VEIL_KNOWN * m.len() as f64).collect();
     let mut flattened = px.to_vec();

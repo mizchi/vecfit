@@ -731,7 +731,7 @@ fn translucent_card_over_fine_texture_is_graphic() {
     fill(&mut clean, [0, 0, W, H], |x, y| wood((x + 57) % W, (y + 91) % H));
     blend(&mut clean, 0.85, [235.0, 235.0, 222.0], card);
     (0..W * H).filter(|i| !card(i % W, i / W)).for_each(|i| clean[i] = px[i]);
-    let (alone, both) = (score(&segment(&clean, W, H).class), score(&segment_restored(&clean, Some(&px), W, H).class));
+    let (alone, both) = (score(&segment(&clean, W, H).class), score(&segment_restored(&clean, Some(&px), W, H, None).class));
     assert!(alone[0] < 0.5 && both[0] > 0.95 && both[1] > 0.97, "{alone:.3?} {both:.3?}");
 }
 
@@ -971,7 +971,7 @@ fn drawn_gradient_becomes_one_fill() {
     }
     let (file, noisy) = to_jpeg(&px, 85);
     let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
-    let s = segment_restored(&clean, Some(&noisy), W, H);
+    let s = segment_restored(&clean, Some(&noisy), W, H, None);
     for (r, tol, de) in
         [(measure::measure(&px, &px, W, H, &segment(&px, W, H), 1), 2, 0.4), (measure::measure(&noisy, &clean, W, H, &s, 16), 6, 1.0)]
     {
@@ -1069,7 +1069,7 @@ fn text_on_a_translucent_face_adds_no_colors() {
     }
     let (file, noisy) = to_jpeg(&px, 80);
     let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
-    let s = segment_restored(&clean, Some(&noisy), W, H);
+    let s = segment_restored(&clean, Some(&noisy), W, H, None);
     for (r, bytes) in [(painted(&px), 260), (measure::measure(&noisy, &clean, W, H, &s, 16), 450)] {
         assert_eq!((r.lines.len(), r.colors.len()), (3, 1), "{:?}", r.colors);
         assert!((r.colors[0].opacity.unwrap() - 0.85).abs() < 0.03, "{:?}", r.colors);
@@ -1478,7 +1478,7 @@ fn restored_jpeg_is_split_like_the_original() {
     let clean = jpeg::restore(&noisy, W, H, &jpeg::tables(&file).unwrap());
     let art = |class: &[Class]| share(class, [0, 0, 152, H], Class::Graphic);
     let before = segment(&noisy, W, H).class;
-    let after = segment_restored(&clean, Some(&noisy), W, H).class;
+    let after = segment_restored(&clean, Some(&noisy), W, H, None).class;
     assert!(art(&before) < 0.5 && art(&after) > 0.95, "{:.3} {:.3}", art(&before), art(&after));
     assert!(share(&after, [168, 0, W, H], Class::Photo) > 0.95, "{:.3}", share(&after, [168, 0, W, H], Class::Photo));
 }
@@ -1508,8 +1508,8 @@ fn smooth_photo_parts_are_not_graphic_after_restoration() {
         let of: Vec<usize> = (0..W * H).filter(|i| f(i % W, i / W)).collect();
         of.iter().filter(|i| s[**i] == Class::Graphic).count() as f64 / of.len() as f64
     };
-    let (alone, checked) = (segment(&clean, W, H).class, segment_restored(&clean, Some(&raw), W, H).class);
-    let same = segment_restored(&clean, Some(&clean), W, H).class;
+    let (alone, checked) = (segment(&clean, W, H).class, segment_restored(&clean, Some(&raw), W, H, None).class);
+    let same = segment_restored(&clean, Some(&clean), W, H, None).class;
     for part in [&sky as &dyn Fn(usize, usize) -> bool, &spot] {
         assert!(graphic(&alone, part) > 0.8 && graphic(&same, part) > 0.8 && graphic(&checked, part) < 0.05);
     }
@@ -1577,7 +1577,7 @@ fn text_is_read_from_the_pixels_as_they_are() {
     let clean = vec![[250, 240, 220]; W * H];
     let mut raw = clean.clone();
     letters(&mut raw, 40, 100, 10, [60, 50, 40]);
-    assert_eq!(segment_restored(&clean, Some(&raw), W, H).lines.len(), 1);
+    assert_eq!(segment_restored(&clean, Some(&raw), W, H, None).lines.len(), 1);
 }
 
 /// JPEG のファイルだけを戻す
